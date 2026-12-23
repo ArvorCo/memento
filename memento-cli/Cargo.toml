@@ -15,6 +15,9 @@ name = "memento"
 path = "src/main.rs"
 
 [dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
+chrono = "0.4"
+percent-encoding = "2"
 memento-ipc = { path = "../memento-ipc" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive", "color"] }

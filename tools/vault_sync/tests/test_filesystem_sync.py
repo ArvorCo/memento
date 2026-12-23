@@ -35,6 +35,35 @@ class FilesystemSyncTests(unittest.TestCase):
             self.assertEqual(result.deleted, 1)
             self.assertTrue((vault / "projects" / "docs" / "a.md").exists())
 
+    def test_missing_source_preserves_existing_mirror_and_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            temp = Path(tempdir)
+            source = temp / "source"
+            source.mkdir()
+            (source / "note.md").write_text("# note", encoding="utf-8")
+            vault = VaultConfig(temp / "vault", temp / "state")
+            root = MarkdownSyncRoot("test", source, Path("mirror"), [".md"], set(), [])
+            sync_markdown_root(vault, root)
+            manifest = vault.state_dir / "markdown-test.json"
+            previous = manifest.read_bytes()
+            source.rename(temp / "unavailable")
+
+            with self.assertRaises(FileNotFoundError):
+                sync_markdown_root(vault, root)
+
+            self.assertEqual(manifest.read_bytes(), previous)
+            self.assertTrue((vault.root / "mirror" / "note.md").is_file())
+
+    def test_vault_nested_below_source_is_not_recopied(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            source = Path(tempdir)
+            (source / "note.md").write_text("# note", encoding="utf-8")
+            vault = VaultConfig(source / "vault", source / "state")
+            root = MarkdownSyncRoot("test", source, Path("mirror"), [".md"], set(), [])
+            self.assertEqual(sync_markdown_root(vault, root).copied, 1)
+            self.assertEqual(sync_markdown_root(vault, root).copied, 0)
+            self.assertEqual(list(vault.root.rglob("*.md")), [vault.root / "mirror" / "note.md"])
+
     def test_sync_markdown_preserves_protected_files(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             temp = Path(tempdir)

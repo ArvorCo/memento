@@ -13,13 +13,16 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 mod api;
+mod lexical_semantics;
 mod manager;
 mod memory_classification;
+mod morphology;
 mod operation_checkpoint;
 mod query_scoring;
 mod recovery_snapshot;
 mod scheduler;
 mod server;
+mod temporal;
 mod text_utils;
 
 #[derive(Parser)]
@@ -44,6 +47,11 @@ struct Cli {
     /// Data directory (default: ~/.memento/)
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Enable the published lexical projection on this owner's Unix socket only.
+    #[cfg(unix)]
+    #[arg(long)]
+    hybrid_vault: Option<PathBuf>,
 
     /// Run in foreground (don't daemonize)
     #[arg(long, short)]
@@ -158,6 +166,7 @@ async fn main() -> Result<()> {
 
     // Ensure data directory exists
     fs::create_dir_all(&dir)?;
+    let _daemon_lock = server::lock_data_dir(&dir)?;
 
     let pid_file = pid_path(&dir);
     server::prepare_local_endpoint(&dir)?;
@@ -182,9 +191,71 @@ async fn main() -> Result<()> {
         dir.display()
     );
 
+    // Auto-discover hybrid vault index: explicit CLI flag > daemon.toml [vault].index_db > data_dir/vault.sqlite3
+    let hybrid_target: Option<PathBuf> = {
+        #[cfg(unix)]
+        let explicit = cli.hybrid_vault;
+        #[cfg(not(unix))]
+        let explicit: Option<PathBuf> = None;
+
+        explicit.or_else(|| {
+            scheduler::load_daemon_config(&dir)
+                .ok()
+                .flatten()
+                .and_then(|cfg| cfg.vault)
+                .and_then(|v| v.index_db)
+                .map(|raw| {
+                    if let Some(rest) = raw.strip_prefix("~/") {
+                        dirs::home_dir()
+                            .map(|h| h.join(rest))
+                            .unwrap_or_else(|| PathBuf::from(&raw))
+                    } else {
+                        PathBuf::from(raw)
+                    }
+                })
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    let default_db = dir.join("vault.tantivy");
+                    default_db.join("meta.json").is_file().then_some(default_db)
+                })
+        })
+    };
+
     // Build router
     scheduler::start_scheduler(std::sync::Arc::clone(&mgr), dir.clone()).await?;
-    let app = server::build_router(std::sync::Arc::clone(&mgr));
+    let mut app = server::build_router(std::sync::Arc::clone(&mgr));
+    match api::ops::OpsLayer::open(&dir) {
+        Ok(ops_layer) => {
+            info!(
+                "Operational & code memory active: {}/ops, {}/code",
+                dir.display(),
+                dir.display()
+            );
+            app = app.layer(axum::Extension(ops_layer));
+        }
+        Err(error) => {
+            warn!("Could not attach operational/code memory layer: {error}");
+        }
+    }
+    if let Some(path) = hybrid_target {
+        match api::hybrid::Hybrid::new(path.clone()) {
+            Ok(layer) => {
+                info!("Hybrid vault search active: {}", path.display());
+                app = app.layer(axum::Extension(layer));
+            }
+            Err(error) => {
+                warn!("Could not attach hybrid vault {}: {error}", path.display());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            memento_ipc::unix_socket_path(&dir),
+            fs::Permissions::from_mode(0o600),
+        );
+    }
     let http_listener = if let Some(port) = cli.http_port {
         let http_token = ensure_http_auth_token(&dir)?;
         let http_app = server::with_http_auth(app.clone(), http_token.clone().into());

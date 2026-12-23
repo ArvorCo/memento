@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use anyhow::Result;
 use colored::Colorize;
 
@@ -25,7 +27,7 @@ pub async fn run(
         QueryOutput::Compact => {
             println!(
                 "{}",
-                serde_json::to_string(&compact_response(&data, max_content_chars))?
+                serde_json::to_string(&compact_response(&data, question, max_content_chars))?
             );
             return Ok(());
         }
@@ -106,7 +108,11 @@ pub async fn run(
     Ok(())
 }
 
-fn compact_response(data: &serde_json::Value, max_content_chars: usize) -> serde_json::Value {
+fn compact_response(
+    data: &serde_json::Value,
+    question: &str,
+    max_content_chars: usize,
+) -> serde_json::Value {
     let evidence = data["results"]
         .as_array()
         .into_iter()
@@ -116,7 +122,7 @@ fn compact_response(data: &serde_json::Value, max_content_chars: usize) -> serde
                 "path": result["source_path"],
                 "chunk": result["chunk_index"],
                 "score": result["score"],
-                "excerpt": truncate_chars(result["content"].as_str().unwrap_or(""), max_content_chars),
+                "excerpt": focused_excerpt(result["content"].as_str().unwrap_or(""), question, max_content_chars),
             })
         })
         .collect::<Vec<_>>();
@@ -126,6 +132,75 @@ fn compact_response(data: &serde_json::Value, max_content_chars: usize) -> serde
         "concepts": data["key_concepts"],
         "evidence": evidence,
     })
+}
+
+fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|term| term.chars().count() >= 3)
+        .map(str::to_lowercase)
+}
+
+fn focused_excerpt(content: &str, question: &str, limit: usize) -> String {
+    if content.chars().count() <= limit || limit < 24 {
+        return truncate_chars(content, limit);
+    }
+    let query: HashSet<_> = terms(question).collect();
+    let passages: Vec<_> = content
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(|line| line.split_inclusive(". "))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let matches: Vec<HashSet<_>> = passages
+        .iter()
+        .map(|line| terms(line).filter(|term| query.contains(term)).collect())
+        .collect();
+    let mut frequency = HashMap::new();
+    for matched in &matches {
+        for term in matched {
+            *frequency.entry(term).or_insert(0usize) += 1;
+        }
+    }
+    let mut best = None;
+    for (i, (line, matched)) in passages.iter().zip(&matches).enumerate() {
+        if matched.is_empty() || line.ends_with('?') {
+            continue;
+        }
+        let score: f64 = matched
+            .iter()
+            .map(|term| 1.0 / frequency[term] as f64)
+            .sum();
+        let lower = line.to_lowercase();
+        let labeled = [
+            "decision:",
+            "decisão:",
+            "approved:",
+            "aprovado:",
+            "answer:",
+            "resposta:",
+        ]
+        .iter()
+        .any(|label| lower.trim_start_matches(['-', '*', ' ']).starts_with(label));
+        let score = score + if labeled { 0.5 } else { 0.0 };
+        if best.is_none_or(|(_, current)| score > current) {
+            best = Some((i, score));
+        }
+    }
+    let Some((index, _)) = best else {
+        return truncate_chars(content, limit);
+    };
+    let focus = passages[index];
+    // Keep a neighboring passage only if it fits without pushing out the selected evidence.
+    let mut excerpt = truncate_chars(focus, limit);
+    for neighbor in passages.iter().skip(index + 1) {
+        if excerpt.chars().count() + 1 + neighbor.chars().count() > limit {
+            break;
+        }
+        excerpt.push(' ');
+        excerpt.push_str(neighbor);
+    }
+    excerpt
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -142,6 +217,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_excerpt_prefers_answer_over_unrelated_lead_and_question() {
+        let content = format!(
+            "# Archive\n{}\nWhen is rollout approved?\nDecision: rollout approved for May 14.",
+            "Background. ".repeat(20)
+        );
+        assert_eq!(
+            focused_excerpt(&content, "When is rollout approved?", 75),
+            "Decision: rollout approved for May 14."
+        );
+    }
+
+    #[test]
     fn compact_output_bounds_unicode_evidence_and_preserves_provenance() {
         let data = serde_json::json!({
             "answer": "grounded",
@@ -155,7 +242,7 @@ mod tests {
             }]
         });
 
-        let compact = compact_response(&data, 3);
+        let compact = compact_response(&data, "wiki", 3);
 
         assert_eq!(compact["evidence"][0]["path"], "notes/ação.md");
         assert_eq!(compact["evidence"][0]["excerpt"], "áβc…");

@@ -19,24 +19,36 @@ pub struct DiscoveredDocument {
 
 /// Discover supported documents below `root` in deterministic path order.
 pub fn discover_documents(root: &Path) -> Result<Vec<DiscoveredDocument>> {
+    discover(root, false)
+}
+
+/// Fail on a partial directory scan when absence would remove indexed data.
+pub fn discover_documents_for_sync(root: &Path) -> Result<Vec<DiscoveredDocument>> {
+    discover(root, true)
+}
+
+fn discover(root: &Path, fail_on_walk_error: bool) -> Result<Vec<DiscoveredDocument>> {
     let ignore_rules = IgnoreRules::load(root)?;
     let mut documents = Vec::new();
 
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_dir() && should_skip_indexing_dir(&name) {
-                return false;
-            }
-            !ignore_rules.is_ignored(entry.path(), entry.file_type().is_dir())
-        })
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
+    for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_dir() && should_skip_indexing_dir(&name) {
+            return false;
+        }
+        !ignore_rules.is_ignored(entry.path(), entry.file_type().is_dir())
+    }) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if fail_on_walk_error => return Err(error.into()),
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
         if ignore_rules.is_ignored(entry.path(), false) || !is_supported_document(entry.path()) {
             continue;
         }

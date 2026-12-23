@@ -132,12 +132,16 @@ Request:
 
 ```json
 {
-  "query": "What did we decide about authentication?",
-  "top_k": 5
+  "query": "What appliance did I buy 10 days ago?",
+  "top_k": 5,
+  "reference_date": "2026-08-20"
 }
 ```
 
-`top_k` defaults to 10 when omitted.
+`top_k` defaults to 10 when omitted. `reference_date` is optional and must be a
+valid `YYYY-MM-DD` calendar date. Omit it for interactive queries, which resolve
+relative-time language against the machine's current local date; supply it when
+replaying historical questions or evaluations.
 
 ```bash
 curl -H "Authorization: Bearer $token" \

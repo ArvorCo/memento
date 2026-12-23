@@ -28,6 +28,8 @@ pub(super) struct LexicalCandidate {
     pub semantic_score: f64,
     pub query_coverage: f64,
     pub graph_score: f64,
+    pub passage_score: f64,
+    pub semantic_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -262,7 +264,7 @@ impl LexicalIndex {
         }
 
         let mut expansion_terms = semantic_boosts.iter().collect::<Vec<_>>();
-        expansion_terms.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+        expansion_terms.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
         expansion_terms.truncate(MAX_SEMANTIC_EXPANSION_TERMS);
         for (token_id, boost) in expansion_terms {
             if let Some(postings) = self.body_postings.get(token_id) {
@@ -301,18 +303,24 @@ impl LexicalIndex {
                 };
                 let has_direct_evidence =
                     accumulator.matched_groups > 0 || accumulator.metadata_hits > 0;
+                let semantic_score = if has_direct_evidence {
+                    0.0
+                } else {
+                    accumulator.semantic_score
+                };
                 let satisfies_numeric_constraint = numeric_metadata_terms >= 3
                     && accumulator.numeric_metadata_hits == numeric_metadata_terms;
-                let prefilter_score = (lexical_score * 0.80)
-                    + (metadata_score * 0.40)
-                    + (accumulator.semantic_score * 0.10);
+                let prefilter_score =
+                    (lexical_score * 0.80) + (metadata_score * 0.40) + (semantic_score * 0.10);
                 (
                     LexicalCandidate {
                         chunk_idx,
                         lexical_score,
-                        semantic_score: accumulator.semantic_score,
+                        semantic_score,
                         query_coverage: query_coverage.clamp(0.0, 1.0),
                         graph_score: 0.0,
+                        passage_score: 0.0,
+                        semantic_only: !has_direct_evidence,
                     },
                     prefilter_score,
                     has_direct_evidence,
@@ -333,14 +341,27 @@ impl LexicalIndex {
             .partition(|(_, _, has_direct_evidence, _)| *has_direct_evidence);
         let sort_candidates = |candidates: &mut Vec<(LexicalCandidate, f64, bool, bool)>| {
             candidates.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                b.1.total_cmp(&a.1)
                     .then_with(|| a.0.chunk_idx.cmp(&b.0.chunk_idx))
             });
         };
         sort_candidates(&mut numeric_constraint);
         sort_candidates(&mut direct);
         sort_candidates(&mut semantic_only);
+
+        // Recall-only is a document-level contract, not merely a chunk-level
+        // one. If any chunk in a document matched the query directly, adding a
+        // semantic-only sibling can otherwise become that document's best
+        // chunk and silently alter its class, temporal and aggregate scores.
+        let direct_doc_ids = numeric_constraint
+            .iter()
+            .chain(&direct)
+            .filter_map(|(candidate, _, _, _)| self.document_id_for_chunk(candidate.chunk_idx))
+            .collect::<HashSet<_>>();
+        semantic_only.retain(|(candidate, _, _, _)| {
+            self.document_id_for_chunk(candidate.chunk_idx)
+                .is_none_or(|doc_id| !direct_doc_ids.contains(&doc_id))
+        });
         numeric_constraint.extend(direct);
         let mut direct = numeric_constraint;
         direct.extend(semantic_only);
@@ -431,6 +452,50 @@ impl LexicalIndex {
                     semantic_score: 0.0,
                     query_coverage: 0.0,
                     graph_score: *graph_score,
+                    passage_score: 0.0,
+                    semantic_only: false,
+                });
+            }
+        }
+    }
+
+    pub fn apply_passage_scores(
+        &self,
+        candidates: &mut Vec<LexicalCandidate>,
+        scores: &HashMap<DocId, f64>,
+        max_extra_documents: usize,
+    ) {
+        let mut existing = candidates
+            .iter()
+            .map(|candidate| candidate.chunk_idx)
+            .collect::<HashSet<_>>();
+        for candidate in candidates.iter_mut() {
+            let Some(doc_id) = self.document_id_for_chunk(candidate.chunk_idx) else {
+                continue;
+            };
+            candidate.passage_score = scores.get(&doc_id).copied().unwrap_or(0.0);
+        }
+
+        let mut ranked = scores.iter().collect::<Vec<_>>();
+        ranked.sort_by(|left, right| right.1.total_cmp(left.1).then_with(|| left.0.cmp(right.0)));
+        for (doc_id, passage_score) in ranked.into_iter().take(max_extra_documents) {
+            let Some(chunk_idx) = self
+                .document_chunk_indices
+                .get(doc_id)
+                .and_then(|indices| indices.first())
+                .copied()
+            else {
+                continue;
+            };
+            if existing.insert(chunk_idx) {
+                candidates.push(LexicalCandidate {
+                    chunk_idx,
+                    lexical_score: 0.0,
+                    semantic_score: 0.0,
+                    query_coverage: 0.0,
+                    graph_score: 0.0,
+                    passage_score: *passage_score,
+                    semantic_only: false,
                 });
             }
         }
@@ -621,6 +686,45 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].chunk_idx, 0);
         assert_eq!(results[0].query_coverage, 1.0);
+    }
+
+    #[test]
+    fn semantic_expansion_does_not_rerank_direct_evidence() {
+        let chunks = vec![
+            chunk(0, 0, "direct-expanded.md", vec![7, 42]),
+            chunk(1, 1, "direct-only.md", vec![7]),
+        ];
+        let documents = vec![
+            document(0, "direct-expanded.md", "Expanded"),
+            document(1, "direct-only.md", "Direct"),
+        ];
+        let index = LexicalIndex::build(&chunks, &documents);
+        let boosts = HashMap::from([(42, 1.0)]);
+
+        let results = index.candidates(&[vec![7]], &[], &boosts, 10);
+
+        assert!(results.iter().all(|result| result.semantic_score == 0.0));
+    }
+
+    #[test]
+    fn semantic_expansion_does_not_replace_a_direct_sibling_chunk() {
+        let chunks = vec![
+            chunk(0, 0, "mixed.md", vec![7]),
+            chunk(1, 0, "mixed.md", vec![42, 42]),
+            chunk(2, 1, "semantic.md", vec![42]),
+        ];
+        let documents = vec![
+            document(0, "mixed.md", "Mixed"),
+            document(1, "semantic.md", "Semantic"),
+        ];
+        let index = LexicalIndex::build(&chunks, &documents);
+        let boosts = HashMap::from([(42, 1.0)]);
+
+        let results = index.candidates(&[vec![7]], &[], &boosts, 10);
+
+        assert!(results.iter().any(|result| result.chunk_idx == 0));
+        assert!(results.iter().any(|result| result.chunk_idx == 2));
+        assert!(!results.iter().any(|result| result.chunk_idx == 1));
     }
 
     #[test]

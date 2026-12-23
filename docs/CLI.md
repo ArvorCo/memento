@@ -18,7 +18,9 @@
 
 Running an operational `memento` command automatically waits for or attempts to
 start the daemon. `memento init` and `memento doctor` have their own lifecycle
-handling.
+handling. `memento search` (aliases: `vault`, `vs`) uses a local Tantivy (Lucene
+in Rust) document index directly and optionally fuses Memento's learned
+eigenvectors via `--semantic` / `--hybrid`.
 
 ## `memento`
 
@@ -26,13 +28,23 @@ handling.
 Usage: memento <COMMAND>
 
 Commands:
-  init    Generate initial daemon and vault sync config
-  doctor  Validate config, feeder paths, and runtime health
-  import  Import sessions or files into memory
-  sync    Sync an existing source without duplicating content
-  query   Query your memories
-  status  Show memory status
-  learn   Recompute learned spectral signals
+  search     High-speed full-text & eigenvector hybrid vault search (aliases: vault, vs)
+  init       Generate initial daemon and vault sync config
+  doctor     Validate config, feeder paths, and runtime health
+  import     Import sessions or files into memory
+  sync       Sync an existing source without duplicating content
+  query      Query your memories
+  status     Show memory status
+  learn      Recompute learned spectral signals
+  preflight  Build a token-budgeted preflight context pack across all memory planes
+  diagnose   Match an error or stack trace against known fixes and related code symbols
+  remember   Store a distilled operational memory (command, tool_recipe, error_fix, decision, env_fact, preference, handoff)
+  handoff    Save an active working checkpoint for the next agent or session
+  ops        List, search, or inspect operational memory & tool cache statistics
+  code       Structural code memory (Tree-sitter AST index, symbol search, call/test graph)
+  graph      Emit unified knowledge graph (views: vault, code, all — Aginus v2 schema)
+  orphans    List orphan Markdown note IDs in a vault
+  hygiene    Generate safe vault hygiene suggestions (link_orphan, create_moc, promote_session_note)
 ```
 
 Use `memento <command> --help` for the contract installed on your machine.
@@ -48,6 +60,7 @@ Usage: memento init [OPTIONS]
 Options:
   --preset <PRESET>          auto, mac, linux, or windows [default: auto]
   --vault-root <PATH>        Vault to create or reuse [default: ~/MementoVault]
+  --projects-root <PATH>     Projects / code workspace to create or reuse (alias: --workspace-root)
   --schedule <INTERVAL>      Default feeder interval [default: 8h]
   --force                    Overwrite changed generated config files
 ```
@@ -362,3 +375,152 @@ Keep the separator `--` between Cargo arguments and application arguments.
 
 Database DSN variable names are user-defined through `dsn_env`; see
 [Configuration](CONFIGURATION.md#database-sources).
+
+### `memento preflight`, `diagnose`, `remember`, `handoff`, `ops`, and `code`
+
+Universal Operational Memory and Structural Code Memory let agents retrieve
+high-signal context within a strict token budget instead of reading whole source
+files or repeating failed commands. Full design spec:
+[OPERATIONAL_MEMORY_SPEC.md](OPERATIONAL_MEMORY_SPEC.md).
+
+```bash
+# Single token-budgeted preflight context pack before starting a task
+memento preflight "fix hybrid ranking" --repo memento --budget 1500
+
+# Index a local repository (Rust, TypeScript/TSX, JavaScript, Python) via Tree-sitter AST
+memento code index /path/to/repo --repo myrepo
+
+# Search symbols by identifier, signature, or natural language (returns exact Lstart-Lend + callers + tests)
+memento code search "search_hybrid_question" --repo myrepo --limit 5
+
+# Inspect definitions, callers, callees, and related tests in < 1 ms
+memento code graph "search_hybrid_question" --repo myrepo
+memento code repos
+
+# Diagnose an error or stack trace against known fixes + related symbols
+memento diagnose "memory arena in bytes per thread" --repo myrepo
+
+# Store verified operational memories (secrets are redacted automatically)
+memento remember error_fix --repo myrepo --title "Arena floor" --content "Use >= 20 MB per thread" --tags tantivy
+memento remember command --repo myrepo --title "Run unit tests" --command "cargo test -p libmemento" --content "Fast core test suite"
+memento remember decision --repo myrepo --decision-id search-engine --title "Use Tantivy 0.27" --content "Replaces SQLite FTS5 & Meilisearch"
+memento handoff --repo myrepo --title "Next session" --content "Deploy release build and verify"
+
+# Inspect operational memory and tool cache savings
+memento ops list --repo myrepo
+memento ops search "tantivy" --repo myrepo
+memento ops stats
+```
+
+# Unified 3-view Knowledge Graph (vault, code, all — Aginus v2 schema)
+memento graph --vault /path/to/vault --json
+memento graph --code /path/to/repo --json
+memento graph --vault /path/to/vault --projects /path/to/projects --view all --json
+memento orphans --vault /path/to/vault --json
+memento hygiene --vault /path/to/vault --json
+
+### `memento search` — high-speed full-text & eigenvector hybrid vault search
+
+Use `memento search` (aliases: `memento vault`, `memento vs`) when you need fast
+full-text search over note paths, metadata, tags, filters, or Obsidian links. A
+hit is **one note**, not a chunk. Pass `--semantic` (or `--hybrid`) to fuse
+Memento's learned eigenvectors from `mementod` directly into the FTS5/BM25F ranker
+for conceptual and paraphrase recall. Use `memento query` for grounded extractive
+answers and chunk-level memory retrieval. The note index uses SQLite FTS5 with
+prefix indexes and BM25F, not Meilisearch, and needs no external service or API key.
+
+```bash
+cargo build --release --locked -p memento-cli
+target/release/memento search index --root "/path/to/vault" --smart --json
+target/release/memento search "release decision" --dir projects --limit 3 --json
+target/release/memento search "arquitetura de autenticação" --semantic --limit 5
+target/release/memento search links-to "Release Decision" --json
+target/release/memento vs agent my-agent --all --jsonl --fields path,title,mtime
+```
+
+Use `--db FILE` for an isolated index or a second vault. Otherwise the file is
+`vault.sqlite3` under `MEMENTO_DATA_DIR` (default `~/.memento`). If `--root` is
+omitted on `index`, the CLI uses `[vault].root` from `daemon.toml`. An existing
+database is bound to its canonical source root. The database contains local copies
+of Markdown text; put it in the same access boundary as the vault. Dot-prefixed
+paths, `node_modules` and symlinks are excluded.
+
+Run `index` again after Markdown changes. It scans paths and file metadata but
+only reads and reindexes changed notes, removes deleted paths, and handles a
+rename as add+delete in one transaction. It does not rewrite vault notes or their
+wikilinks. An unfinished refresh is not visible to readers. A feeder can invoke
+`memento vault index --root ROOT --db FILE --json` **once after a successful
+Markdown batch**; do not refresh once per file or send chunks to this index.
+Rust services can use `libmemento::vault_search::VaultIndex` with the
+`vault-search` feature. Existing scheduled jobs are unchanged.
+
+#### Installed `vs` v2 contract
+
+| Area | Supported commands and flags |
+| --- | --- |
+| Search | Default positional search, explicit `search`, `count QUERY`, and `--count`; `""` browses all notes. `help`, `-h`, `--help`; native command alias `memento vs`. |
+| Analytics | `stats`, `facets`, `orphans` (no outgoing links, not zero graph degree), `top` (link count descending), `recent [N]` (mtime descending). |
+| Graph and agents | `links-to TITLE_OR_PATH` (backlinks), `links-from PATH` (outgoing targets), `path PATH`, `agent NAME` (matches `agents/NAME` including descendants). `agent` also accepts `agents/NAME`. Wikilink display aliases and heading anchors do not change the link target. |
+| Combinable filters | `--dir`, `--subdir`, `--tag`, `--ext`, `--after YYYY-MM-DD`, `--before YYYY-MM-DD`, `--has-links` / `--no-links`, `--min-links`, `--max-links`. Both dates are inclusive local dates. A slash in `--dir` is shorthand for `--subdir`; it matches the indexed first two path components, not an arbitrary-depth prefix. |
+| Sort and page | `--sort FIELD:asc\|desc` where FIELD is `mtime`, `links_count` or `size`; `--limit` 0–1000 (default 15), `--offset` (default 0). Explicit `--limit` overrides `recent N`. |
+| Output | Human, `--compact`, `--no-color` / `NO_COLOR`, JSON envelope (`--json`), one hit per line (`--jsonl`), `--quiet` / `-q`, and `--tsv` (`path<TAB>title<TAB>local date`). `--fields` accepts `path,title,dir,subdir,tags,mtime,snippet,links_count,size,score`; projecting `mtime` also yields `mtime_iso`. |
+| `--all` | For list commands, human/quiet/JSONL/TSV start from offset zero and ignore page size. Bounded `--json` and `links-to` keep their normal pagination, as in the installed CLI. For a path-only agent stream, use `agent NAME --all -q` (bounded agent quiet historically includes a heading). |
+
+The installed executable defines no extra named subcommand aliases beyond
+implicit `search`; `-q` and `-h` are flag aliases. In JSON, snippets may contain
+bold match markers; use `excerpt` for plain text, and use `path` or
+`obsidian_url` for provenance. `stats` omits backend-specific `meili_url`.
+TSV/JSON field envelopes are intended for parsers; human text and colors are
+not byte-identical.
+
+Ranking is intentionally not advertised as identical. SQLite uses weighted
+BM25 over title/body/path, phrase matching, accent folding and last-token
+prefix matching. When no hit matches all literal terms inside the requested
+filters, the engine tries bounded typo correction (one edit for 5–8 characters,
+two for 9 or more; transpositions count as one, first-character changes cost
+two) and progressively drops unquoted terms from the right. Each shorter tier
+tries literal before corrected terms. It never relaxes quotes, filters, or
+numbers via typo correction. Only the first nonempty tier is returned; results
+are not padded with weaker matches. Matching the legacy typo settings and scores
+exactly is not guaranteed: the local vocabulary caps expansions at eight per
+term, Meilisearch may return partial matches alongside exact ones, and the
+rankers differ. Ties use path for
+deterministic pagination. Counts are exact over the local snapshot and may
+differ from a stale or differently configured legacy index. SQLite searches the
+whole indexed body; legacy ingestion truncates the searchable body and link
+list. The note parser accepts common frontmatter tag lists, not arbitrary
+YAML. Frontmatter aliases are not a separate lookup field. Only Markdown is
+indexed.
+
+Reproduce the document-level contract experiment (the legacy comparator alone
+runs an isolated Meilisearch instance on loopback):
+
+```bash
+cargo build --locked -p memento-cli
+uv run python tools/benchmarks/vault_vs_compat.py --vs /path/to/vs
+uv run python tools/benchmarks/vault_vs_compat.py --native-only
+uv run python tools/benchmarks/vault_relevance.py --vs /path/to/vs
+```
+
+#### Verify consumers before replacing legacy search
+
+Keep the legacy executable, index, and writers running. Build an independent
+native index from the same Markdown snapshot. Verify that the two sides indexed
+the same paths and revisions before treating differences as ranking regressions.
+
+Run `uv run python tools/benchmarks/vault_consumer_shadow.py --db /path/to/shadow.sqlite3 --cases /path/to/private-cases.json`.
+Each JSON case supplies `name`, explicit read-only `args`, and `format`
+(`json`, `jsonl`, `tsv`, `paths`, or `count`). Optional `keys` specify the
+consumer's actual projection (for example `hits.path`, `total`, and `offset`);
+`required_paths` allows ranking differences without permitting missing gold
+sources. Use `exit` for failure cases. Reports omit raw output.
+
+Require strict equality for parsed metadata, counts, sort, paging and failure
+behavior on a matched snapshot. Compare the consumer's final artifact as well
+as its CLI input. For ranked queries use independently labeled required sources,
+Top 1/Top 3/MRR, and no-result checks, not engine score equality. Direct
+HTTP/SDK clients are not protocol-compatible with the native CLI; migrate each
+caller or verify an explicit adapter before switching it. Never redirect the
+legacy port. Switch one caller at a time via a configurable executable and
+keep `/usr/local/bin/vs` usable for immediate rollback. Revert the caller on a
+freshness, parser, required-source or latency regression.

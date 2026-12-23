@@ -8,7 +8,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -30,23 +30,26 @@ fn pid_path() -> PathBuf {
 }
 
 pub(super) async fn ensure_daemon() -> Result<()> {
-    if connect().await.is_ok() {
+    let data_dir = data_dir();
+    if connect_at(&data_dir).await.is_ok() {
         return Ok(());
     }
 
-    fs::create_dir_all(data_dir())?;
+    fs::create_dir_all(&data_dir)?;
     if !daemon_process_is_alive() {
-        start_daemon()?;
+        start_daemon(&data_dir)?;
     }
 
     for _ in 0..120 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if connect().await.is_ok() {
+        if connect_at(&data_dir).await.is_ok() {
             return Ok(());
         }
     }
 
-    connect().await.context("mementod did not start")?;
+    connect_at(&data_dir)
+        .await
+        .context("mementod did not start")?;
     Ok(())
 }
 
@@ -94,12 +97,14 @@ pub(super) fn process_is_alive(pid: i32) -> bool {
     }
 }
 
-fn start_daemon() -> Result<()> {
+fn start_daemon(data_dir: &Path) -> Result<()> {
     let exe = which_mementod()?;
 
     #[cfg(unix)]
     Command::new(&exe)
         .arg("--foreground")
+        .arg("--data-dir")
+        .arg(data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -115,6 +120,8 @@ fn start_daemon() -> Result<()> {
 
         Command::new(&exe)
             .arg("--foreground")
+            .arg("--data-dir")
+            .arg(data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -123,6 +130,82 @@ fn start_daemon() -> Result<()> {
             .context("Failed to start mementod")?;
     }
     Ok(())
+}
+
+/// Fresh daemon used by public benchmarks whose protocol requires one isolated
+/// memory store per evaluation case.
+pub(super) struct IsolatedDaemon {
+    child: Child,
+    data_dir: PathBuf,
+}
+
+impl IsolatedDaemon {
+    pub(super) async fn start(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let exe = which_mementod()?;
+        let mut command = Command::new(&exe);
+        command
+            .arg("--foreground")
+            .arg("--data-dir")
+            .arg(data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        }
+
+        let child = command
+            .spawn()
+            .context("Failed to start isolated mementod")?;
+        let daemon = Self {
+            child,
+            data_dir: data_dir.to_path_buf(),
+        };
+
+        for _ in 0..200 {
+            if connect_at(&daemon.data_dir).await.is_ok() {
+                return Ok(daemon);
+            }
+            if !process_is_alive(daemon.child.id() as i32) {
+                anyhow::bail!("isolated mementod exited before becoming ready");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        anyhow::bail!("isolated mementod did not start within 5 seconds")
+    }
+
+    pub(super) async fn post(&self, path: &str, body: &str) -> Result<String> {
+        post_at(&self.data_dir, path, body).await
+    }
+
+    pub(super) fn stop(mut self) -> Result<()> {
+        if process_is_alive(self.child.id() as i32) {
+            self.child
+                .kill()
+                .context("Failed to stop isolated mementod")?;
+        }
+        self.child
+            .wait()
+            .context("Failed to reap isolated mementod")?;
+        Ok(())
+    }
+}
+
+impl Drop for IsolatedDaemon {
+    fn drop(&mut self) {
+        if process_is_alive(self.child.id() as i32) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
 }
 
 fn which_mementod() -> Result<PathBuf> {
@@ -146,23 +229,25 @@ fn which_mementod() -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-async fn connect_stream() -> Result<UnixStream> {
-    let socket = memento_ipc::unix_socket_path(&data_dir());
+async fn connect_stream(data_dir: &Path) -> Result<UnixStream> {
+    let socket = memento_ipc::unix_socket_path(data_dir);
     UnixStream::connect(&socket)
         .await
         .with_context(|| format!("Cannot connect to mementod at {}", socket.display()))
 }
 
 #[cfg(windows)]
-async fn connect_stream() -> Result<NamedPipeClient> {
-    let pipe = memento_ipc::windows_pipe_name(&data_dir());
+async fn connect_stream(data_dir: &Path) -> Result<NamedPipeClient> {
+    let pipe = memento_ipc::windows_pipe_name(data_dir);
     memento_ipc::connect_windows_pipe(&pipe)
         .await
         .with_context(|| format!("Cannot connect to mementod at {pipe}"))
 }
 
-async fn connect() -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
-    let stream = connect_stream().await?;
+async fn connect_at(
+    data_dir: &Path,
+) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+    let stream = connect_stream(data_dir).await?;
     let io = TokioIo::new(stream);
     let (sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -174,7 +259,11 @@ async fn connect() -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>
 }
 
 pub(super) async fn post(path: &str, body: &str) -> Result<String> {
-    let mut sender = connect().await?;
+    post_at(&data_dir(), path, body).await
+}
+
+async fn post_at(data_dir: &Path, path: &str, body: &str) -> Result<String> {
+    let mut sender = connect_at(data_dir).await?;
     let request = Request::builder()
         .method("POST")
         .uri(path)

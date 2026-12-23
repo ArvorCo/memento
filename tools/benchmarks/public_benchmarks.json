@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "benchmarks": {
+    "locomo": {
+      "title": "LoCoMo dialog retrieval",
+      "dataset": {
+        "path": "research/benchmarks/locomo/locomo10.json",
+        "url": "https://raw.githubusercontent.com/snap-research/locomo/cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc/data/locomo10.json",
+        "revision": "cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc",
+        "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+        "size_bytes": 2805274,
+        "license": "CC-BY-NC-4.0",
+        "license_url": "https://github.com/snap-research/locomo/blob/cbfbc1dba6bc53d00625212a0f22d55ffee7c1fc/LICENSE.txt"
+      },
+      "runner": {
+        "name": "locomo",
+        "top_k": 50,
+        "default_report": "research/reports/locomo-public.json"
+      },
+      "accepted_report": {
+        "equal": {
+          "benchmark": "LoCoMo",
+          "engine_version": "0.3.0",
+          "top_k": 50,
+          "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+          "dataset_questions": 1986,
+          "scored_questions": 1982,
+          "memento_ranking_sha256": "728ae0b2d45e01601b6433db676afb76b4a53406819f63f24cc188f1d253dc9f",
+          "bm25_ranking_sha256": "e3e407adac087a5eb200fe505d9364e44a2a824b9a492c306c5e5c7bf7d8c6aa"
+        },
+        "metrics": {
+          "memento.macro_evidence_recall_at.5": 0.6596962404716714,
+          "memento.macro_evidence_recall_at.10": 0.7372011429520106,
+          "memento.macro_evidence_recall_at.25": 0.8276364694137032,
+          "memento.macro_evidence_recall_at.50": 0.8746692977247073,
+          "memento.ndcg_at.10": 0.5561590057856698,
+          "memento.mrr": 0.5236816188599919
+        }
+      }
+    },
+    "longmemeval": {
+      "title": "LongMemEval-S cleaned flat retrieval",
+      "dataset": {
+        "path": "research/benchmarks/longmemeval/longmemeval_s_cleaned.json",
+        "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json",
+        "revision": "98d7416c24c778c2fee6e6f3006e7a073259d48f",
+        "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+        "size_bytes": 277383467,
+        "license": "MIT",
+        "license_url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/blob/98d7416c24c778c2fee6e6f3006e7a073259d48f/README.md"
+      },
+      "runner": {
+        "name": "longmemeval",
+        "top_k": 10,
+        "default_report": "research/reports/longmemeval-public.json"
+      },
+      "accepted_report": {
+        "equal": {
+          "benchmark": "LongMemEval-S cleaned",
+          "engine_version": "0.3.0",
+          "top_k": 10,
+          "dataset_sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+          "dataset_cases": 500,
+          "scored_cases": 419,
+          "memento_ranking_sha256": "84f92ae9bd4a9986ae792834adb4cf11013726fcf38269e7d630a4bd6c4e0435",
+          "official_flat_bm25_ranking_sha256": "e8ddad627ff11d7692a80174f6681065d51b17249523c07abe3245716347b3c1"
+        },
+        "metrics": {
+          "memento.recall_any_at.5": 0.9880668257756563,
+          "memento.recall_all_at.10": 0.9379474940334129,
+          "memento.ndcg_at.10": 0.9143602137259256,
+          "memento.mrr": 0.9115420312914345
+        }
+      }
+    }
+  }
+}

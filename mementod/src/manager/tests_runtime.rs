@@ -148,6 +148,7 @@ async fn test_restart_loads_runtime_segments_without_legacy_fallback() {
         .query(&QueryRequest {
             query: "runtime segments".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -180,6 +181,7 @@ async fn test_learn_publishes_embedding_segment() {
 
     let learn = mgr.learn().await.unwrap();
     assert!(learn.eigenvectors_computed > 0);
+    assert!(mgr.state.read().await.matrix.compressed_view().is_some());
 
     let manifest_store = ManifestStore::init(dir.path()).unwrap();
     let manifest = manifest_store.load_current().unwrap().unwrap();

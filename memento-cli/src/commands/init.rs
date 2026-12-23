@@ -105,14 +105,18 @@ enum WriteOutcome {
 pub async fn run(
     preset: &str,
     vault_root: Option<&str>,
+    projects_root: Option<&str>,
     schedule: &str,
     force: bool,
+    configure_only: bool,
 ) -> Result<()> {
     let requested_preset = Preset::parse(preset)?;
-    let plan = build_plan(requested_preset, vault_root, schedule)?;
+    let plan = build_plan(requested_preset, vault_root, projects_root, schedule)?;
+    super::doctor::parse_interval(schedule)?;
 
     fs::create_dir_all(&plan.config_dir)?;
     fs::create_dir_all(&plan.vault_root)?;
+    fs::create_dir_all(&plan.workspace_root)?;
     fs::create_dir_all(&plan.sync_state_dir)?;
 
     let daemon_outcome = write_if_needed(
@@ -137,6 +141,11 @@ pub async fn run(
         "  {:<18} {}",
         "Vault Root:".dimmed(),
         plan.vault_root.display().to_string().bold()
+    );
+    println!(
+        "  {:<18} {}",
+        "Projects Root:".dimmed(),
+        plan.workspace_root.display().to_string().bold()
     );
     println!(
         "  {:<18} {}",
@@ -175,6 +184,10 @@ pub async fn run(
         );
     }
 
+    if configure_only {
+        return Ok(());
+    }
+
     match client::ensure_daemon_running(std::time::Duration::from_secs(30)).await {
         Ok(()) => println!(
             "\n{} {}",
@@ -205,6 +218,7 @@ pub async fn run(
 fn build_plan(
     requested_preset: Preset,
     vault_root: Option<&str>,
+    projects_root: Option<&str>,
     schedule: &str,
 ) -> Result<InitPlan> {
     let home = dirs::home_dir().context("Could not determine home directory for onboarding")?;
@@ -214,7 +228,7 @@ fn build_plan(
     let config_dir = data_dir.join("config");
     let preset = requested_preset.resolve();
     let vault_root = vault_root
-        .map(PathBuf::from)
+        .map(crate::config::expand_user_path)
         .unwrap_or_else(|| default_vault_root(&home, preset));
     let sync_state_dir = data_dir.join("sync");
     let daemon_config_path = config_dir.join("daemon.toml");
@@ -235,7 +249,9 @@ fn build_plan(
             Preset::Linux | Preset::Auto => &[][..],
         },
     );
-    let workspace_root = default_workspace_root(&home, preset);
+    let workspace_root = projects_root
+        .map(crate::config::expand_user_path)
+        .unwrap_or_else(|| default_workspace_root(&home, preset));
     let downloads_root = home.join("Downloads");
 
     Ok(InitPlan {
@@ -340,26 +356,29 @@ fn render_daemon_config(plan: &InitPlan) -> String {
             "[vault]\n",
             "root = \"{}\"\n",
             "vault_sync_config = \"{}\"\n\n",
+            "[code]\n",
+            "workspace_root = \"{}\"\n",
+            "index_markdown = true\n\n",
             "[vault_sync_runner]\n",
             "command = [{}]\n",
             "{}\n",
             "[scheduler]\n",
-            "enabled = {}\n",
+            "enabled = true\n",
             "default_interval = \"{}\"\n",
-            "run_on_start = {}\n",
+            "run_on_start = true\n",
             "batch_updates = true\n\n",
             "[[scheduler.jobs]]\n",
             "name = \"vault-sync\"\n",
-            "enabled = {}\n",
-            "type = \"vault_sync\"\n",
+            "enabled = true\n",
+            "type = \"{}\"\n",
             "config = \"{}\"\n",
-            "command = \"run-all\"\n",
-            "interval = \"{}\"\n",
+            "command = \"{}\"\n",
         ),
         toml_path(&plan.data_dir),
         transport,
         toml_path(&plan.vault_root),
         toml_path(&plan.vault_sync_config_path),
+        toml_path(&plan.workspace_root),
         plan.vault_sync_runner
             .command
             .iter()
@@ -371,12 +390,18 @@ fn render_daemon_config(plan: &InitPlan) -> String {
             .as_ref()
             .map(|path| format!("working_dir = \"{}\"", toml_path(path)))
             .unwrap_or_else(|| "# working_dir intentionally unset".to_string()),
-        plan.vault_sync_runner.is_available(),
         plan.schedule_interval,
-        false,
-        plan.vault_sync_runner.is_available(),
+        if plan.vault_sync_runner.is_available() {
+            "vault_sync"
+        } else {
+            "vault_index"
+        },
         toml_path(&plan.vault_sync_config_path),
-        plan.schedule_interval,
+        if plan.vault_sync_runner.is_available() {
+            "run-all"
+        } else {
+            "index"
+        },
     )
 }
 
@@ -400,13 +425,15 @@ fn render_vault_sync_config(plan: &InitPlan) -> String {
     if let Some(path) = &plan.desktop_root {
         append_markdown_root(&mut out, "desktop", path, "desktop", &[".md", ".txt"]);
     }
-    append_markdown_root(
-        &mut out,
-        "workspace",
-        &plan.workspace_root,
-        "projects",
-        &[".md"],
-    );
+    if plan.workspace_root.is_dir() {
+        append_markdown_root(
+            &mut out,
+            "workspace",
+            &plan.workspace_root,
+            "projects",
+            &[".md"],
+        );
+    }
 
     writeln!(out, "[linking]").unwrap();
     writeln!(out, "enabled = true").unwrap();
@@ -622,23 +649,23 @@ fn write_if_needed(path: &Path, contents: &str, force: bool) -> Result<WriteOutc
 }
 
 fn resolve_vault_sync_runner() -> VaultSyncRunnerPlan {
-    if let Some(repo_root) = resolve_repo_root() {
+    if let Some(command) = find_command("memento-vault-sync") {
+        return VaultSyncRunnerPlan {
+            command: vec![command.display().to_string()],
+            working_dir: None,
+        };
+    }
+
+    if let (Some(repo_root), Some(uv)) = (resolve_repo_root(), find_command("uv")) {
         return VaultSyncRunnerPlan {
             command: vec![
-                "uv".to_string(),
+                uv.display().to_string(),
                 "run".to_string(),
                 "python".to_string(),
                 "-m".to_string(),
                 "tools.vault_sync.cli".to_string(),
             ],
             working_dir: Some(repo_root),
-        };
-    }
-
-    if let Some(command) = find_command("memento-vault-sync") {
-        return VaultSyncRunnerPlan {
-            command: vec![command.display().to_string()],
-            working_dir: None,
         };
     }
 
@@ -764,16 +791,17 @@ mod tests {
         assert!(rendered.contains("[vault_sync_runner]"));
         assert!(rendered.contains("command = [\"uv\"]"));
         assert!(rendered.contains("default_interval = \"8h\""));
-        assert!(rendered.contains("run_on_start = false"));
+        assert!(rendered.contains("run_on_start = true"));
         assert!(rendered.contains("command = \"run-all\""));
     }
 
     #[test]
-    fn daemon_config_disables_scheduler_without_optional_feeder() {
+    fn daemon_config_indexes_vault_without_optional_feeder() {
         let tmp = tempfile::tempdir().unwrap();
         let mut plan = build_plan(
             Preset::Linux,
             Some(tmp.path().join("vault").to_str().unwrap()),
+            Some(tmp.path().join("projects").to_str().unwrap()),
             "8h",
         )
         .unwrap();
@@ -785,8 +813,9 @@ mod tests {
         let rendered = render_daemon_config(&plan);
 
         assert!(rendered.contains("command = []"));
-        assert!(rendered.contains("enabled = false"));
-        assert!(rendered.contains("run_on_start = false"));
+        assert!(rendered.contains("enabled = true"));
+        assert!(rendered.contains("type = \"vault_index\""));
+        assert!(rendered.contains("run_on_start = true"));
         assert!(format_runner_command(
             &plan.vault_sync_runner,
             &plan.vault_sync_config_path,
@@ -801,6 +830,7 @@ mod tests {
         let mut plan = build_plan(
             Preset::Linux,
             Some(tmp.path().join("vault").to_str().unwrap()),
+            Some(tmp.path().join("projects").to_str().unwrap()),
             "8h",
         )
         .unwrap();

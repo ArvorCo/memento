@@ -134,3 +134,248 @@ pub struct LearnResponse {
     pub coherence_after: f64,
     pub eigenvectors_computed: usize,
 }
+
+// ---------------------------------------------------------------------------
+// Universal Operational Memory & Structural Code Memory MCP models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreflightToolRequest {
+    /// Short description of the task you are starting.
+    pub task: String,
+    /// Optional repository name to prioritize (e.g., "memento", "aginus").
+    pub repo: Option<String>,
+    /// Strict token budget for the packed context block (300-8000, default 1500).
+    pub token_budget: Option<usize>,
+    /// Include structural code symbols and exact line spans (default true).
+    pub include_code: Option<bool>,
+    /// Include relevant vault notes if budget permits (default true).
+    pub include_vault: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OpsRecordDto {
+    pub id: String,
+    pub kind: String,
+    pub repo: String,
+    pub title: String,
+    pub content: String,
+    pub command: Option<String>,
+    pub error_signature: Option<String>,
+    pub file_path: Option<String>,
+    pub symbol: Option<String>,
+    pub decision_id: Option<String>,
+    pub tags: Vec<String>,
+    pub status: String,
+    pub use_count: u64,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OpsHitDto {
+    pub record: OpsRecordDto,
+    pub score: f64,
+    pub stale_warning: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CodeHitDto {
+    pub repo: String,
+    pub file_path: String,
+    pub lang: String,
+    pub symbol: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub signature: String,
+    pub doc: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub is_test: bool,
+    pub callers: Vec<String>,
+    pub related_tests: Vec<String>,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightVaultNoteDto {
+    pub source_path: String,
+    pub score: f64,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightResponse {
+    pub task: String,
+    pub repo: Option<String>,
+    pub budget_tokens: usize,
+    pub estimated_tokens: usize,
+    pub took_ms: f64,
+    pub semantic_terms: Vec<String>,
+    pub handoffs: Vec<OpsHitDto>,
+    pub pitfalls: Vec<OpsHitDto>,
+    pub code_symbols: Vec<CodeHitDto>,
+    pub commands: Vec<OpsHitDto>,
+    pub decisions: Vec<OpsHitDto>,
+    pub env_and_prefs: Vec<OpsHitDto>,
+    pub vault_notes: Vec<PreflightVaultNoteDto>,
+    pub prompt_block: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiagnoseToolRequest {
+    /// Error message, compiler diagnostic, or stack trace to diagnose.
+    pub error: String,
+    /// Optional repository name.
+    pub repo: Option<String>,
+    /// Maximum matching fixes to return (1-20, default 5).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnoseResponse {
+    pub normalized_signature: String,
+    pub extracted_codes: Vec<String>,
+    pub matches: Vec<OpsHitDto>,
+    pub related_symbols: Vec<CodeHitDto>,
+    pub took_ms: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RememberToolRequest {
+    /// Kind: command, tool_recipe, error_fix, decision, env_fact, preference, or handoff.
+    pub kind: String,
+    /// Concise title describing the operational memory.
+    pub title: String,
+    /// Distilled, reusable content (secrets are redacted automatically).
+    pub content: String,
+    /// Repository name (default "global").
+    pub repo: Option<String>,
+    /// Optional verified shell command or tool invocation.
+    pub command: Option<String>,
+    /// Optional error signature for error_fix entries.
+    pub error_signature: Option<String>,
+    /// Optional associated file path.
+    pub file_path: Option<String>,
+    /// Optional associated code symbol.
+    pub symbol: Option<String>,
+    /// Optional stable decision ID (supersedes prior active revisions with the same ID).
+    pub decision_id: Option<String>,
+    /// Optional tags for filtering.
+    pub tags: Option<Vec<String>>,
+    /// Optional git SHA or file fingerprint.
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchCodeToolRequest {
+    /// Symbol name, identifier, or natural-language code query.
+    pub query: String,
+    /// Optional repository name filter.
+    pub repo: Option<String>,
+    /// Optional symbol kind filter (fn, method, struct, trait, enum, class, interface, test).
+    pub kind: Option<String>,
+    /// Include test functions in results (default false).
+    pub include_tests: Option<bool>,
+    /// Maximum symbols to return (1-30, default 10).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchCodeResponse {
+    pub hits: Vec<CodeHitDto>,
+    pub took_ms: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CodeGraphToolRequest {
+    /// Exact or qualified symbol name (e.g. "search_hybrid_question").
+    pub symbol: String,
+    /// Optional repository name filter.
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CodeSymbolDto {
+    pub id: String,
+    pub repo: String,
+    pub file_path: String,
+    pub lang: String,
+    pub symbol: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub signature: String,
+    pub doc: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub is_test: bool,
+    pub calls: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CodeGraphResponse {
+    pub symbol: String,
+    pub repo: Option<String>,
+    pub definitions: Vec<CodeSymbolDto>,
+    pub callers: Vec<CodeSymbolDto>,
+    pub callees: Vec<CodeSymbolDto>,
+    pub related_tests: Vec<CodeSymbolDto>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IndexCodeToolRequest {
+    /// Absolute local path to the repository root to index.
+    pub path: String,
+    /// Optional repository name override (defaults to folder name).
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CodeIndexResponse {
+    pub repo: String,
+    pub root: String,
+    pub git_head: Option<String>,
+    pub files_scanned: usize,
+    pub files_updated: usize,
+    pub files_unchanged: usize,
+    pub files_deleted: usize,
+    pub total_symbols: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ToolCacheRequest {
+    /// Action: "get" to lookup a fingerprint-verified summary, or "put" to store one.
+    pub action: String,
+    /// Tool or command name (e.g., "cargo_test", "git_status", "read_architecture").
+    pub tool_name: String,
+    /// Canonical argument key identifying this invocation.
+    pub args_key: String,
+    /// Repository name (default "global").
+    pub repo: Option<String>,
+    /// Current repo HEAD SHA or file mtime:size fingerprint for freshness verification.
+    pub fingerprint: String,
+    /// Distilled summary to store (required when action == "put"; secrets are redacted).
+    pub summary: Option<String>,
+    /// Approximate raw output chars avoided by reusing this summary (optional for "put").
+    pub raw_chars_avoided: Option<usize>,
+    /// TTL in seconds (optional for "put", default 3600).
+    pub ttl_seconds: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCacheEntryDto {
+    pub cache_key: String,
+    pub tool_name: String,
+    pub args_key: String,
+    pub repo: String,
+    pub fingerprint: String,
+    pub summary: String,
+    pub raw_chars_avoided: usize,
+    pub hits: u64,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCacheResponse {
+    pub hit: bool,
+    pub entry: Option<ToolCacheEntryDto>,
+}

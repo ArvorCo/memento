@@ -1,0 +1,353 @@
+//! Lock-free, mmap-backed Tantivy hybrid retrieval fused with Memento's learned
+//! eigenvectors via Reciprocal Rank Fusion (RRF).
+
+use anyhow::{Context, Result};
+use libmemento::vault_search::VaultIndex;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+
+use crate::manager::{DocumentRequest, DocumentResponse, QueryResponse, QueryResult};
+
+pub const PREFIX: &str = "vault-lexical://";
+const MAX_CONCURRENT_READERS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexStamp {
+    meta_mtime_nanos: u128,
+    meta_size: u64,
+}
+
+struct SharedIndex {
+    index: Arc<VaultIndex>,
+    root: PathBuf,
+    stamp: IndexStamp,
+}
+
+#[derive(Clone)]
+pub struct Hybrid {
+    index_dir: PathBuf,
+    semaphore: Arc<Semaphore>,
+    shared: Arc<Mutex<SharedIndex>>,
+}
+
+impl Hybrid {
+    /// Open a Tantivy vault index directory (keeps one warm mmap'd IndexReader in RAM).
+    pub fn new(index_dir: PathBuf) -> Result<Self> {
+        let index_dir = index_dir.canonicalize()?;
+        let index = VaultIndex::open(&index_dir)?;
+        let root = index.root()?;
+        let stamp = read_stamp(&index_dir);
+        Ok(Self {
+            index_dir,
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_READERS)),
+            shared: Arc::new(Mutex::new(SharedIndex {
+                index: Arc::new(index),
+                root,
+                stamp,
+            })),
+        })
+    }
+
+    fn current_index(&self) -> Result<(Arc<VaultIndex>, PathBuf)> {
+        let latest = read_stamp(&self.index_dir);
+        let mut guard = self
+            .shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("hybrid vault lock poisoned"))?;
+        if guard.stamp != latest {
+            // Reload MVCC segments in place (zero reopening of mmap index!).
+            if guard.index.reload().is_ok() {
+                if let Ok(root) = guard.index.root() {
+                    guard.root = root;
+                }
+                guard.stamp = latest;
+            } else if let Ok(reopened) = VaultIndex::open(&self.index_dir) {
+                let root = reopened.root()?;
+                guard.index = Arc::new(reopened);
+                guard.root = root;
+                guard.stamp = latest;
+            }
+        }
+        Ok((Arc::clone(&guard.index), guard.root.clone()))
+    }
+
+    pub async fn search(
+        &self,
+        query: String,
+        semantic_terms: Vec<(String, f64)>,
+        limit: usize,
+    ) -> Result<Vec<QueryResult>> {
+        let permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .context("vault lexical search busy")?;
+        let engine = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (index, _) = engine.current_index()?;
+            let mut rows = index.search_hybrid_question(
+                &query,
+                &semantic_terms,
+                limit.saturating_mul(2).clamp(6, 32),
+            )?;
+            rows.truncate(limit.clamp(1, 20));
+            index.excerpts(&mut rows)?;
+            Ok(rows
+                .into_iter()
+                .map(|row| QueryResult {
+                    content: row
+                        .body_match
+                        .as_deref()
+                        .unwrap_or(&row.excerpt)
+                        .chars()
+                        .filter(|ch| *ch != '\u{e}' && *ch != '\u{f}')
+                        .take(4_000)
+                        .collect(),
+                    score: row.score.unwrap_or_default(),
+                    source_path: format!("{PREFIX}{}", row.path),
+                    chunk_index: 0,
+                })
+                .collect())
+        });
+        tokio::time::timeout(Duration::from_secs(2), task).await??
+    }
+
+    pub async fn document(&self, request: DocumentRequest) -> Result<Option<DocumentResponse>> {
+        let engine = self.clone();
+        let permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .context("vault lexical search busy")?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Some(relative) = request.source_path.strip_prefix(PREFIX) else {
+                return Ok(None);
+            };
+            let rel = Path::new(relative);
+            if relative.is_empty()
+                || rel
+                    .components()
+                    .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Ok(None);
+            }
+            let (index, root) = engine.current_index()?;
+            let Some(note) = index.get(relative)? else {
+                return Ok(None);
+            };
+            let file = root.join(rel);
+            if file.canonicalize()? != file || file.metadata()?.len() > 256_000 {
+                return Ok(None);
+            }
+            let text = std::fs::read_to_string(file)?;
+            let total = text.chars().count();
+            let offset = request.offset_chars.min(total);
+            let content: String = text
+                .chars()
+                .skip(offset)
+                .take(request.max_chars.clamp(1, 20_000))
+                .collect();
+            let returned = content.chars().count();
+            let next = offset + returned;
+            Ok(Some(DocumentResponse {
+                source_path: request.source_path.clone(),
+                title: Some(note.title),
+                content,
+                offset_chars: offset,
+                returned_chars: returned,
+                total_chars: total,
+                has_more: next < total,
+                next_offset_chars: (next < total).then_some(next),
+            }))
+        })
+        .await?
+    }
+}
+
+fn read_stamp(index_dir: &Path) -> IndexStamp {
+    let meta = index_dir.join("meta.json");
+    let Ok(m) = std::fs::metadata(meta) else {
+        return IndexStamp {
+            meta_mtime_nanos: 0,
+            meta_size: 0,
+        };
+    };
+    let nanos = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    IndexStamp {
+        meta_mtime_nanos: nanos,
+        meta_size: m.len(),
+    }
+}
+
+/// Fuse Memento semantic/graph results and eigenvector-boosted Tantivy results
+/// using scale-free Reciprocal Rank Fusion (RRF) with canonical-source deduplication.
+pub fn blend(response: &mut QueryResponse, lexical: Vec<QueryResult>, limit: usize) {
+    if lexical.is_empty() || limit == 0 {
+        return;
+    }
+    const RRF_K: f64 = 12.0;
+    const SEMANTIC_WEIGHT: f64 = 1.45;
+    const LEXICAL_WEIGHT: f64 = 1.55;
+
+    let semantic = std::mem::take(&mut response.results);
+    struct FusedEntry {
+        result: QueryResult,
+        rrf_score: f64,
+        best_raw_score: f64,
+        from_both: bool,
+    }
+
+    let mut entries: Vec<FusedEntry> = Vec::with_capacity(semantic.len() + lexical.len());
+
+    for (rank, row) in semantic.into_iter().enumerate() {
+        let vote = SEMANTIC_WEIGHT / (RRF_K + (rank + 1) as f64);
+        let tiebreak = row.score.clamp(0.0, 1.0) * 0.015;
+        entries.push(FusedEntry {
+            best_raw_score: row.score.clamp(0.0, 1.0),
+            rrf_score: vote + tiebreak,
+            from_both: false,
+            result: row,
+        });
+    }
+
+    for (rank, row) in lexical.into_iter().enumerate() {
+        let vote = LEXICAL_WEIGHT / (RRF_K + (rank + 1) as f64);
+        let tiebreak = row.score.clamp(0.0, 1.0) * 0.015;
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|entry| same_source(&entry.result, &row))
+        {
+            existing.rrf_score += vote + tiebreak + 0.03;
+            existing.best_raw_score = existing.best_raw_score.max(row.score.clamp(0.0, 1.0));
+            existing.from_both = true;
+        } else {
+            entries.push(FusedEntry {
+                best_raw_score: row.score.clamp(0.0, 1.0),
+                rrf_score: vote + tiebreak,
+                from_both: false,
+                result: row,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.rrf_score
+            .total_cmp(&a.rrf_score)
+            .then_with(|| b.best_raw_score.total_cmp(&a.best_raw_score))
+            .then_with(|| a.result.source_path.cmp(&b.result.source_path))
+    });
+
+    let max_rrf = entries
+        .first()
+        .map(|entry| entry.rrf_score)
+        .unwrap_or(1.0)
+        .max(1e-9);
+
+    let mut picked = Vec::with_capacity(limit.min(entries.len()));
+    for mut entry in entries.into_iter().take(limit) {
+        let rel = (entry.rrf_score / max_rrf).clamp(0.0, 1.0);
+        let consensus_boost = if entry.from_both { 0.08 } else { 0.0 };
+        entry.result.score =
+            (0.55 * entry.best_raw_score + 0.45 * rel + consensus_boost).clamp(0.0, 1.0);
+        picked.push(entry.result);
+    }
+
+    if let Some(top) = picked.first() {
+        let fused_conf = (top.score * 0.85).clamp(0.0, 0.96);
+        response.confidence = response.confidence.max(fused_conf);
+    }
+
+    let no_semantic_answer = response.answer.trim().is_empty()
+        || response
+            .answer
+            .starts_with("No relevant memories were found")
+        || response.answer.starts_with("I could not match this query");
+    if no_semantic_answer && !picked.is_empty() {
+        let summary = picked
+            .iter()
+            .take(3)
+            .map(|r| {
+                let snippet: String = r.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = snippet.chars().take(220).collect();
+                format!("[{}] {}", r.source_path, short)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        response.answer = summary;
+    }
+
+    response.results = picked;
+}
+
+fn same_source(left: &QueryResult, right: &QueryResult) -> bool {
+    left.source_path == right.source_path
+        || [
+            (&left.source_path, &right.source_path),
+            (&right.source_path, &left.source_path),
+        ]
+        .into_iter()
+        .any(|(lexical, other)| {
+            lexical
+                .strip_prefix(PREFIX)
+                .is_some_and(|rel| Path::new(other).ends_with(rel))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_consensus_promotes_document_found_by_both_engines() {
+        let mut resp = QueryResponse {
+            answer: "No relevant memories were found for this query.".into(),
+            confidence: 0.2,
+            query_tokens: 2,
+            key_concepts: vec![],
+            results: vec![
+                QueryResult {
+                    content: "semantic top".into(),
+                    score: 0.85,
+                    source_path: "/vault/a.md".into(),
+                    chunk_index: 0,
+                },
+                QueryResult {
+                    content: "shared consensus".into(),
+                    score: 0.78,
+                    source_path: "/vault/shared.md".into(),
+                    chunk_index: 0,
+                },
+            ],
+        };
+        let lexical = vec![
+            QueryResult {
+                content: "lexical top".into(),
+                score: 0.90,
+                source_path: "vault-lexical://b.md".into(),
+                chunk_index: 0,
+            },
+            QueryResult {
+                content: "shared consensus excerpt".into(),
+                score: 0.88,
+                source_path: "vault-lexical://shared.md".into(),
+                chunk_index: 0,
+            },
+        ];
+
+        blend(&mut resp, lexical, 3);
+
+        assert_eq!(resp.results.len(), 3);
+        assert_eq!(resp.results[0].source_path, "/vault/shared.md");
+        assert!(resp.confidence > 0.7);
+        assert!(!resp.answer.starts_with("No relevant memories"));
+    }
+}

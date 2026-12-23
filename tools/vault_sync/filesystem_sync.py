@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,21 +20,34 @@ def should_include(path: Path, root: MarkdownSyncRoot) -> bool:
     return path.suffix.lower() in root.include_extensions
 
 
-def collect_source_files(root: MarkdownSyncRoot) -> dict[str, Path]:
+def collect_source_files(root: MarkdownSyncRoot, vault_root: Path) -> dict[str, Path]:
     files: dict[str, Path] = {}
-    for current_root, dirs, filenames in __import__("os").walk(root.source):
-        dirs[:] = [name for name in dirs if name not in root.exclude_dirs]
+    source = root.source.resolve()
+    vault_root = vault_root.resolve()
+    if source == vault_root:
+        raise OSError("Markdown source and vault must be different directories")
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for current_root, dirs, filenames in os.walk(source, onerror=raise_walk_error):
         current_path = Path(current_root)
+        dirs[:] = [
+            name for name in dirs
+            if name not in root.exclude_dirs and current_path / name != vault_root
+        ]
         for filename in filenames:
             full_path = current_path / filename
             if not should_include(full_path, root):
                 continue
-            relative_path = full_path.relative_to(root.source).as_posix()
+            relative_path = full_path.relative_to(source).as_posix()
             files[relative_path] = full_path
     return files
 
 
 def sync_markdown_root(vault: VaultConfig, root: MarkdownSyncRoot) -> MarkdownSyncResult:
+    # Never infer removals from a missing mount or an unreadable tree.
+    source_files = collect_source_files(root, vault.root)
     result = MarkdownSyncResult()
     destination_root = resolve_vault_path(vault.root, root.destination)
     destination_root.mkdir(parents=True, exist_ok=True)
@@ -42,7 +56,6 @@ def sync_markdown_root(vault: VaultConfig, root: MarkdownSyncRoot) -> MarkdownSy
     previous_entries = previous.get("entries", {}) if isinstance(previous, dict) else {}
     current_entries: dict[str, dict] = {}
 
-    source_files = collect_source_files(root)
     for relative_path, source_file in source_files.items():
         destination_file = destination_root / relative_path
         previous_entry = previous_entries.get(relative_path, {})

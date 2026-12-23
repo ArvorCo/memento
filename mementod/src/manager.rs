@@ -6,7 +6,9 @@ mod lexical_index;
 mod persistence;
 mod query_pipeline;
 mod query_results;
+mod rank_fusion;
 mod runtime_state;
+mod sequence_passages;
 mod source_sync;
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,10 @@ use self::ingest::{
 };
 use self::lexical_index::{metadata_terms as lexical_metadata_terms, LexicalIndex};
 use self::query_results::{build_evidence, build_result_bundles, bundle_content};
+use self::rank_fusion::{
+    fuse_contextual_passage_ranking, fuse_literal_ranking, lexical_document_order,
+    merge_literal_candidates, promote_sequence_context,
+};
 use self::runtime_state::{
     build_embedding_segment, build_embedding_segment_from, build_graph_segment,
     cosine_similarity_f32, embedding_state_from_segment, engine_state_from_memento,
@@ -28,6 +34,7 @@ use self::runtime_state::{
 use self::source_sync::{
     chunk_belongs_to_source, source_key, source_record_matches, source_type_from_str,
 };
+use crate::lexical_semantics::contextual_semantic_alternatives;
 #[cfg(test)]
 use crate::memory_classification::{classification_rules_path, ClassificationRule};
 use crate::memory_classification::{
@@ -44,9 +51,15 @@ use crate::query_scoring::{
 };
 use crate::recovery_snapshot::{RecoverySnapshot, RecoverySnapshotStore};
 use crate::scheduler::{ScheduledJobState, SchedulerSnapshot};
+use crate::temporal::{
+    current_date_constraint, parse_date_constraint_at, parse_date_tokens, parse_reference_date,
+};
 use crate::text_utils::{
-    detect_query_mode, has_recall_intent, is_low_signal_query_term, lexical_query_alternatives,
-    parse_date_constraint, parse_date_tokens, tokenize_folded_text, tokenize_text, QueryMode,
+    ascii_fold, detect_query_mode, has_aggregation_reasoning_intent,
+    has_collection_retrieval_intent, has_recall_intent, has_recommendation_intent,
+    has_structured_reasoning_intent, is_low_signal_query_term, lexical_query_alternatives,
+    query_signal_terms, semantic_query_alternatives, tokenize_folded_text, tokenize_text,
+    QueryMode,
 };
 use anyhow::Result;
 use libmemento::chunker::smart::SmartChunker;
@@ -56,7 +69,10 @@ use libmemento::format::{
 };
 use libmemento::learning::reasoning_trace::EvidenceChunk;
 use libmemento::learning::{compute_query_confidence_cached, Generator};
-use libmemento::matrix::{project_tokens_to_eigenspace, RetrievalConfig, SemanticMatrix};
+use libmemento::matrix::{
+    diffuse_tokens, project_tokens_to_eigenspace, GraphDiffusionConfig, RetrievalConfig,
+    SemanticMatrix,
+};
 use libmemento::storage::{
     ChunkTokenAdjacency, DocChunkEdge, EigenSegmentFile, EmbeddingSegmentFile, GraphSegmentFile,
     LexicalSegmentFile, ManifestMetadata, ManifestStore, MetadataSegmentFile,
@@ -120,6 +136,11 @@ pub struct QueryRequest {
     pub query: String,
     #[serde(default = "default_top_k")]
     pub top_k: usize,
+    /// Optional `YYYY-MM-DD` date used to resolve relative-time language.
+    /// Historical evaluators should supply their question date; interactive
+    /// callers normally omit it and use the machine's current local date.
+    #[serde(default)]
+    pub reference_date: Option<String>,
 }
 
 fn default_top_k() -> usize {
@@ -411,6 +432,13 @@ impl MementoManager {
             .map_err(|error| anyhow::anyhow!("learning worker failed: {error}"))??;
 
         let mut state = self.state.write().await;
+        // The eigensolver works on an isolated consolidated snapshot. Keep the
+        // live matrix's CSR view in sync with that snapshot before restoring
+        // learned state; semantic query expansion reads this view directly.
+        state
+            .matrix
+            .consolidate()
+            .map_err(|error| anyhow::anyhow!("failed to consolidate learned matrix: {error}"))?;
         state.matrix.restore_cached_eigen(eigen.clone());
         state.coherence_score = eigen.coherence_score;
         state.chunk_embeddings = chunk_embeddings;

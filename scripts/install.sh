@@ -15,6 +15,7 @@ memento_integration="auto"
 memento_scope="user"
 memento_project_dir="$PWD"
 memento_vault_root=""
+memento_schedule=""
 memento_data_dir=""
 memento_version="latest"
 memento_skip_init=0
@@ -43,11 +44,12 @@ Options:
   --scope <user|project>          Skill/config scope (default: user)
   --project-dir <path>            Project root for project-scoped installation
   --vault <path>                  Initialize or reuse this vault after install
+  --schedule <interval>           Initial sync interval, e.g. 5m (default: 5m)
   --data-dir <path>               Override the default ~/.memento runtime store
   --prefix <path>                 Release/source prefix (default: ~/.local)
   --version <latest|x.y.z>        Release version (default: latest)
   --skip-init                     Do not initialize or health-check a vault
-  --no-service                    Do not start/restart the Homebrew service
+  --no-service                    Do not register or start a persistent user service
   --dry-run                       Print mutating commands without running them
   -h, --help                      Show this help
 
@@ -145,6 +147,11 @@ while [[ $# -gt 0 ]]; do
     --vault)
       [[ $# -ge 2 ]] || die "--vault requires a value"
       memento_vault_root="$2"
+      shift 2
+      ;;
+    --schedule)
+      [[ $# -ge 2 ]] || die "--schedule requires a value"
+      memento_schedule="$2"
       shift 2
       ;;
     --data-dir)
@@ -267,8 +274,8 @@ release_target() {
   case "$kernel:$architecture" in
     Darwin:arm64) printf 'aarch64-apple-darwin\n' ;;
     Darwin:x86_64) printf 'x86_64-apple-darwin\n' ;;
-    Linux:aarch64 | Linux:arm64) printf 'aarch64-unknown-linux-gnu\n' ;;
-    Linux:x86_64 | Linux:amd64) printf 'x86_64-unknown-linux-gnu\n' ;;
+    Linux:aarch64 | Linux:arm64) printf 'aarch64-unknown-linux-musl\n' ;;
+    Linux:x86_64 | Linux:amd64) printf 'x86_64-unknown-linux-musl\n' ;;
     *) die "no prebuilt release for $kernel/$architecture; use --program source" ;;
   esac
 }
@@ -290,16 +297,22 @@ resolve_release_version() {
 write_vault_sync_wrapper() {
   local wrapper="$memento_prefix/bin/memento-vault-sync"
   local library="$memento_prefix/lib/memento"
+  local python
   [[ "$memento_dry_run" -eq 0 ]] || {
     log "would write $wrapper"
     return
   }
-  cat >"$wrapper" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONPATH="$library\${PYTHONPATH:+:\$PYTHONPATH}"
-exec "\${MEMENTO_PYTHON:-python3}" -m tools.vault_sync.cli "\$@"
-EOF
+  python="$(command -v python3.12 || command -v python3 || true)"
+  if [[ -z "$python" ]]; then
+    warn "Python unavailable; the daemon can still index the vault directly"
+    return
+  fi
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'library=%q\npython=%q\n' "$library" "$python"
+    printf '%s\n' 'export PYTHONPATH="$library${PYTHONPATH:+:$PYTHONPATH}"'
+    printf '%s\n' 'exec "${MEMENTO_PYTHON:-$python}" -m tools.vault_sync.cli "$@"'
+  } >"$wrapper"
   chmod 755 "$wrapper"
 }
 
@@ -572,24 +585,127 @@ run_memento() {
   fi
 }
 
+# Native user supervisors hold the process; the daemon owns the sync timer.
+systemd_argument() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//%/%%}"
+  value="${value//\$/\$\$}"
+  printf '"%s"' "$value"
+}
+
+start_macos_service() {
+  local binary="$1" data_dir="$2" domain label plist
+  domain="gui/$(id -u)"
+  label="co.arvor.memento.$(printf '%s' "$data_dir" | shasum -a 256 | cut -c1-16)"
+  plist="$memento_user_home/Library/LaunchAgents/$label.plist"
+  if [[ "$memento_dry_run" -eq 0 ]]; then
+    # Keep an existing service running on a repeated install.
+    launchctl print "$domain/$label" >/dev/null 2>&1 && return 0
+    launchctl print "$domain" >/dev/null 2>&1 || return 1
+    mkdir -p "$(dirname "$plist")" "$data_dir" || return 1
+    plutil -create xml1 "$plist" &&
+      plutil -insert Label -string "$label" "$plist" &&
+      plutil -insert RunAtLoad -bool true "$plist" &&
+      plutil -insert KeepAlive -bool true "$plist" &&
+      plutil -insert ThrottleInterval -integer 10 "$plist" &&
+      plutil -insert ProgramArguments -array "$plist" &&
+      plutil -insert ProgramArguments.0 -string "$binary" "$plist" &&
+      plutil -insert ProgramArguments.1 -string --foreground "$plist" &&
+      plutil -insert ProgramArguments.2 -string --data-dir "$plist" &&
+      plutil -insert ProgramArguments.3 -string "$data_dir" "$plist" &&
+      plutil -insert StandardOutPath -string "$data_dir/service.log" "$plist" &&
+      plutil -insert StandardErrorPath -string "$data_dir/service.log" "$plist" || return 1
+  fi
+  run_command launchctl bootstrap "$domain" "$plist"
+}
+
+start_linux_service() {
+  local binary="$1" data_dir="$2" unit unit_dir
+  unit="memento-$(printf '%s' "$data_dir" | sha256sum | cut -c1-16).service"
+  unit_dir="${XDG_CONFIG_HOME:-$memento_user_home/.config}/systemd/user"
+  if [[ "$memento_dry_run" -eq 0 ]]; then
+    command_exists systemctl && systemctl --user show-environment >/dev/null 2>&1 || return 1
+    mkdir -p "$unit_dir" || return 1
+    {
+      printf '[Unit]\nDescription=Memento local memory daemon\n[Service]\n'
+      printf 'ExecStart=%s --foreground --data-dir %s\n' "$(systemd_argument "$binary")" "$(systemd_argument "$data_dir")"
+      printf 'Restart=always\nRestartSec=5\n[Install]\nWantedBy=default.target\n'
+    } >"$unit_dir/$unit" || return 1
+  fi
+  run_command systemctl --user daemon-reload || return 1
+  run_command systemctl --user enable --now "$unit"
+}
+
+start_persistent_service() {
+  local binary data_dir brew_prefix=""
+  binary="$(command -v mementod || printf '%s/bin/mementod' "$memento_prefix")"
+  data_dir="${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}"
+  case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
+  # Preserve an existing Homebrew supervisor instead of registering a second job.
+  if [[ "$data_dir" == "$memento_user_home/.memento" ]] && command_exists brew; then
+    if [[ "$memento_program_source" == "brew" ]]; then
+      run_command brew services start memento
+      return
+    fi
+    brew_prefix="$(brew --prefix arvorco/tap/memento 2>/dev/null || true)"
+    if [[ -n "$brew_prefix" && "$binary" -ef "$brew_prefix/bin/mementod" ]]; then
+      run_command brew services start memento
+      return
+    fi
+  fi
+  case "$(uname -s)" in
+    Darwin) start_macos_service "$binary" "$data_dir" ;;
+    Linux) start_linux_service "$binary" "$data_dir" ;;
+    *) return 1 ;;
+  esac
+}
+
 initialize_runtime() {
   if [[ "$memento_skip_init" -eq 1 ]]; then
     log "runtime initialization skipped"
     return
   fi
-  if [[ -z "$memento_vault_root" ]]; then
-    log "no --vault supplied; program and agent integration are installed, onboarding remains pending"
+  if [[ "$memento_program_method" == "skip" && -z "$memento_vault_root" ]]; then
+    log "agent-only setup: daemon and vault left unchanged"
     return
   fi
-  if [[ "$memento_program_source" == "brew" && "$memento_manage_service" -eq 1 ]]; then
-    run_command brew services start memento
+
+  local init_args=() configured_now=0
+  if [[ -n "$memento_vault_root" ]]; then
+    init_args=(--vault-root "$memento_vault_root")
+    if [[ -n "$memento_schedule" ]]; then init_args+=(--schedule "$memento_schedule"); fi
+    if [[ ! -e "${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}/config/daemon.toml" ]]; then
+      configured_now=1
+    fi
+    run_memento memento init "${init_args[@]}" --configure-only
   fi
-  run_memento memento init --vault-root "$memento_vault_root"
-  if [[ "$memento_program_source" == "brew" && "$memento_manage_service" -eq 1 ]]; then
-    run_command brew services restart memento
+
+  if [[ "$memento_manage_service" -eq 1 ]]; then
+    if [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
+      log "daemon already running; leaving its supervision unchanged"
+      if [[ "$configured_now" -eq 1 ]]; then
+        warn "restart the existing Memento daemon to load the new vault schedule"
+      fi
+    elif start_persistent_service; then
+      local attempt=0
+      until run_memento memento status --no-start --json >/dev/null 2>&1; do
+        ((attempt += 1))
+        [[ "$attempt" -lt 30 ]] || die "service registered, but daemon did not become reachable"
+        sleep 1
+      done
+    else
+      die "could not start a persistent user service; use --no-service for an unmanaged daemon"
+    fi
+  elif [[ -n "$memento_vault_root" ]]; then
+    run_memento memento status
   fi
-  run_memento memento doctor
-  run_memento memento status
+
+  if [[ -n "$memento_vault_root" ]]; then
+    run_memento memento doctor
+    run_memento memento status --no-start
+  fi
 }
 
 verify_installation() {

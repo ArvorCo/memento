@@ -18,6 +18,11 @@
 | Poppler | optional | PDF layout extraction |
 | Tesseract | optional | Image-only PDF OCR |
 
+The repository pins Rust 1.88.0 in `rust-toolchain.toml`. Rustup installs that
+toolchain automatically, including `rustfmt` and Clippy, so local checks use the
+same compiler as CI and release builds. Raising the workspace `rust-version`
+requires updating the toolchain file and both workflows in the same change.
+
 Clone and install development dependencies:
 
 ```bash
@@ -96,6 +101,10 @@ make fmt
 
 `make check` is the default pull-request gate. Web checks remain separate so
 backend contributors do not pay the Node installation cost unless needed.
+`make release-check` additionally builds the three optimized binaries and runs
+an isolated `init → doctor → sync twice → learn → query` provenance smoke test.
+To repeat only that runtime proof against an existing release build, run
+`make release-runtime-smoke`.
 
 ## Run a local development stack
 
@@ -215,6 +224,16 @@ cargo run --release -p memento-research -- benchmark run \
 Keep private corpora and reports outside Git. Commit synthetic or explicitly
 redistributable fixtures only. Compare the same binary profile, hardware class,
 dataset, and store state before and after.
+
+For the accepted public baselines, use the pinned cross-platform runner. It
+verifies the upstream dataset SHA-256 and rejects changed ranking fingerprints
+or metrics after a full run:
+
+```bash
+uv run python -m tools.benchmarks.public_benchmarks list
+uv run python -m tools.benchmarks.public_benchmarks run longmemeval
+uv run python -m tools.benchmarks.public_benchmarks run locomo
+```
 
 Read [BENCHMARKS.md](BENCHMARKS.md) for schema and metric semantics.
 

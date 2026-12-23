@@ -1,5 +1,8 @@
 //! API routes for mementod
 
+pub(crate) mod hybrid;
+pub(crate) mod ops;
+
 mod document;
 mod health;
 mod import;
@@ -23,10 +26,30 @@ pub fn routes(state: Arc<MementoManager>) -> Router {
         .route("/query", post(query::query_post))
         // GET /query?q=...&session_id=...&limit=N  (Aginus-compatible shim)
         .route("/query", get(query::query_get))
+        // POST /expand — eigenvector semantic neighbor terms for hybrid search
+        .route("/expand", post(query::expand_post))
         // POST /ingest — Aginus writes conversation turns into memory
         .route("/ingest", post(ingest::ingest))
         .route("/import", post(import::import))
         .route("/sync", post(sync::sync))
         .route("/learn", post(learn::learn))
+        // Universal Operational Memory & Tool Cache
+        .route("/ops/remember", post(ops::remember_post))
+        .route("/ops/search", post(ops::search_post))
+        .route("/ops/list", post(ops::list_post))
+        .route("/ops/stats", get(ops::stats_get))
+        .route("/ops/diagnose", post(ops::diagnose_post))
+        .route("/ops/preflight", post(ops::preflight_post))
+        .route("/ops/cache/get", post(ops::cache_get_post))
+        .route("/ops/cache/put", post(ops::cache_put_post))
+        // Structural Code Memory (Tree-sitter + Tantivy + Call/Test Graph)
+        .route("/code/index", post(ops::code_index_post))
+        .route(
+            "/code/index-workspace",
+            post(ops::code_index_workspace_post),
+        )
+        .route("/code/search", post(ops::code_search_post))
+        .route("/code/graph", post(ops::code_graph_post))
+        .route("/code/repos", get(ops::code_repos_get))
         .with_state(state)
 }

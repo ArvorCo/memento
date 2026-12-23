@@ -101,7 +101,12 @@ def run_sync_markdown(config_path: str | None) -> int:
     config = load_config(config_path)
     failed = 0
     for root in config.markdown_roots:
-        result = sync_markdown_root(config.vault, root)
+        try:
+            result = sync_markdown_root(config.vault, root)
+        except OSError as exc:
+            print(f"[{root.name}] source scan failed: {exc}", file=sys.stderr)
+            failed += 1
+            continue
         print(
             f"[{root.name}] copied={result.copied} deleted={result.deleted} "
             f"skipped={result.skipped} failed={result.failed}"

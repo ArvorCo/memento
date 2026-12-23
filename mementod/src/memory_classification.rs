@@ -1,6 +1,6 @@
+use crate::temporal::parse_date_tokens;
 use crate::text_utils::{
-    ascii_fold, parse_date_tokens, query_exactness_terms, query_has_any_term, strip_date_prefix,
-    tokenize_folded_text,
+    ascii_fold, query_exactness_terms, query_has_any_term, strip_date_prefix, tokenize_folded_text,
 };
 use libmemento::format::{DocId, StoredChunk, StoredDocument};
 use serde::{Deserialize, Serialize};

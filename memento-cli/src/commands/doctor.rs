@@ -221,7 +221,7 @@ fn check_scheduler_job(job: &ScheduledJobConfig, config: &DaemonConfigFile) -> C
         .interval
         .as_deref()
         .or(config.scheduler.default_interval.as_deref())
-        .unwrap_or("");
+        .unwrap_or("5m");
     if !job.enabled {
         return CheckResult::warn(
             format!("job {}", job.name),
@@ -234,7 +234,7 @@ fn check_scheduler_job(job: &ScheduledJobConfig, config: &DaemonConfigFile) -> C
             format!("invalid interval `{interval}`"),
         );
     }
-    if job.job_type != "vault_sync" {
+    if !matches!(job.job_type.as_str(), "vault_sync" | "vault_index") {
         return CheckResult::fail(
             format!("job {}", job.name),
             format!("unsupported job type `{}`", job.job_type),
@@ -604,22 +604,27 @@ fn check_parent_path(label: impl Into<String>, path: &Path) -> CheckResult {
     }
 }
 
-fn parse_interval(raw: &str) -> Result<Duration> {
+pub(super) fn parse_interval(raw: &str) -> Result<Duration> {
     let trimmed = raw.trim();
     if trimmed.len() < 2 {
         anyhow::bail!("invalid interval");
     }
-    let (value, unit) = trimmed.split_at(trimmed.len() - 1);
+    let (value, unit) = trimmed
+        .split_at_checked(trimmed.len() - 1)
+        .context("invalid interval unit")?;
     let amount: u64 = value.parse().context("interval amount is not numeric")?;
     if amount == 0 {
         anyhow::bail!("interval must be > 0");
     }
-    match unit {
-        "m" => Ok(Duration::from_secs(amount * 60)),
-        "h" => Ok(Duration::from_secs(amount * 60 * 60)),
-        "d" => Ok(Duration::from_secs(amount * 60 * 60 * 24)),
+    let unit_ms = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
         _ => anyhow::bail!("unsupported interval unit"),
-    }
+    };
+    Ok(Duration::from_millis(
+        amount.checked_mul(unit_ms).context("interval too large")?,
+    ))
 }
 
 fn command_exists(command: &str) -> bool {

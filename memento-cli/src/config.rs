@@ -41,9 +41,19 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
 pub struct DaemonConfigFile {
     pub daemon: Option<DaemonRuntimeConfig>,
     pub vault: Option<VaultConfig>,
+    pub code: Option<CodeConfig>,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
     pub vault_sync_runner: Option<VaultSyncRunnerConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CodeConfig {
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default = "default_enabled")]
+    pub index_markdown: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -58,6 +68,8 @@ pub struct DaemonRuntimeConfig {
 pub struct VaultConfig {
     pub root: String,
     pub vault_sync_config: String,
+    #[serde(default)]
+    pub index_db: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

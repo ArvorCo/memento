@@ -1,0 +1,1898 @@
+//! High-speed Lucene-class local document index powered by Tantivy (mmap + Block-Max WAND
+//! + Levenshtein FST fuzzy + columnar fast fields), integrated with Memento's eigenvectors.
+
+mod notes;
+mod query;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
+use tantivy::columnar::{Column, StrColumn};
+use tantivy::index::IndexSettings;
+use tantivy::query::{
+    AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
+    TermQuery, TermSetQuery,
+};
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value,
+    FAST, INDEXED, STORED, STRING,
+};
+use tantivy::snippet::SnippetGenerator;
+use tantivy::store::{Compressor, ZstdCompressor};
+use tantivy::tokenizer::{
+    AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+};
+use tantivy::{
+    DocAddress, DocId, Index, IndexReader, Order, ReloadPolicy, Score, Searcher, SegmentReader,
+};
+
+pub use notes::RefreshOptions;
+
+const TOKENIZER_NAME: &str = "folded";
+const META_FILENAME: &str = "vault_meta.json";
+const ROOT_FILENAME: &str = "vault_root.txt";
+const MAX_PREFIX_EXPANSIONS: usize = 64;
+
+#[derive(Debug, Default, Serialize)]
+pub struct Refresh {
+    pub added: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub unchanged: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct VaultMeta {
+    root: String,
+    fingerprints: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+struct VaultFields {
+    path_exact: Field,
+    path_ci: Field,
+    title: Field,
+    title_ci: Field,
+    body: Field,
+    path_text: Field,
+    tags_text: Field,
+    dir_ci: Field,
+    dir_exact: Field,
+    subdir_ci: Field,
+    subdir_exact: Field,
+    ext_ci: Field,
+    tags_ci: Field,
+    tags_exact: Field,
+    links_target_ci: Field,
+    links: Field,
+    mtime: Field,
+    links_count: Field,
+    size: Field,
+    excerpt: Field,
+}
+
+fn build_schema() -> (Schema, VaultFields) {
+    let mut builder = Schema::builder();
+    let text_indexing = TextFieldIndexing::default()
+        .set_tokenizer(TOKENIZER_NAME)
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let text_stored = TextOptions::default()
+        .set_indexing_options(text_indexing.clone())
+        .set_stored();
+    let text_only = TextOptions::default().set_indexing_options(text_indexing);
+
+    let path_exact = builder.add_text_field("path_exact", STRING | STORED);
+    let path_ci = builder.add_text_field("path_ci", STRING | FAST);
+    let title = builder.add_text_field("title", text_stored.clone());
+    let title_ci = builder.add_text_field("title_ci", STRING);
+    let body = builder.add_text_field("body", text_stored);
+    let path_text = builder.add_text_field("path_text", text_only.clone());
+    let tags_text = builder.add_text_field("tags_text", text_only);
+    let dir_ci = builder.add_text_field("dir_ci", STRING | FAST);
+    let dir_exact = builder.add_text_field("dir_exact", STRING | FAST | STORED);
+    let subdir_ci = builder.add_text_field("subdir_ci", STRING | FAST);
+    let subdir_exact = builder.add_text_field("subdir_exact", STORED);
+    let ext_ci = builder.add_text_field("ext_ci", STRING | FAST);
+    let tags_ci = builder.add_text_field("tags_ci", STRING | FAST);
+    let tags_exact = builder.add_text_field("tags_exact", STRING | FAST | STORED);
+    let links_target_ci = builder.add_text_field("links_target_ci", STRING);
+    let links = builder.add_text_field("links", STORED);
+    let mtime = builder.add_i64_field("mtime", INDEXED | FAST | STORED);
+    let links_count = builder.add_i64_field("links_count", INDEXED | FAST | STORED);
+    let size = builder.add_i64_field("size", INDEXED | FAST | STORED);
+    let excerpt = builder.add_text_field("excerpt", STORED);
+
+    let schema = builder.build();
+    let fields = VaultFields {
+        path_exact,
+        path_ci,
+        title,
+        title_ci,
+        body,
+        path_text,
+        tags_text,
+        dir_ci,
+        dir_exact,
+        subdir_ci,
+        subdir_exact,
+        ext_ci,
+        tags_ci,
+        tags_exact,
+        links_target_ci,
+        links,
+        mtime,
+        links_count,
+        size,
+        excerpt,
+    };
+    (schema, fields)
+}
+
+fn fields_from_schema(schema: &Schema) -> Result<VaultFields> {
+    let f = |name: &str| {
+        schema
+            .get_field(name)
+            .with_context(|| format!("vault index schema missing field `{name}`"))
+    };
+    Ok(VaultFields {
+        path_exact: f("path_exact")?,
+        path_ci: f("path_ci")?,
+        title: f("title")?,
+        title_ci: f("title_ci")?,
+        body: f("body")?,
+        path_text: f("path_text")?,
+        tags_text: f("tags_text")?,
+        dir_ci: f("dir_ci")?,
+        dir_exact: f("dir_exact")?,
+        subdir_ci: f("subdir_ci")?,
+        subdir_exact: f("subdir_exact")?,
+        ext_ci: f("ext_ci")?,
+        tags_ci: f("tags_ci")?,
+        tags_exact: f("tags_exact")?,
+        links_target_ci: f("links_target_ci")?,
+        links: f("links")?,
+        mtime: f("mtime")?,
+        links_count: f("links_count")?,
+        size: f("size")?,
+        excerpt: f("excerpt")?,
+    })
+}
+
+fn register_tokenizers(index: &Index) {
+    let analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(64))
+        .filter(LowerCaser)
+        .filter(AsciiFoldingFilter)
+        .build();
+    index.tokenizers().register(TOKENIZER_NAME, analyzer);
+}
+
+pub struct VaultIndex {
+    dir: PathBuf,
+    _index: Index,
+    reader: IndexReader,
+    fields: VaultFields,
+}
+
+#[derive(Debug)]
+pub struct Note {
+    pub path: String,
+    pub title: String,
+    pub dir: String,
+    pub subdir: String,
+    pub tags: Vec<String>,
+    pub links: Vec<String>,
+    pub mtime: i64,
+    pub size: i64,
+    pub excerpt: String,
+    pub title_match: Option<String>,
+    pub body_match: Option<String>,
+    pub match_count: Option<usize>,
+    pub score: Option<f64>,
+    doc_address: Option<DocAddress>,
+    highlight_query: Option<Arc<dyn Query>>,
+}
+
+#[derive(Debug)]
+pub struct PagedSearch {
+    pub total: usize,
+    pub notes: Vec<Note>,
+    pub dir_counts: Option<BTreeMap<String, usize>>,
+    pub tag_counts: Option<BTreeMap<String, usize>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Filters<'a> {
+    pub dir: Option<&'a str>,
+    pub subdir: Option<&'a str>,
+    pub tag: Option<&'a str>,
+    pub ext: Option<&'a str>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub has_links: Option<bool>,
+    pub min_links: Option<i64>,
+    pub max_links: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SortField {
+    Mtime,
+    LinksCount,
+    Size,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Sort(pub SortField, pub bool);
+
+struct ChangedFile {
+    file: PathBuf,
+    path: String,
+    stamp: String,
+    mtime: i64,
+    size: u64,
+    existed: bool,
+}
+
+/// Fast columnar collector counting exact `dir` and `tags` values directly from Tantivy fast fields.
+struct FacetCollector {
+    dir_field: String,
+    tags_field: String,
+}
+
+#[derive(Default)]
+struct FacetCounts {
+    dirs: BTreeMap<String, usize>,
+    tags: BTreeMap<String, usize>,
+}
+
+struct FacetSegmentCollector {
+    dir_col: Option<Column<u64>>,
+    tags_col: Option<Column<u64>>,
+    dir_dict: Option<StrColumn>,
+    tags_dict: Option<StrColumn>,
+    dir_ord_counts: HashMap<u64, usize>,
+    tag_ord_counts: HashMap<u64, usize>,
+}
+
+impl Collector for FacetCollector {
+    type Fruit = FacetCounts;
+    type Child = FacetSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: u32,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let dir_dict = segment.fast_fields().str(&self.dir_field)?;
+        let tags_dict = segment.fast_fields().str(&self.tags_field)?;
+        let dir_col = dir_dict.as_ref().map(|s| s.ords().clone());
+        let tags_col = tags_dict.as_ref().map(|s| s.ords().clone());
+        Ok(FacetSegmentCollector {
+            dir_col,
+            tags_col,
+            dir_dict,
+            tags_dict,
+            dir_ord_counts: HashMap::new(),
+            tag_ord_counts: HashMap::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<FacetCounts>) -> tantivy::Result<FacetCounts> {
+        let mut merged = FacetCounts::default();
+        for part in segment_fruits {
+            for (k, v) in part.dirs {
+                *merged.dirs.entry(k).or_default() += v;
+            }
+            for (k, v) in part.tags {
+                *merged.tags.entry(k).or_default() += v;
+            }
+        }
+        Ok(merged)
+    }
+}
+
+impl SegmentCollector for FacetSegmentCollector {
+    type Fruit = FacetCounts;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        if let Some(col) = &self.dir_col {
+            for ord in col.values_for_doc(doc) {
+                *self.dir_ord_counts.entry(ord).or_default() += 1;
+            }
+        }
+        if let Some(col) = &self.tags_col {
+            for ord in col.values_for_doc(doc) {
+                *self.tag_ord_counts.entry(ord).or_default() += 1;
+            }
+        }
+    }
+
+    fn harvest(self) -> FacetCounts {
+        let mut out = FacetCounts::default();
+        if let Some(dict) = self.dir_dict {
+            let mut buf = String::new();
+            for (ord, count) in self.dir_ord_counts {
+                buf.clear();
+                if dict.ord_to_str(ord, &mut buf).is_ok() {
+                    *out.dirs.entry(buf.clone()).or_default() += count;
+                }
+            }
+        }
+        if let Some(dict) = self.tags_dict {
+            let mut buf = String::new();
+            for (ord, count) in self.tag_ord_counts {
+                buf.clear();
+                if dict.ord_to_str(ord, &mut buf).is_ok() {
+                    *out.tags.entry(buf.clone()).or_default() += count;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Collector gathering all matching DocAddresses (for `--all` / `stats` / `facets`).
+struct AllDocsCollector;
+
+struct AllDocsSegmentCollector {
+    segment_ord: u32,
+    docs: Vec<(Score, DocAddress)>,
+}
+
+impl Collector for AllDocsCollector {
+    type Fruit = Vec<(Score, DocAddress)>;
+    type Child = AllDocsSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_local_id: u32,
+        _segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(AllDocsSegmentCollector {
+            segment_ord: segment_local_id,
+            docs: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<Vec<(Score, DocAddress)>>,
+    ) -> tantivy::Result<Vec<(Score, DocAddress)>> {
+        let total: usize = segment_fruits.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for part in segment_fruits {
+            out.extend(part);
+        }
+        Ok(out)
+    }
+}
+
+impl SegmentCollector for AllDocsSegmentCollector {
+    type Fruit = Vec<(Score, DocAddress)>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        self.docs
+            .push((score, DocAddress::new(self.segment_ord, doc)));
+    }
+
+    fn harvest(self) -> Vec<(Score, DocAddress)> {
+        self.docs
+    }
+}
+
+impl VaultIndex {
+    /// Refresh exactly one vault snapshot; missing paths are removed at commit.
+    /// Use a separate index directory for each vault. No files are written under root.
+    pub fn refresh(database: &Path, root: &Path) -> Result<Refresh> {
+        Self::refresh_with_options(database, root, &RefreshOptions::default())
+    }
+
+    /// Refresh one vault snapshot with configurable ignore/privacy/generated filtering
+    /// and multi-threaded Tantivy indexing.
+    pub fn refresh_with_options(
+        database: &Path,
+        root: &Path,
+        options: &RefreshOptions,
+    ) -> Result<Refresh> {
+        let root = root.canonicalize().context("resolve vault root")?;
+        if !root.is_dir() {
+            bail!("vault root is not a directory: {}", root.display());
+        }
+        let root_text = root.to_str().context("vault root is not UTF-8")?.to_owned();
+
+        // If `database` previously existed as a legacy file (e.g. SQLite), fail cleanly if it belongs
+        // to another format or replace only if empty; normally it is a Tantivy index directory.
+        if database.is_file() {
+            bail!(
+                "index path {} is a regular file (legacy SQLite); remove it or pick a directory path for Tantivy",
+                database.display()
+            );
+        }
+        if !database.exists() {
+            fs::create_dir_all(database)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(database, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let meta_path = database.join(META_FILENAME);
+        let root_path = database.join(ROOT_FILENAME);
+        let (index, fields, mut meta) =
+            if meta_path.is_file() && database.join("meta.json").is_file() {
+                let existing: VaultMeta = serde_json::from_slice(&fs::read(&meta_path)?)?;
+                if existing.root != root_text {
+                    bail!("database belongs to a different vault; select another --db");
+                }
+                if !root_path.is_file() {
+                    let _ = fs::write(&root_path, &existing.root);
+                }
+                let index = Index::open_in_dir(database)?;
+                register_tokenizers(&index);
+                let fields = fields_from_schema(&index.schema())?;
+                (index, fields, existing)
+            } else {
+                let (schema, fields) = build_schema();
+                let settings = IndexSettings {
+                    docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+                    ..IndexSettings::default()
+                };
+                let index = Index::builder()
+                    .schema(schema)
+                    .settings(settings)
+                    .create_in_dir(database)?;
+                register_tokenizers(&index);
+                let fresh = VaultMeta {
+                    root: root_text,
+                    fingerprints: HashMap::new(),
+                };
+                (index, fields, fresh)
+            };
+
+        let filter = notes::VaultFilter::from_root(&root, options)?;
+        let mut previous = std::mem::take(&mut meta.fingerprints);
+        let mut next_fingerprints = HashMap::with_capacity(previous.len());
+        let mut counts = Refresh::default();
+        let mut changed_files = Vec::new();
+
+        for entry in walkdir::WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| filter.allow_entry(&root, entry))
+        {
+            let entry = entry.context("scan vault (index left unchanged)")?;
+            let file = entry.path();
+            if !entry.file_type().is_file()
+                || !file
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
+                continue;
+            }
+            let path = notes::relative(&root, file)?;
+            let meta_fs = entry.metadata()?;
+            let stamp = notes::fingerprint(&meta_fs)?;
+            let old = previous.remove(&path);
+            if old.as_deref() == Some(stamp.as_str()) {
+                counts.unchanged += 1;
+                next_fingerprints.insert(path, stamp);
+                continue;
+            }
+            changed_files.push(ChangedFile {
+                file: file.to_path_buf(),
+                path,
+                stamp,
+                mtime: notes::mtime(&meta_fs)?,
+                size: meta_fs.len(),
+                existed: old.is_some(),
+            });
+        }
+
+        // Fast path: nothing changed and meta already exists on disk.
+        if changed_files.is_empty() && previous.is_empty() && meta_path.is_file() {
+            return Ok(counts);
+        }
+
+        // Read & parse changed files in parallel across available CPU cores.
+        let parsed_batch: Vec<(ChangedFile, Option<notes::ParsedNoteOwned>)> = if changed_files
+            .len()
+            > 32
+        {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4);
+            let chunk_size = changed_files.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<ChangedFile>> = Vec::with_capacity(workers);
+            let mut iter = changed_files.into_iter();
+            loop {
+                let batch: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                chunks.push(batch);
+            }
+            let mut outputs = Vec::new();
+            std::thread::scope(|scope| -> Result<()> {
+                let handles: Vec<_> = chunks
+                        .into_iter()
+                        .map(|batch| {
+                            let filter_ref = &filter;
+                            scope.spawn(
+                                move || -> Result<Vec<(ChangedFile, Option<notes::ParsedNoteOwned>)>> {
+                                    let mut local = Vec::with_capacity(batch.len());
+                                    for item in batch {
+                                        let parsed = read_and_parse_file(&item, filter_ref)?;
+                                        local.push((item, parsed));
+                                    }
+                                    Ok(local)
+                                },
+                            )
+                        })
+                        .collect();
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("vault indexer worker panicked"))??;
+                    outputs.extend(part);
+                }
+                Ok(())
+            })?;
+            outputs
+        } else {
+            let mut outputs = Vec::with_capacity(changed_files.len());
+            for item in changed_files {
+                let parsed = read_and_parse_file(&item, &filter)?;
+                outputs.push((item, parsed));
+            }
+            outputs
+        };
+
+        let (threads, heap_budget) = if parsed_batch.len() > 500 {
+            let t = std::thread::available_parallelism()
+                .map(|n| n.get().min(6))
+                .unwrap_or(2);
+            (t, t * 32 * 1024 * 1024)
+        } else {
+            (1, 20 * 1024 * 1024)
+        };
+        let mut writer = index.writer_with_num_threads(threads, heap_budget)?;
+
+        for (item, maybe_parsed) in parsed_batch {
+            if item.existed {
+                writer.delete_term(Term::from_field_text(fields.path_exact, &item.path));
+            }
+            let Some(parsed) = maybe_parsed else {
+                if item.existed {
+                    counts.deleted += 1;
+                }
+                continue;
+            };
+            let tags: Vec<String> = serde_json::from_str(&parsed.tags_json)?;
+            let links: Vec<String> = serde_json::from_str(&parsed.links_json)?;
+
+            let mut doc = TantivyDocument::new();
+            doc.add_text(fields.path_exact, &parsed.path);
+            doc.add_text(fields.path_ci, parsed.path.to_lowercase());
+            doc.add_text(fields.title, &parsed.title);
+            doc.add_text(fields.title_ci, parsed.title.to_lowercase());
+            doc.add_text(fields.body, &parsed.body);
+            doc.add_text(fields.path_text, &parsed.path);
+            doc.add_text(fields.tags_text, &parsed.tags_text);
+            doc.add_text(fields.dir_ci, parsed.dir.to_lowercase());
+            doc.add_text(fields.dir_exact, &parsed.dir);
+            doc.add_text(fields.subdir_ci, parsed.subdir.to_lowercase());
+            doc.add_text(fields.subdir_exact, &parsed.subdir);
+            doc.add_text(fields.ext_ci, "md");
+            for tag in &tags {
+                doc.add_text(fields.tags_ci, tag.to_lowercase());
+                doc.add_text(fields.tags_exact, tag);
+            }
+            let mut link_targets = HashSet::new();
+            for link in &links {
+                doc.add_text(fields.links, link);
+                notes::link_candidates(link, &mut link_targets);
+            }
+            for target in link_targets {
+                doc.add_text(fields.links_target_ci, target.to_lowercase());
+            }
+            doc.add_i64(fields.mtime, parsed.mtime);
+            doc.add_i64(fields.links_count, parsed.links_count as i64);
+            doc.add_i64(fields.size, parsed.size as i64);
+            doc.add_text(fields.excerpt, &parsed.excerpt);
+
+            writer.add_document(doc)?;
+            next_fingerprints.insert(parsed.path, parsed.stamp);
+            if item.existed {
+                counts.updated += 1;
+            } else {
+                counts.added += 1;
+            }
+        }
+
+        for (removed_path, _) in previous {
+            writer.delete_term(Term::from_field_text(fields.path_exact, &removed_path));
+            counts.deleted += 1;
+        }
+
+        writer.commit()?;
+        if counts.added + counts.updated > 500 {
+            let _ = writer.wait_merging_threads();
+        }
+
+        meta.fingerprints = next_fingerprints;
+        let tmp_root = database.join(".vault_root.txt.tmp");
+        fs::write(&tmp_root, &meta.root)?;
+        fs::rename(&tmp_root, &root_path)?;
+        let tmp_meta = database.join(".vault_meta.json.tmp");
+        fs::write(&tmp_meta, serde_json::to_vec(&meta)?)?;
+        fs::rename(&tmp_meta, &meta_path)?;
+        Ok(counts)
+    }
+
+    pub fn open(database: &Path) -> Result<Self> {
+        let index = Index::open_in_dir(database).with_context(|| {
+            format!(
+                "open vault index {}; run 'memento search index' first",
+                database.display()
+            )
+        })?;
+        register_tokenizers(&index);
+        let fields = fields_from_schema(&index.schema())?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        Ok(Self {
+            dir: database.to_path_buf(),
+            _index: index,
+            reader,
+            fields,
+        })
+    }
+
+    /// Reload index reader to pick up newly committed segments without reopening mmap handles.
+    pub fn reload(&self) -> Result<()> {
+        self.reader.reload()?;
+        Ok(())
+    }
+
+    /// Hold a stable read snapshot (no-op guard: Tantivy readers are MVCC snapshots per Searcher).
+    pub fn snapshot(&self) -> Result<impl Drop + '_> {
+        struct SnapshotGuard<'a>(std::marker::PhantomData<&'a VaultIndex>);
+        impl Drop for SnapshotGuard<'_> {
+            fn drop(&mut self) {}
+        }
+        Ok(SnapshotGuard(std::marker::PhantomData))
+    }
+
+    pub fn root(&self) -> Result<PathBuf> {
+        let root_path = self.dir.join(ROOT_FILENAME);
+        if let Ok(text) = fs::read_to_string(&root_path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+        let meta_path = self.dir.join(META_FILENAME);
+        let meta: VaultMeta = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        Ok(PathBuf::from(meta.root))
+    }
+
+    pub fn total_docs(&self) -> Result<usize> {
+        let searcher = self.reader.searcher();
+        Ok(searcher.num_docs() as usize)
+    }
+
+    pub fn get(&self, path: &str) -> Result<Option<Note>> {
+        let searcher = self.reader.searcher();
+        // Prefer exact path match first, then case-insensitive match sorted by path.
+        let exact_q = TermQuery::new(
+            Term::from_field_text(self.fields.path_exact, path),
+            IndexRecordOption::Basic,
+        );
+        let exact_hits = searcher.search(&exact_q, &TopDocs::with_limit(1).order_by_score())?;
+        if let Some((_, addr)) = exact_hits.first() {
+            return Ok(Some(self.doc_to_note(&searcher, *addr, None, None)?));
+        }
+        let ci_q = TermQuery::new(
+            Term::from_field_text(self.fields.path_ci, &path.to_lowercase()),
+            IndexRecordOption::Basic,
+        );
+        let ci_hits = searcher.search(&ci_q, &TopDocs::with_limit(16).order_by_score())?;
+        let mut notes = Vec::with_capacity(ci_hits.len());
+        for (_, addr) in ci_hits {
+            notes.push(self.doc_to_note(&searcher, addr, None, None)?);
+        }
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(notes.into_iter().next())
+    }
+
+    /// Retrieve an ordered snapshot of all matching notes. Pass a blank query for browsing.
+    pub fn search(
+        &self,
+        query: &str,
+        filters: &Filters<'_>,
+        sort: Option<Sort>,
+        backlink: Option<&str>,
+    ) -> Result<Vec<Note>> {
+        let paged = self.search_paged(query, filters, sort, backlink, 0, None, false)?;
+        Ok(paged.notes)
+    }
+
+    /// Fast Block-Max WAND paged search with columnar fast-field sorting & facets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_paged(
+        &self,
+        raw_query: &str,
+        filters: &Filters<'_>,
+        sort: Option<Sort>,
+        backlink: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+        include_facets: bool,
+    ) -> Result<PagedSearch> {
+        let searcher = self.reader.searcher();
+        let filter_clauses = self.build_filter_clauses(&searcher, filters, backlink)?;
+
+        if raw_query.trim().is_empty() {
+            return self.execute_query_paged(
+                &searcher,
+                None,
+                &filter_clauses,
+                sort,
+                offset,
+                limit,
+                include_facets,
+            );
+        }
+
+        let terms = query::Terms::parse(raw_query);
+        if terms.is_empty() {
+            return Ok(PagedSearch {
+                total: 0,
+                notes: Vec::new(),
+                dir_counts: include_facets.then(BTreeMap::new),
+                tag_counts: include_facets.then(BTreeMap::new),
+            });
+        }
+
+        // Strip stopwords up front for 4+ word unquoted natural-language queries.
+        let primary_terms = if terms.0.len() >= 4 && !terms.0.iter().any(|t| t.phrase) {
+            terms
+                .without_stopwords()
+                .filter(|stripped| stripped.0.len() >= 2)
+                .unwrap_or_else(|| terms.clone())
+        } else {
+            terms.clone()
+        };
+
+        let primary_q = self.build_terms_query(&searcher, &primary_terms, false);
+        let mut page = self.execute_query_paged(
+            &searcher,
+            Some(primary_q),
+            &filter_clauses,
+            sort,
+            offset,
+            limit,
+            include_facets,
+        )?;
+        if page.total > 0 {
+            if sort.is_none() && offset == 0 && !page.notes.is_empty() {
+                rerank_interactive_page(&mut page.notes, raw_query, &primary_terms);
+            }
+            return Ok(page);
+        }
+
+        // If 3-word query with stopwords missed, try stopword-stripped before relaxing.
+        if let Some(stripped) = terms.without_stopwords() {
+            let stripped_q = self.build_terms_query(&searcher, &stripped, false);
+            let mut stripped_page = self.execute_query_paged(
+                &searcher,
+                Some(stripped_q),
+                &filter_clauses,
+                sort,
+                offset,
+                limit,
+                include_facets,
+            )?;
+            if stripped_page.total > 0 {
+                if sort.is_none() && offset == 0 && !stripped_page.notes.is_empty() {
+                    rerank_interactive_page(&mut stripped_page.notes, raw_query, &stripped);
+                }
+                return Ok(stripped_page);
+            }
+        }
+
+        // Native Levenshtein FST fuzzy + right-to-left relaxation ladder (exact before fuzzy at each length).
+        for (idx, relaxed) in terms.relaxations().enumerate() {
+            if idx > 0 {
+                let strict_q = self.build_terms_query(&searcher, &relaxed, false);
+                let hits = self.execute_query_paged(
+                    &searcher,
+                    Some(strict_q),
+                    &filter_clauses,
+                    sort,
+                    offset,
+                    limit,
+                    include_facets,
+                )?;
+                if hits.total > 0 {
+                    return Ok(hits);
+                }
+            }
+            if relaxed.0.iter().any(|t| query::edit_budget(t) > 0) {
+                let fuzzy_q = self.build_terms_query(&searcher, &relaxed, true);
+                let hits = self.execute_query_paged(
+                    &searcher,
+                    Some(fuzzy_q),
+                    &filter_clauses,
+                    sort,
+                    offset,
+                    limit,
+                    include_facets,
+                )?;
+                if hits.total > 0 {
+                    return Ok(hits);
+                }
+            }
+        }
+
+        Ok(PagedSearch {
+            total: 0,
+            notes: Vec::new(),
+            dir_counts: include_facets.then(BTreeMap::new),
+            tag_counts: include_facets.then(BTreeMap::new),
+        })
+    }
+
+    /// Lightweight count-only query (zero docstore reads).
+    pub fn count(
+        &self,
+        raw_query: &str,
+        filters: &Filters<'_>,
+        backlink: Option<&str>,
+    ) -> Result<usize> {
+        let paged = self.search_paged(raw_query, filters, None, backlink, 0, Some(0), false)?;
+        Ok(paged.total)
+    }
+
+    /// Bounded search for agent questions.
+    pub fn search_question(&self, question: &str, limit: usize) -> Result<Vec<Note>> {
+        self.search_hybrid_question(question, &[], limit)
+    }
+
+    /// Single-pass Block-Max WAND hybrid question retrieval combining:
+    /// 1. Conjunctive (AND) inflectional concept match (boosted)
+    /// 2. Phrase proximity with slop=10 on title & body (boosted)
+    /// 3. Disjunctive BM25F (title=10, tags=6, path=4, body=1)
+    /// 4. Learned Eigenvector / spectral semantic expansion terms weighted directly in WAND!
+    pub fn search_hybrid_question(
+        &self,
+        question: &str,
+        semantic_terms: &[(String, f64)],
+        limit: usize,
+    ) -> Result<Vec<Note>> {
+        let limit = limit.clamp(1, 64);
+        let plan = query::question_plan(question);
+        if plan.term_groups.is_empty() && plan.phrases.is_empty() && semantic_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let searcher = self.reader.searcher();
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+
+        // 1. Disjunctive BM25F across all content concept groups & exact phrases.
+        let mut conj_parts: Vec<Box<dyn Query>> = Vec::new();
+        for phrase_words in &plan.phrases {
+            let pq = self.multi_field_phrase(phrase_words, 0);
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(pq.box_clone(), 4.0)),
+            ));
+            conj_parts.push(pq);
+        }
+        for group in &plan.term_groups {
+            let group_subs: Vec<Box<dyn Query>> = group
+                .iter()
+                .map(|variant| self.multi_field_exact_term(variant))
+                .collect();
+            let group_q: Box<dyn Query> = if group_subs.len() == 1 {
+                group_subs.into_iter().next().unwrap()
+            } else {
+                Box::new(BooleanQuery::union(group_subs))
+            };
+            clauses.push((Occur::Should, group_q.box_clone()));
+            conj_parts.push(group_q);
+        }
+
+        // 2. Conjunctive consensus boost (rewards documents matching ALL concepts).
+        if conj_parts.len() >= 2 {
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(BooleanQuery::intersection(conj_parts)),
+                    4.5,
+                )),
+            ));
+        }
+
+        // 3. Phrase proximity boost (slop=10) when 2..=6 terms.
+        if (2..=6).contains(&plan.content_terms.len()) && plan.phrases.is_empty() {
+            let prox = self.multi_field_phrase(&plan.content_terms, 10);
+            clauses.push((Occur::Should, Box::new(BoostQuery::new(prox, 3.5))));
+        }
+
+        // 4. Eigenvector / spectral semantic expansion injected directly into the SAME Block-Max WAND query!
+        let mut seen_sem = HashSet::new();
+        for (raw_term, weight) in semantic_terms.iter().take(12) {
+            if *weight <= 0.0 {
+                continue;
+            }
+            let folded = query::fold_lowercase(raw_term);
+            if folded.chars().count() < 3
+                || query::is_stopword(&folded)
+                || !seen_sem.insert(folded.clone())
+            {
+                continue;
+            }
+            let boost = (*weight as f32 * 2.4).clamp(0.25, 3.0);
+            let q = self.multi_field_exact_term(&folded);
+            clauses.push((Occur::Should, Box::new(BoostQuery::new(q, boost))));
+        }
+
+        if clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let hybrid_query: Arc<dyn Query> = Arc::new(BooleanQuery::new(clauses));
+        let pool = (limit * 3).clamp(16, 64);
+        let top_docs = searcher.search(
+            hybrid_query.as_ref(),
+            &TopDocs::with_limit(pool).order_by_score(),
+        )?;
+
+        if top_docs.is_empty() {
+            let fallback = self.search_paged(
+                question,
+                &Filters::default(),
+                None,
+                None,
+                0,
+                Some(limit),
+                false,
+            )?;
+            return Ok(fallback.notes);
+        }
+
+        let max_bm25 = top_docs
+            .first()
+            .map(|(s, _)| *s as f64)
+            .unwrap_or(1.0)
+            .max(1e-6);
+        let folded_query = query::fold_lowercase(question.trim());
+
+        let mut ranked: Vec<(f64, Note)> = Vec::with_capacity(top_docs.len());
+        for (raw_score, addr) in top_docs {
+            let mut note = self.doc_to_note(
+                &searcher,
+                addr,
+                Some(raw_score as f64),
+                Some(Arc::clone(&hybrid_query)),
+            )?;
+            let rel_bm25 = (raw_score as f64 / max_bm25).clamp(0.0, 1.0);
+            let abs_bm25 = (raw_score as f64 / (raw_score as f64 + 12.0)).clamp(0.0, 1.0);
+            let coverage = note_term_coverage(&note, &plan.content_terms);
+            let title_folded = query::fold_lowercase(&note.title);
+            let stem_folded = Path::new(&note.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(query::fold_lowercase)
+                .unwrap_or_default();
+            let exact_bonus = if !folded_query.is_empty()
+                && (title_folded == folded_query || stem_folded == folded_query)
+            {
+                0.20
+            } else if !plan.content_terms.is_empty()
+                && plan
+                    .content_terms
+                    .iter()
+                    .all(|t| title_folded.contains(t) || stem_folded.contains(t))
+            {
+                0.10
+            } else {
+                0.0
+            };
+            let link_bonus = if note.links.len() >= 3 && coverage >= 0.5 {
+                0.02 * (note.links.len().min(20) as f64 / 20.0)
+            } else {
+                0.0
+            };
+            let final_score = ((0.50 * rel_bm25 + 0.30 * abs_bm25) * (0.55 + 0.45 * coverage)
+                + exact_bonus
+                + link_bonus)
+                .clamp(0.0, 1.0);
+            note.score = Some(final_score);
+            ranked.push((final_score, note));
+        }
+
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        Ok(ranked.into_iter().take(limit).map(|(_, n)| n).collect())
+    }
+
+    /// Populate highlighted title/body snippets directly from Tantivy's SnippetGenerator.
+    pub fn excerpts(&self, page: &mut [Note]) -> Result<()> {
+        if page.is_empty() {
+            return Ok(());
+        }
+        let searcher = self.reader.searcher();
+        // Cache generators by query pointer since all notes on a page share one query.
+        let mut cached_ptr: Option<*const dyn Query> = None;
+        let mut title_gen: Option<SnippetGenerator> = None;
+        let mut body_gen: Option<SnippetGenerator> = None;
+
+        for note in page.iter_mut() {
+            let (Some(addr), Some(query_arc)) = (note.doc_address, note.highlight_query.as_ref())
+            else {
+                continue;
+            };
+            let ptr = Arc::as_ptr(query_arc);
+            if cached_ptr != Some(ptr) {
+                let mut tg =
+                    SnippetGenerator::create(&searcher, query_arc.as_ref(), self.fields.title)?;
+                tg.set_max_num_chars(240);
+                let mut bg =
+                    SnippetGenerator::create(&searcher, query_arc.as_ref(), self.fields.body)?;
+                bg.set_max_num_chars(340);
+                title_gen = Some(tg);
+                body_gen = Some(bg);
+                cached_ptr = Some(ptr);
+            }
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let mut count = 0usize;
+            if let Some(tg) = title_gen.as_ref() {
+                let snip = tg.snippet_from_doc(&doc);
+                if !snip.highlighted().is_empty() {
+                    count += snip.highlighted().len();
+                    note.title_match = Some(format_snippet_markers(&snip));
+                }
+            }
+            if let Some(bg) = body_gen.as_ref() {
+                let snip = bg.snippet_from_doc(&doc);
+                if !snip.highlighted().is_empty() {
+                    count += snip.highlighted().len();
+                    note.body_match = Some(format_snippet_markers(&snip));
+                }
+            }
+            // If matched only in path or tags, still report at least 1 match.
+            note.match_count = Some(count.max(1));
+        }
+        Ok(())
+    }
+
+    fn multi_field_exact_term(&self, folded: &str) -> Box<dyn Query> {
+        let q_title = BoostQuery::new(
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.fields.title, folded),
+                IndexRecordOption::WithFreqs,
+            )),
+            10.0,
+        );
+        let q_tags = BoostQuery::new(
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.fields.tags_text, folded),
+                IndexRecordOption::WithFreqs,
+            )),
+            6.0,
+        );
+        let q_path = BoostQuery::new(
+            Box::new(TermQuery::new(
+                Term::from_field_text(self.fields.path_text, folded),
+                IndexRecordOption::WithFreqs,
+            )),
+            4.0,
+        );
+        let q_body = TermQuery::new(
+            Term::from_field_text(self.fields.body, folded),
+            IndexRecordOption::WithFreqs,
+        );
+        Box::new(BooleanQuery::union(vec![
+            Box::new(q_title),
+            Box::new(q_tags),
+            Box::new(q_path),
+            Box::new(q_body),
+        ]))
+    }
+
+    fn multi_field_phrase(&self, words: &[String], slop: u32) -> Box<dyn Query> {
+        if words.len() == 1 {
+            return self.multi_field_exact_term(&words[0]);
+        }
+        let make = |field: Field, boost: f32| -> Box<dyn Query> {
+            let terms: Vec<(usize, Term)> = words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, Term::from_field_text(field, w)))
+                .collect();
+            let pq = PhraseQuery::new_with_offset_and_slop(terms, slop);
+            Box::new(BoostQuery::new(Box::new(pq), boost))
+        };
+        Box::new(BooleanQuery::union(vec![
+            make(self.fields.title, 12.0),
+            make(self.fields.path_text, 5.0),
+            make(self.fields.body, 3.0),
+        ]))
+    }
+
+    fn multi_field_prefix(&self, searcher: &Searcher, prefix: &str) -> Box<dyn Query> {
+        let mut clauses: Vec<Box<dyn Query>> = Vec::new();
+        for (field, boost) in [
+            (self.fields.title, 10.0_f32),
+            (self.fields.tags_text, 6.0_f32),
+            (self.fields.path_text, 4.0_f32),
+            (self.fields.body, 1.0_f32),
+        ] {
+            let terms = expand_fst_prefix(searcher, field, prefix, MAX_PREFIX_EXPANSIONS);
+            if terms.is_empty() {
+                continue;
+            }
+            let sub: Box<dyn Query> = if terms.len() == 1 {
+                Box::new(TermQuery::new(
+                    terms.into_iter().next().unwrap(),
+                    IndexRecordOption::WithFreqs,
+                ))
+            } else {
+                Box::new(BooleanQuery::new_multiterms_query(terms))
+            };
+            clauses.push(Box::new(BoostQuery::new(sub, boost)));
+        }
+        if clauses.is_empty() {
+            // Fall back to exact term query (will match 0 docs cleanly).
+            self.multi_field_exact_term(prefix)
+        } else {
+            Box::new(BooleanQuery::union(clauses))
+        }
+    }
+
+    fn multi_field_fuzzy(
+        &self,
+        searcher: &Searcher,
+        folded: &str,
+        distance: u8,
+        prefix: bool,
+    ) -> Box<dyn Query> {
+        let mut clauses: Vec<Box<dyn Query>> = Vec::new();
+        for (field, boost) in [
+            (self.fields.title, 10.0_f32),
+            (self.fields.tags_text, 6.0_f32),
+            (self.fields.path_text, 4.0_f32),
+            (self.fields.body, 1.0_f32),
+        ] {
+            let term = Term::from_field_text(field, folded);
+            let fq = if prefix {
+                FuzzyTermQuery::new_prefix(term, distance, true)
+            } else {
+                FuzzyTermQuery::new(term, distance, true)
+            };
+            let expanded = expand_fst_fuzzy(searcher, field, &fq, 32);
+            if expanded.is_empty() {
+                continue;
+            }
+            let sub: Box<dyn Query> = if expanded.len() == 1 {
+                Box::new(TermQuery::new(
+                    expanded.into_iter().next().unwrap(),
+                    IndexRecordOption::WithFreqs,
+                ))
+            } else {
+                Box::new(BooleanQuery::new_multiterms_query(expanded))
+            };
+            clauses.push(Box::new(BoostQuery::new(sub, boost)));
+        }
+        if clauses.is_empty() {
+            self.multi_field_exact_term(folded)
+        } else {
+            Box::new(BooleanQuery::union(clauses))
+        }
+    }
+
+    fn build_terms_query(
+        &self,
+        searcher: &Searcher,
+        terms: &query::Terms,
+        fuzzy: bool,
+    ) -> Arc<dyn Query> {
+        let len = terms.0.len();
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(len + 1);
+        for (idx, item) in terms.0.iter().enumerate() {
+            let is_last_prefix = idx + 1 == len && !item.phrase;
+            let q: Box<dyn Query> = if item.phrase {
+                let words: Vec<String> =
+                    item.folded.split_whitespace().map(str::to_owned).collect();
+                self.multi_field_phrase(&words, 0)
+            } else if fuzzy {
+                let budget = query::edit_budget(item);
+                if budget > 0 {
+                    self.multi_field_fuzzy(searcher, &item.folded, budget, is_last_prefix)
+                } else if is_last_prefix {
+                    self.multi_field_prefix(searcher, &item.folded)
+                } else {
+                    self.multi_field_exact_term(&item.folded)
+                }
+            } else if is_last_prefix {
+                self.multi_field_prefix(searcher, &item.folded)
+            } else {
+                self.multi_field_exact_term(&item.folded)
+            };
+            clauses.push((Occur::Must, q));
+        }
+
+        // Add zero-cost optional proximity boost inside the same Block-Max WAND query!
+        if !fuzzy && !terms.0.iter().any(|t| t.phrase) {
+            let content: Vec<String> = terms
+                .0
+                .iter()
+                .filter(|t| !query::is_stopword(&t.folded))
+                .map(|t| t.folded.clone())
+                .collect();
+            if (2..=4).contains(&content.len()) {
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(self.multi_field_phrase(&content, 8), 3.0)),
+                ));
+            }
+        }
+
+        Arc::new(BooleanQuery::new(clauses))
+    }
+
+    fn build_filter_clauses(
+        &self,
+        searcher: &Searcher,
+        filters: &Filters<'_>,
+        backlink: Option<&str>,
+    ) -> Result<Vec<(Occur, Box<dyn Query>)>> {
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        if let Some(dir) = filters.dir {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.dir_ci, &dir.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(subdir) = filters.subdir {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.subdir_ci, &subdir.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(ext) = filters.ext {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.ext_ci, &ext.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(tag) = filters.tag {
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(self.fields.tags_ci, &tag.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if filters.since.is_some() || filters.until.is_some() {
+            let lower = match filters.since {
+                Some(v) => Bound::Included(Term::from_field_i64(self.fields.mtime, v)),
+                None => Bound::Unbounded,
+            };
+            let upper = match filters.until {
+                Some(v) => Bound::Excluded(Term::from_field_i64(self.fields.mtime, v)),
+                None => Bound::Unbounded,
+            };
+            clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
+        }
+
+        // Combine has_links, min_links, max_links into one tight range on links_count.
+        let mut min_l = filters.min_links;
+        let mut max_l = filters.max_links;
+        if let Some(has_links) = filters.has_links {
+            if has_links {
+                min_l = Some(min_l.map_or(1, |v| v.max(1)));
+            } else {
+                min_l = Some(min_l.map_or(0, |v| v.max(0)));
+                max_l = Some(max_l.map_or(0, |v| v.min(0)));
+            }
+        }
+        if min_l.is_some() || max_l.is_some() {
+            let lower = match min_l {
+                Some(v) => Bound::Included(Term::from_field_i64(self.fields.links_count, v)),
+                None => Bound::Unbounded,
+            };
+            let upper = match max_l {
+                Some(v) => Bound::Included(Term::from_field_i64(self.fields.links_count, v)),
+                None => Bound::Unbounded,
+            };
+            clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
+        }
+
+        if let Some(target) = backlink {
+            let mut candidates = HashSet::new();
+            notes::link_candidates(target, &mut candidates);
+            if !target.contains('/') && !target.to_ascii_lowercase().ends_with(".md") {
+                let title_q = TermQuery::new(
+                    Term::from_field_text(self.fields.title_ci, &target.trim().to_lowercase()),
+                    IndexRecordOption::Basic,
+                );
+                let exact_hits =
+                    searcher.search(&title_q, &TopDocs::with_limit(8).order_by_score())?;
+                let resolved = if !exact_hits.is_empty() {
+                    let mut list = Vec::with_capacity(exact_hits.len());
+                    for (_, addr) in exact_hits {
+                        let n = self.doc_to_note(searcher, addr, None, None)?;
+                        list.push((n.path, n.title));
+                    }
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                    list.into_iter().next()
+                } else {
+                    let parsed = query::Terms::parse(target);
+                    if parsed.is_empty() {
+                        None
+                    } else {
+                        let q = self.build_terms_query(searcher, &parsed, false);
+                        let top = searcher
+                            .search(q.as_ref(), &TopDocs::with_limit(1).order_by_score())?;
+                        match top.first() {
+                            Some((_, addr)) => {
+                                let n = self.doc_to_note(searcher, *addr, None, None)?;
+                                Some((n.path, n.title))
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                if let Some((path, title)) = resolved {
+                    notes::link_candidates(&path, &mut candidates);
+                    notes::link_candidates(&title, &mut candidates);
+                }
+            }
+            let terms: Vec<Term> = candidates
+                .into_iter()
+                .map(|c| Term::from_field_text(self.fields.links_target_ci, &c.to_lowercase()))
+                .collect();
+            clauses.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
+        }
+
+        Ok(clauses)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_query_paged(
+        &self,
+        searcher: &Searcher,
+        text_query: Option<Arc<dyn Query>>,
+        filter_clauses: &[(Occur, Box<dyn Query>)],
+        sort: Option<Sort>,
+        offset: usize,
+        limit: Option<usize>,
+        include_facets: bool,
+    ) -> Result<PagedSearch> {
+        let combined: Box<dyn Query> = match (&text_query, filter_clauses.is_empty()) {
+            (None, true) => Box::new(AllQuery),
+            (Some(tq), true) => tq.box_clone(),
+            (None, false) => {
+                let subs: Vec<(Occur, Box<dyn Query>)> = filter_clauses
+                    .iter()
+                    .map(|(o, q)| (*o, q.box_clone()))
+                    .collect();
+                Box::new(BooleanQuery::new(subs))
+            }
+            (Some(tq), false) => {
+                let mut subs: Vec<(Occur, Box<dyn Query>)> =
+                    Vec::with_capacity(filter_clauses.len() + 1);
+                subs.push((Occur::Must, tq.box_clone()));
+                for (o, q) in filter_clauses {
+                    subs.push((*o, q.box_clone()));
+                }
+                Box::new(BooleanQuery::new(subs))
+            }
+        };
+
+        let facet_collector = FacetCollector {
+            dir_field: "dir_exact".to_owned(),
+            tags_field: "tags_exact".to_owned(),
+        };
+
+        // Limit == Some(0): count/facets only, zero docstore reads!
+        if limit == Some(0) {
+            return if include_facets {
+                let (total, fc) = searcher.search(combined.as_ref(), &(Count, facet_collector))?;
+                Ok(PagedSearch {
+                    total,
+                    notes: Vec::new(),
+                    dir_counts: Some(fc.dirs),
+                    tag_counts: Some(fc.tags),
+                })
+            } else {
+                let total = searcher.search(combined.as_ref(), &Count)?;
+                Ok(PagedSearch {
+                    total,
+                    notes: Vec::new(),
+                    dir_counts: None,
+                    tag_counts: None,
+                })
+            };
+        }
+
+        // Unbounded (`--all`, `stats`, `facets`): collect all matches and sort deterministically.
+        let Some(page_limit) = limit else {
+            let (raw_docs, fc_opt) = if include_facets {
+                let (docs, fc) =
+                    searcher.search(combined.as_ref(), &(AllDocsCollector, facet_collector))?;
+                (docs, Some(fc))
+            } else {
+                let docs = searcher.search(combined.as_ref(), &AllDocsCollector)?;
+                (docs, None)
+            };
+            let total = raw_docs.len();
+            let mut notes = Vec::with_capacity(total);
+            for (score, addr) in raw_docs {
+                let norm = text_query.as_ref().map(|_| normalize_bm25_score(score));
+                notes.push(self.doc_to_note(searcher, addr, norm, text_query.clone())?);
+            }
+            sort_notes_deterministic(&mut notes, sort, text_query.is_some());
+            if offset > 0 {
+                if offset >= notes.len() {
+                    notes.clear();
+                } else {
+                    notes.drain(..offset);
+                }
+            }
+            let (dir_counts, tag_counts) = match fc_opt {
+                Some(fc) => (Some(fc.dirs), Some(fc.tags)),
+                None => (None, None),
+            };
+            return Ok(PagedSearch {
+                total,
+                notes,
+                dir_counts,
+                tag_counts,
+            });
+        };
+
+        // Fast bounded Block-Max WAND / columnar fast-field paged execution!
+        let fetch_n = offset.saturating_add(page_limit);
+        let (total, scored_addrs, fc_opt): (
+            usize,
+            Vec<(Option<f64>, DocAddress)>,
+            Option<FacetCounts>,
+        ) = if let Some(Sort(field, descending)) = sort {
+            let field_name = match field {
+                SortField::Mtime => "mtime",
+                SortField::LinksCount => "links_count",
+                SortField::Size => "size",
+            };
+            let order = if descending { Order::Desc } else { Order::Asc };
+            // Over-fetch slightly around page boundary so ties sort identically by path.
+            let window = fetch_n.saturating_add(64);
+            let collector =
+                TopDocs::with_limit(window).order_by_fast_field::<i64>(field_name, order);
+            if include_facets {
+                let (count, (rows, fc)) =
+                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                (
+                    count,
+                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                    Some(fc),
+                )
+            } else {
+                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                (
+                    count,
+                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                    None,
+                )
+            }
+        } else if text_query.is_none() {
+            // Blank browse with no explicit sort -> deterministic path ascending via string fast field!
+            let collector = TopDocs::with_limit(page_limit)
+                .and_offset(offset)
+                .order_by_string_fast_field("path_ci", Order::Asc);
+            if include_facets {
+                let (count, (rows, fc)) =
+                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                (
+                    count,
+                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                    Some(fc),
+                )
+            } else {
+                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                (
+                    count,
+                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                    None,
+                )
+            }
+        } else {
+            // Relevance-ranked search via Block-Max WAND!
+            let collector = TopDocs::with_limit(page_limit)
+                .and_offset(offset)
+                .order_by_score();
+            if include_facets {
+                let (count, (rows, fc)) =
+                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                (
+                    count,
+                    rows.into_iter()
+                        .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
+                        .collect(),
+                    Some(fc),
+                )
+            } else {
+                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                (
+                    count,
+                    rows.into_iter()
+                        .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
+                        .collect(),
+                    None,
+                )
+            }
+        };
+
+        let mut notes = Vec::with_capacity(scored_addrs.len());
+        for (score, addr) in scored_addrs {
+            notes.push(self.doc_to_note(searcher, addr, score, text_query.clone())?);
+        }
+
+        // Apply deterministic tie-breaking + exact offset/limit slice when sort over-fetched.
+        if sort.is_some() {
+            sort_notes_deterministic(&mut notes, sort, text_query.is_some());
+            if offset >= notes.len() {
+                notes.clear();
+            } else {
+                notes = notes.into_iter().skip(offset).take(page_limit).collect();
+            }
+        }
+
+        let (dir_counts, tag_counts) = match fc_opt {
+            Some(fc) => (Some(fc.dirs), Some(fc.tags)),
+            None => (None, None),
+        };
+        Ok(PagedSearch {
+            total,
+            notes,
+            dir_counts,
+            tag_counts,
+        })
+    }
+
+    fn doc_to_note(
+        &self,
+        searcher: &Searcher,
+        addr: DocAddress,
+        score: Option<f64>,
+        highlight_query: Option<Arc<dyn Query>>,
+    ) -> Result<Note> {
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        let first_str = |f: Field| -> String {
+            doc.get_first(f)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let all_str = |f: Field| -> Vec<String> {
+            doc.get_all(f)
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+        let first_i64 =
+            |f: Field| -> i64 { doc.get_first(f).and_then(|v| v.as_i64()).unwrap_or(0) };
+
+        Ok(Note {
+            path: first_str(self.fields.path_exact),
+            title: first_str(self.fields.title),
+            dir: first_str(self.fields.dir_exact),
+            subdir: first_str(self.fields.subdir_exact),
+            tags: all_str(self.fields.tags_exact),
+            links: all_str(self.fields.links),
+            mtime: first_i64(self.fields.mtime),
+            size: first_i64(self.fields.size),
+            excerpt: first_str(self.fields.excerpt),
+            title_match: None,
+            body_match: None,
+            match_count: None,
+            score,
+            doc_address: Some(addr),
+            highlight_query,
+        })
+    }
+}
+
+fn normalize_bm25_score(raw: f32) -> f64 {
+    let s = (raw as f64).max(0.0);
+    (s / (s + 4.0)).clamp(0.0, 1.0)
+}
+
+fn expand_fst_prefix(
+    searcher: &Searcher,
+    field: Field,
+    prefix: &str,
+    max_terms: usize,
+) -> Vec<Term> {
+    let mut freq_by_term: HashMap<String, u32> = HashMap::new();
+    let upper = query::next_prefix(prefix);
+    for segment_reader in searcher.segment_readers() {
+        let Ok(inv) = segment_reader.inverted_index(field) else {
+            continue;
+        };
+        let dict = inv.terms();
+        let mut range = dict.range().ge(prefix.as_bytes());
+        if let Some(ref high) = upper {
+            range = range.lt(high.as_bytes());
+        }
+        let Ok(mut stream) = range.into_stream() else {
+            continue;
+        };
+        while stream.advance() {
+            if let Ok(term_str) = std::str::from_utf8(stream.key()) {
+                let df = stream.value().doc_freq;
+                *freq_by_term.entry(term_str.to_owned()).or_default() += df;
+            }
+            if freq_by_term.len() >= max_terms * 4 {
+                break;
+            }
+        }
+    }
+    let mut ranked: Vec<(u32, String)> = freq_by_term.into_iter().map(|(t, df)| (df, t)).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(max_terms)
+        .map(|(_, t)| Term::from_field_text(field, &t))
+        .collect()
+}
+
+fn expand_fst_fuzzy(
+    searcher: &Searcher,
+    field: Field,
+    fuzzy: &FuzzyTermQuery,
+    max_terms: usize,
+) -> Vec<Term> {
+    let Ok(dfa) = fuzzy.automaton() else {
+        return Vec::new();
+    };
+    let mut freq_by_term: HashMap<String, u32> = HashMap::new();
+    for segment_reader in searcher.segment_readers() {
+        let Ok(inv) = segment_reader.inverted_index(field) else {
+            continue;
+        };
+        let Ok(mut stream) = inv.terms().search(&dfa).into_stream() else {
+            continue;
+        };
+        while stream.advance() {
+            if let Ok(term_str) = std::str::from_utf8(stream.key()) {
+                let df = stream.value().doc_freq;
+                *freq_by_term.entry(term_str.to_owned()).or_default() += df;
+            }
+            if freq_by_term.len() >= max_terms * 4 {
+                break;
+            }
+        }
+    }
+    let mut ranked: Vec<(u32, String)> = freq_by_term.into_iter().map(|(t, df)| (df, t)).collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked
+        .into_iter()
+        .take(max_terms)
+        .map(|(_, t)| Term::from_field_text(field, &t))
+        .collect()
+}
+
+fn format_snippet_markers(snippet: &tantivy::snippet::Snippet) -> String {
+    let frag = snippet.fragment();
+    let mut out = String::with_capacity(frag.len() + snippet.highlighted().len() * 2);
+    let mut pos = 0usize;
+    for range in snippet.highlighted() {
+        if range.start > pos && range.start <= frag.len() {
+            out.push_str(&frag[pos..range.start]);
+        }
+        if range.start < range.end && range.end <= frag.len() {
+            out.push('\u{f}');
+            out.push_str(&frag[range.start..range.end]);
+            out.push('\u{e}');
+            pos = range.end;
+        }
+    }
+    if pos < frag.len() {
+        out.push_str(&frag[pos..]);
+    }
+    out
+}
+
+fn sort_notes_deterministic(notes: &mut [Note], sort: Option<Sort>, has_score: bool) {
+    notes.sort_by(|a, b| {
+        if let Some(Sort(field, descending)) = sort {
+            let ord = match field {
+                SortField::Mtime => a.mtime.cmp(&b.mtime),
+                SortField::LinksCount => a.links.len().cmp(&b.links.len()),
+                SortField::Size => a.size.cmp(&b.size),
+            };
+            let ord = if descending { ord.reverse() } else { ord };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        if has_score {
+            let ord = b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.path.cmp(&b.path)
+    });
+}
+
+fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::Terms) {
+    if notes.len() <= 1 {
+        return;
+    }
+    let folded_query = query::fold_lowercase(raw_query.trim().trim_matches('"'));
+    let content_terms: Vec<&str> = terms.0.iter().map(|t| t.folded.as_str()).collect();
+    for note in notes.iter_mut() {
+        let base = note.score.unwrap_or(0.0);
+        let title_folded = query::fold_lowercase(&note.title);
+        let stem_folded = Path::new(&note.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(query::fold_lowercase)
+            .unwrap_or_default();
+        let mut bonus = 0.0;
+        if !folded_query.is_empty() {
+            if title_folded == folded_query || stem_folded == folded_query {
+                bonus += 0.25;
+            } else if title_folded.contains(&folded_query) || stem_folded.contains(&folded_query) {
+                bonus += 0.12;
+            }
+        }
+        if content_terms.len() >= 2 {
+            let meta = format!("{title_folded} {}", query::fold_lowercase(&note.path));
+            let matched = content_terms.iter().filter(|t| meta.contains(*t)).count();
+            bonus += 0.08 * (matched as f64 / content_terms.len() as f64);
+        }
+        note.score = Some((base + bonus).min(1.0));
+    }
+    notes.sort_by(|a, b| {
+        b.score
+            .unwrap_or(0.0)
+            .total_cmp(&a.score.unwrap_or(0.0))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+fn read_and_parse_file(
+    item: &ChangedFile,
+    filter: &notes::VaultFilter,
+) -> Result<Option<notes::ParsedNoteOwned>> {
+    let content = fs::read(&item.file).with_context(|| format!("read {}", item.path))?;
+    if notes::fingerprint(&fs::metadata(&item.file)?)? != item.stamp {
+        bail!("{} changed during indexing; retry refresh", item.path);
+    }
+    let content = String::from_utf8_lossy(&content);
+    if filter.is_private_content(&content) || content.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(notes::parse_owned(
+        item.path.clone(),
+        &content,
+        item.mtime,
+        item.stamp.clone(),
+        item.size,
+    )?))
+}
+
+fn note_term_coverage(note: &Note, terms: &[String]) -> f64 {
+    if terms.is_empty() {
+        return 1.0;
+    }
+    let hay = query::fold_lowercase(&format!(
+        "{} {} {} {}",
+        note.title,
+        note.path,
+        note.tags.join(" "),
+        note.excerpt
+    ));
+    let matched = terms
+        .iter()
+        .filter(|term| {
+            hay.contains(term.as_ref() as &str)
+                || query::inflectional_variants(term)
+                    .iter()
+                    .any(|v| hay.contains(v.as_ref() as &str))
+        })
+        .count();
+    matched as f64 / terms.len() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn hybrid_question_recovers_zero_overlap_note_via_eigenvector_expansion() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("projects"))?;
+        fs::write(
+            root.join("projects/auth.md"),
+            "# Middleware\n\nJWT token validation and OAuth session signing for local daemon.\n",
+        )?;
+        fs::write(
+            root.join("projects/other.md"),
+            "# Cooking\n\nPasta sauce recipe with basil and tomatoes.\n",
+        )?;
+        let db = dir.path().join("vault.tantivy");
+        VaultIndex::refresh(&db, &root)?;
+
+        let index = VaultIndex::open(&db)?;
+        let lexical_only = index.search_hybrid_question("seguranca login acesso", &[], 5)?;
+        assert!(lexical_only.is_empty());
+
+        let semantic_terms = vec![
+            ("jwt".to_string(), 0.92),
+            ("oauth".to_string(), 0.85),
+            ("token".to_string(), 0.78),
+        ];
+        let hybrid = index.search_hybrid_question("seguranca login acesso", &semantic_terms, 5)?;
+        assert_eq!(hybrid.len(), 1);
+        assert_eq!(hybrid[0].path, "projects/auth.md");
+        Ok(())
+    }
+
+    #[test]
+    fn smart_vault_refresh_skips_private_and_generated_files() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("notes"))?;
+        fs::create_dir_all(root.join("private"))?;
+        fs::create_dir_all(root.join("target"))?;
+        fs::write(root.join("notes/public.md"), "# Public\n\nVisible note.\n")?;
+        fs::write(
+            root.join("notes/secret.md"),
+            "---\nprivate: true\n---\n# Secret\n\nHidden frontmatter.\n",
+        )?;
+        fs::write(root.join("private/diary.md"), "# Diary\n\nHidden dir.\n")?;
+        fs::write(root.join("target/gen.md"), "# Gen\n\nBuild artifact.\n")?;
+
+        let db = dir.path().join("vault.tantivy");
+        let stats = VaultIndex::refresh_with_options(&db, &root, &RefreshOptions::smart_vault())?;
+        assert_eq!(stats.added, 1);
+        let index = VaultIndex::open(&db)?;
+        assert_eq!(index.total_docs()?, 1);
+        assert!(index.get("notes/public.md")?.is_some());
+        Ok(())
+    }
+}

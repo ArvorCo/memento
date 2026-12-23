@@ -48,11 +48,49 @@ pub fn with_http_auth(app: Router, token: Arc<str>) -> Router {
     }))
 }
 
+/// Keep the lock open until the socket and PID file have been cleaned up.
+pub fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(0);
+    }
+    let lock = options
+        .open(data_dir.join("mementod.lock"))
+        .context("failed to open the daemon lock (another daemon may already own this store)")?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        unsafe extern "C" {
+            fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const LOCK_EX: std::ffi::c_int = 2;
+        const LOCK_NB: std::ffi::c_int = 4;
+        // The descriptor remains valid for the lifetime of the returned file.
+        if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error()).context(
+                "failed to acquire the daemon lock (another daemon may already own this store)",
+            );
+        }
+    }
+    Ok(lock)
+}
+
 #[cfg(unix)]
 pub fn prepare_local_endpoint(data_dir: &Path) -> anyhow::Result<()> {
     let path = memento_ipc::unix_socket_path(data_dir);
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    // Also protect an already running daemon from an older version that did not lock.
+    match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(_) => anyhow::bail!("another daemon already owns this socket"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path)?;
+        }
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }

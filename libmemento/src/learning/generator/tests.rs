@@ -125,11 +125,7 @@ fn test_semantic_evidence_ranking_preserves_retrieval_authority() {
             relevance_score: 0.8,
         },
     ];
-    let eigen = EigenDecomposition {
-        eigenvalues: DVector::zeros(1),
-        eigenvectors: DMatrix::zeros(1, 1),
-        coherence_score: 0.0,
-    };
+    let eigen = EigenDecomposition::new(DMatrix::zeros(1, 1), DVector::zeros(1)).unwrap();
 
     let ranked = generator.rank_evidence_by_semantics(
         &evidence,

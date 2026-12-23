@@ -153,8 +153,11 @@ The PowerShell installer supports `-Program auto|release|source|skip`,
 
 Use `--program skip` when the three core binaries are already installed. Use
 `--skip-init` when only repairing skill or MCP registration. Run `--dry-run`
-first when host policy requires a mutation preview. Use `--no-service` when a
-Homebrew service must not be started or restarted automatically.
+first when host policy requires a mutation preview. Normal installation starts a
+persistent user daemon. Use `--no-service` (Windows: `-NoService`) to keep it
+unmanaged, or `--schedule 15m` (Windows: `-Schedule 15m`) to choose the
+initial native vault sync cadence. A reinstall does not overwrite the existing
+configuration or restart the running daemon.
 
 ### 4. Verify the result
 

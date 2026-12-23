@@ -3,6 +3,50 @@
 use crate::matrix::error::{Result, SemanticMatrixError};
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+
+/// Precomputed row-major L2-normalized eigenvector table for fast query-time scoring.
+#[derive(Debug, Clone)]
+pub struct RowMajorUnitIndex {
+    pub rows: usize,
+    pub cols: usize,
+    /// Contiguous row-major unit vectors of length `rows * cols`.
+    /// Rows with norm < 1e-10 are stored as all zeros.
+    pub unit_rows: Vec<f64>,
+}
+
+impl RowMajorUnitIndex {
+    pub fn build(eigenvectors: &DMatrix<f64>) -> Self {
+        let rows = eigenvectors.nrows();
+        let cols = eigenvectors.ncols();
+        let mut unit_rows = vec![0.0; rows * cols];
+        // Read column-major nalgebra matrix sequentially per column to maximize cache locality.
+        for col in 0..cols {
+            let col_slice = eigenvectors.column(col);
+            for row in 0..rows {
+                unit_rows[row * cols + col] = col_slice[row];
+            }
+        }
+        for row in 0..rows {
+            let slice = &mut unit_rows[row * cols..(row + 1) * cols];
+            let norm_sq: f64 = slice.iter().map(|v| v * v).sum();
+            let norm = norm_sq.sqrt();
+            if norm < 1e-10 {
+                slice.fill(0.0);
+            } else {
+                let inv = 1.0 / norm;
+                for v in slice.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        }
+        Self {
+            rows,
+            cols,
+            unit_rows,
+        }
+    }
+}
 
 /// Eigenvalue decomposition result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +59,10 @@ pub struct EigenDecomposition {
 
     /// Coherence score (spectral gap: (λ₁ - λ₂)/λ₁)
     pub coherence_score: f64,
+
+    /// Lazily initialized row-major unit-norm cache (omitted from serialization).
+    #[serde(skip, default)]
+    row_index: Arc<OnceLock<RowMajorUnitIndex>>,
 }
 
 impl EigenDecomposition {
@@ -55,7 +103,14 @@ impl EigenDecomposition {
             eigenvectors,
             eigenvalues,
             coherence_score,
+            row_index: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Returns a lazily built row-major L2-normalized index of `eigenvectors`.
+    pub fn row_major_unit_index(&self) -> &RowMajorUnitIndex {
+        self.row_index
+            .get_or_init(|| RowMajorUnitIndex::build(&self.eigenvectors))
     }
 
     /// Returns the number of eigenvectors.

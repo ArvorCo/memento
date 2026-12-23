@@ -681,16 +681,12 @@ impl SemanticMatrix {
         config: &crate::matrix::retrieval::RetrievalConfig,
     ) -> Result<Vec<crate::matrix::retrieval::RetrievalResult>> {
         use crate::matrix::retrieval::{
-            project_tokens_to_eigenspace, rank_pairs, retrieve_cooccurrence_pairs,
-            score_vocabulary_tokens, select_top_tokens,
+            project_tokens_to_eigenspace, rank_pairs, retrieve_cooccurrence_pairs_fast,
+            score_vocabulary_fast, select_top_tokens_fast,
         };
 
         // Step 1: Early exit for empty query or matrix
-        if query_tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if self.non_zero_count() == 0 {
+        if query_tokens.is_empty() || self.non_zero_count() == 0 {
             return Ok(Vec::new());
         }
 
@@ -703,33 +699,104 @@ impl SemanticMatrix {
             return Ok(Vec::new());
         }
 
-        // Step 3: Project query into eigenspace
-        let query_projection = project_tokens_to_eigenspace(query_tokens, &eigen.eigenvectors, k);
-
-        // Step 4: Score all tokens by semantic similarity
-        let token_scores = score_vocabulary_tokens(
-            &query_projection,
-            &eigen.eigenvectors,
-            &eigen.eigenvalues,
-            self.vocabulary_size(),
-        );
-
-        // Step 5: Select top-N tokens for pair retrieval
-        let top_tokens = select_top_tokens(&token_scores, config.projection_k, 0.0);
-
-        // Step 6: Build score lookup map
-        let token_score_map: std::collections::HashMap<usize, f64> = token_scores
-            .iter()
-            .map(|ts| (ts.token_id, ts.score))
-            .collect();
-
-        // Step 7: Retrieve co-occurrence pairs
         let Some(compressed) = self.compressed_view() else {
             return Ok(Vec::new());
         };
-        let pairs = retrieve_cooccurrence_pairs(&top_tokens, compressed, &token_score_map, config);
 
-        // Step 8: Rank and return top-K
+        // Step 3: Project query into eigenspace
+        let query_projection = project_tokens_to_eigenspace(query_tokens, &eigen.eigenvectors, k);
+
+        // Step 4: Score all tokens via precomputed row-major unit vectors (zero per-token alloc)
+        let token_scores = score_vocabulary_fast(&query_projection, eigen, self.vocabulary_size());
+
+        // Step 5: O(V) partial selection of top-N tokens
+        let top_tokens = select_top_tokens_fast(&token_scores, config.projection_k, 0.0);
+
+        // Step 6: Retrieve co-occurrence pairs with O(1) slice lookup
+        let pairs =
+            retrieve_cooccurrence_pairs_fast(&top_tokens, compressed, &token_scores, config);
+
+        // Step 7: Rank and return top-K
         Ok(rank_pairs(pairs, config))
+    }
+
+    /// Returns top semantically related non-seed tokens via fast cached spectral
+    /// projection fused with local sparse co-occurrence diffusion.
+    ///
+    /// Designed for sub-millisecond hybrid expansion into lexical full-text indexes.
+    pub fn expand_neighbors_cached(
+        &self,
+        query_tokens: &[usize],
+        top_k: usize,
+    ) -> Vec<crate::matrix::retrieval::TokenScore> {
+        use crate::matrix::retrieval::{
+            diffuse_tokens, project_tokens_to_eigenspace, score_vocabulary_fast,
+            select_top_tokens_fast, GraphDiffusionConfig, TokenScore,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        if query_tokens.is_empty() || top_k == 0 || self.non_zero_count() == 0 {
+            return Vec::new();
+        }
+        let seed_set: HashSet<usize> = query_tokens.iter().copied().collect();
+        let mut combined = HashMap::<usize, f64>::new();
+
+        // 1. Local sparse co-occurrence diffusion (high precision local neighborhood).
+        if let Some(compressed) = self.compressed_view() {
+            let diff_cfg = GraphDiffusionConfig {
+                restart_probability: 0.35,
+                steps: 3,
+                frontier_size: 256,
+                top_k: top_k.saturating_mul(3).max(24),
+            };
+            for ts in diffuse_tokens(compressed, query_tokens, &diff_cfg) {
+                if !seed_set.contains(&ts.token_id) && ts.score >= 0.08 {
+                    combined
+                        .entry(ts.token_id)
+                        .and_modify(|s| *s = (*s).max(ts.score * 0.70))
+                        .or_insert(ts.score * 0.70);
+                }
+            }
+        }
+
+        // 2. Global eigenspace projection similarity (sub-millisecond row-major scan).
+        if let Some(eigen) = self.cached_eigen() {
+            let k = eigen.eigenvectors.ncols();
+            if k > 0 {
+                let q_proj = project_tokens_to_eigenspace(query_tokens, &eigen.eigenvectors, k);
+                let scores = score_vocabulary_fast(&q_proj, eigen, self.vocabulary_size());
+                let max_score = scores.iter().copied().fold(0.0_f64, f64::max);
+                if max_score > 1e-6 {
+                    let top_spectral = select_top_tokens_fast(
+                        &scores,
+                        top_k.saturating_mul(3) + seed_set.len(),
+                        0.05,
+                    );
+                    for ts in top_spectral {
+                        if !seed_set.contains(&ts.token_id) {
+                            let norm = (ts.score / max_score).clamp(0.0, 1.0);
+                            if norm >= 0.35 {
+                                combined
+                                    .entry(ts.token_id)
+                                    .and_modify(|s| *s = (*s + norm * 0.50).min(1.0))
+                                    .or_insert(norm * 0.50);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<TokenScore> = combined
+            .into_iter()
+            .map(|(token_id, score)| TokenScore { token_id, score })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        ranked.truncate(top_k);
+        ranked
     }
 }

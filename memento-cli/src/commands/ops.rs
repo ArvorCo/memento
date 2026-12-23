@@ -1,0 +1,649 @@
+//! CLI handlers for Universal Operational Memory & Structural Code Memory.
+
+use anyhow::{bail, Result};
+use clap::{Args, Subcommand};
+use serde_json::{json, Value};
+
+use crate::client;
+
+#[derive(Debug, Args)]
+pub struct PreflightArgs {
+    /// Task or objective you are about to work on
+    pub task: String,
+    /// Optional repository name to prioritize (e.g. memento, aginus)
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Strict token budget for the packed context block (300-8000)
+    #[arg(long, default_value_t = 1500)]
+    pub budget: usize,
+    /// Exclude structural code symbols from preflight
+    #[arg(long, default_value_t = false)]
+    pub no_code: bool,
+    /// Exclude vault notes from preflight
+    #[arg(long, default_value_t = false)]
+    pub no_vault: bool,
+    /// Emit raw daemon JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiagnoseArgs {
+    /// Error message, compiler diagnostic, or stack trace
+    pub error: String,
+    /// Optional repository name
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Max candidate fixes to return
+    #[arg(short, long, default_value_t = 5)]
+    pub limit: usize,
+    /// Emit raw daemon JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RememberArgs {
+    /// Memory kind: command, tool_recipe, error_fix, decision, env_fact, preference, handoff
+    pub kind: String,
+    /// Short descriptive title
+    #[arg(long)]
+    pub title: String,
+    /// Concise distilled body (secrets are redacted automatically)
+    #[arg(long)]
+    pub content: String,
+    /// Repository name (default: global)
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Verified shell command or invocation
+    #[arg(long)]
+    pub command: Option<String>,
+    /// Error signature for error_fix memories
+    #[arg(long = "error-sig")]
+    pub error_sig: Option<String>,
+    /// Associated relative or absolute file path
+    #[arg(long)]
+    pub file: Option<String>,
+    /// Associated code symbol name
+    #[arg(long)]
+    pub symbol: Option<String>,
+    /// Stable decision ID (new writes with the same ID supersede prior active revisions)
+    #[arg(long = "decision-id")]
+    pub decision_id: Option<String>,
+    /// Comma-separated tags
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// Optional git SHA / file fingerprint
+    #[arg(long)]
+    pub fingerprint: Option<String>,
+    /// Emit raw daemon JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// Short title for the working checkpoint
+    #[arg(long)]
+    pub title: String,
+    /// Current state, next step, and caveats for the next agent or session
+    #[arg(long)]
+    pub content: String,
+    /// Repository name
+    #[arg(long)]
+    pub repo: Option<String>,
+    /// Comma-separated tags
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// Emit raw daemon JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OpsSubcommand {
+    /// List active operational memories
+    List {
+        /// Filter by kind (command, tool_recipe, error_fix, decision, env_fact, preference, handoff)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by repository name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Max records to show
+        #[arg(short, long, default_value_t = 25)]
+        limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Search operational memories
+    Search {
+        /// Search query
+        query: String,
+        /// Optional kind filter
+        #[arg(long)]
+        kind: Option<String>,
+        /// Optional repository name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Max results
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show operational memory and tool cache statistics
+    Stats {
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CodeSubcommand {
+    /// Incrementally index a local repository (or every project in a workspace with --workspace)
+    Index {
+        /// Path to the local repository root (or workspace folder with --workspace; defaults to [code].workspace_root in daemon.toml)
+        path: Option<String>,
+        /// Optional repository name override (defaults to folder name; ignored with --workspace)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Scan every child project directory under <path> and index each under its folder name
+        #[arg(long, default_value_t = false)]
+        workspace: bool,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Search code symbols, signatures, line ranges, callers, and related tests
+    Search {
+        /// Symbol name, identifier, or natural-language query
+        query: String,
+        /// Filter by repository name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Filter by kind (fn, method, struct, trait, enum, class, interface, test)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Include test functions in results
+        #[arg(long, default_value_t = false)]
+        include_tests: bool,
+        /// Max symbols to return
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show definitions, callers, callees, and related tests for a symbol
+    Graph {
+        /// Symbol name (e.g. search_hybrid_question or VaultIndex::search_hybrid_question)
+        symbol: String,
+        /// Optional repository name filter
+        #[arg(long)]
+        repo: Option<String>,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List indexed code repositories
+    Repos {
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+fn normalize_kind(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "command" | "cmd" | "runbook" => Ok("command"),
+        "tool_recipe" | "recipe" | "tool" | "trajectory" => Ok("tool_recipe"),
+        "error_fix" | "error" | "fix" | "gotcha" | "pitfall" => Ok("error_fix"),
+        "decision" | "adr" => Ok("decision"),
+        "env_fact" | "env" | "environment" | "infra" => Ok("env_fact"),
+        "preference" | "pref" | "style" | "policy" => Ok("preference"),
+        "handoff" | "checkpoint" => Ok("handoff"),
+        other => bail!(
+            "unknown memory kind `{other}`; expected: command, tool_recipe, error_fix, decision, env_fact, preference, handoff"
+        ),
+    }
+}
+
+pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
+    let payload = json!({
+        "task": args.task,
+        "repo": args.repo,
+        "token_budget": args.budget,
+        "include_code": !args.no_code,
+        "include_vault": !args.no_vault,
+    });
+    let raw = client::post("/ops/preflight", &payload.to_string()).await?;
+    if args.json {
+        println!("{raw}");
+        return Ok(());
+    }
+    let val: Value = serde_json::from_str(&raw)?;
+    if let Some(block) = val.get("prompt_block").and_then(Value::as_str) {
+        print!("{block}");
+    }
+    let est = val
+        .get("estimated_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let budget = val
+        .get("budget_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(args.budget as u64);
+    let took = val.get("took_ms").and_then(Value::as_f64).unwrap_or(0.0);
+    eprintln!("\n[preflight: ~{est}/{budget} tokens, {took:.2} ms]");
+    Ok(())
+}
+
+pub async fn run_diagnose(args: DiagnoseArgs) -> Result<()> {
+    let payload = json!({
+        "error": args.error,
+        "repo": args.repo,
+        "limit": args.limit,
+    });
+    let raw = client::post("/ops/diagnose", &payload.to_string()).await?;
+    if args.json {
+        println!("{raw}");
+        return Ok(());
+    }
+    let val: Value = serde_json::from_str(&raw)?;
+    let took = val.get("took_ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let sig = val
+        .get("normalized_signature")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    println!("Signature: {sig} ({took:.2} ms)");
+
+    if let Some(matches) = val.get("matches").and_then(Value::as_array) {
+        if matches.is_empty() {
+            println!("No matching error fixes found in operational memory.");
+        } else {
+            println!("\nMatching Fixes ({}):", matches.len());
+            for (idx, hit) in matches.iter().enumerate() {
+                let rec = &hit["record"];
+                let score = hit["score"].as_f64().unwrap_or(0.0);
+                println!(
+                    "  {}. [{}|{}] {} (score {:.2})",
+                    idx + 1,
+                    rec["kind"].as_str().unwrap_or(""),
+                    rec["repo"].as_str().unwrap_or(""),
+                    rec["title"].as_str().unwrap_or(""),
+                    score
+                );
+                if let Some(cmd) = rec["command"].as_str().filter(|s| !s.is_empty()) {
+                    println!("     cmd: {cmd}");
+                }
+                println!("     {}", rec["content"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    if let Some(syms) = val.get("related_symbols").and_then(Value::as_array) {
+        if !syms.is_empty() {
+            println!("\nRelated Code Symbols:");
+            for sym in syms {
+                println!(
+                    "  - [{}] {} ({}:L{}-L{})",
+                    sym["repo"].as_str().unwrap_or(""),
+                    sym["qualified_name"].as_str().unwrap_or(""),
+                    sym["file_path"].as_str().unwrap_or(""),
+                    sym["line_start"].as_u64().unwrap_or(0),
+                    sym["line_end"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_remember(args: RememberArgs) -> Result<()> {
+    let kind = normalize_kind(&args.kind)?;
+    let payload = json!({
+        "kind": kind,
+        "repo": args.repo,
+        "title": args.title,
+        "content": args.content,
+        "command": args.command,
+        "error_signature": args.error_sig,
+        "file_path": args.file,
+        "symbol": args.symbol,
+        "decision_id": args.decision_id,
+        "tags": args.tags,
+        "fingerprint": args.fingerprint,
+    });
+    let raw = client::post("/ops/remember", &payload.to_string()).await?;
+    if args.json {
+        println!("{raw}");
+        return Ok(());
+    }
+    let rec: Value = serde_json::from_str(&raw)?;
+    println!(
+        "Remembered [{}|{}] {} (id: {}, redacted: {})",
+        rec["kind"].as_str().unwrap_or(kind),
+        rec["repo"].as_str().unwrap_or("global"),
+        rec["title"].as_str().unwrap_or(""),
+        rec["id"].as_str().unwrap_or(""),
+        rec["redacted"].as_bool().unwrap_or(false),
+    );
+    Ok(())
+}
+
+pub async fn run_handoff(args: HandoffArgs) -> Result<()> {
+    run_remember(RememberArgs {
+        kind: "handoff".to_owned(),
+        title: args.title,
+        content: args.content,
+        repo: args.repo,
+        command: None,
+        error_sig: None,
+        file: None,
+        symbol: None,
+        decision_id: None,
+        tags: args.tags,
+        fingerprint: None,
+        json: args.json,
+    })
+    .await
+}
+
+pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
+    match cmd {
+        OpsSubcommand::List {
+            kind,
+            repo,
+            limit,
+            json: as_json,
+        } => {
+            let norm_kind = kind.as_deref().map(normalize_kind).transpose()?;
+            let payload = json!({
+                "kind": norm_kind,
+                "repo": repo,
+                "limit": limit,
+            });
+            let raw = client::post("/ops/list", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let rows: Vec<Value> = serde_json::from_str(&raw)?;
+            println!("Operational Memories ({}):", rows.len());
+            for rec in rows {
+                println!(
+                    "  - [{}|{}] {} (uses={})",
+                    rec["kind"].as_str().unwrap_or(""),
+                    rec["repo"].as_str().unwrap_or(""),
+                    rec["title"].as_str().unwrap_or(""),
+                    rec["use_count"].as_u64().unwrap_or(0),
+                );
+            }
+            Ok(())
+        }
+        OpsSubcommand::Search {
+            query,
+            kind,
+            repo,
+            limit,
+            json: as_json,
+        } => {
+            let kinds: Vec<&str> = match kind.as_deref() {
+                Some(k) => vec![normalize_kind(k)?],
+                None => Vec::new(),
+            };
+            let payload = json!({
+                "query": query,
+                "kinds": kinds,
+                "repo": repo,
+                "include_global": true,
+                "include_superseded": false,
+                "limit": limit,
+            });
+            let raw = client::post("/ops/search", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let hits: Vec<Value> = serde_json::from_str(&raw)?;
+            println!("Operational Search Hits ({}):", hits.len());
+            for (idx, hit) in hits.iter().enumerate() {
+                let rec = &hit["record"];
+                println!(
+                    "  {}. [{}|{}] {} (score {:.2})",
+                    idx + 1,
+                    rec["kind"].as_str().unwrap_or(""),
+                    rec["repo"].as_str().unwrap_or(""),
+                    rec["title"].as_str().unwrap_or(""),
+                    hit["score"].as_f64().unwrap_or(0.0),
+                );
+                if let Some(cmd) = rec["command"].as_str().filter(|s| !s.is_empty()) {
+                    println!("     cmd: {cmd}");
+                }
+                println!("     {}", rec["content"].as_str().unwrap_or(""));
+            }
+            Ok(())
+        }
+        OpsSubcommand::Stats { json: as_json } => {
+            let raw = client::get("/ops/stats").await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            println!(
+                "Operational Memory: {} active / {} total",
+                val["active_records"].as_u64().unwrap_or(0),
+                val["total_records"].as_u64().unwrap_or(0)
+            );
+            if let Some(map) = val.get("by_kind").and_then(Value::as_object) {
+                for (k, v) in map {
+                    println!("  {k}: {}", v.as_u64().unwrap_or(0));
+                }
+            }
+            let cache = &val["cache"];
+            println!(
+                "Tool Cache: {} entries, {} hits, ~{} tokens saved",
+                cache["entries"].as_u64().unwrap_or(0),
+                cache["total_hits"].as_u64().unwrap_or(0),
+                cache["estimated_tokens_saved"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+    }
+}
+
+pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
+    match cmd {
+        CodeSubcommand::Index {
+            path,
+            repo,
+            workspace,
+            json: as_json,
+        } => {
+            let resolved_path = match path {
+                Some(p) => crate::config::expand_user_path(&p),
+                None => {
+                    let configured = crate::config::load_daemon_config()
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.code)
+                        .and_then(|c| c.workspace_root)
+                        .map(|raw| crate::config::expand_user_path(&raw));
+                    match configured {
+                        Some(p) => p,
+                        None => bail!("path is required (or configure [code].workspace_root via `memento onboard --projects-root <PATH>`)"),
+                    }
+                }
+            };
+            let canonical = resolved_path.canonicalize().unwrap_or(resolved_path);
+            if workspace {
+                let payload = json!({
+                    "path": canonical.display().to_string(),
+                });
+                let raw = client::post("/code/index-workspace", &payload.to_string()).await?;
+                if as_json {
+                    println!("{raw}");
+                    return Ok(());
+                }
+                let val: Value = serde_json::from_str(&raw)?;
+                println!(
+                    "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                    val["root"].as_str().unwrap_or(""),
+                    val["repos_indexed"].as_u64().unwrap_or(0),
+                    val["repos_scanned"].as_u64().unwrap_or(0),
+                    val["files_scanned"].as_u64().unwrap_or(0),
+                    val["files_updated"].as_u64().unwrap_or(0),
+                    val["files_unchanged"].as_u64().unwrap_or(0),
+                    val["files_deleted"].as_u64().unwrap_or(0),
+                    val["total_symbols"].as_u64().unwrap_or(0),
+                );
+                if let Some(repos) = val.get("repos").and_then(Value::as_array) {
+                    for r in repos {
+                        let upd = r["files_updated"].as_u64().unwrap_or(0);
+                        let del = r["files_deleted"].as_u64().unwrap_or(0);
+                        if upd > 0 || del > 0 {
+                            println!(
+                                "  + {:28} {:5} files ({} updated, {} deleted) -> {:6} symbols",
+                                r["repo"].as_str().unwrap_or(""),
+                                r["files_scanned"].as_u64().unwrap_or(0),
+                                upd,
+                                del,
+                                r["total_symbols"].as_u64().unwrap_or(0),
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let payload = json!({
+                "path": canonical.display().to_string(),
+                "repo": repo,
+            });
+            let raw = client::post("/code/index", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            println!(
+                "Indexed repo `{}` ({}): scanned {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                val["repo"].as_str().unwrap_or(""),
+                val["root"].as_str().unwrap_or(""),
+                val["files_scanned"].as_u64().unwrap_or(0),
+                val["files_updated"].as_u64().unwrap_or(0),
+                val["files_unchanged"].as_u64().unwrap_or(0),
+                val["files_deleted"].as_u64().unwrap_or(0),
+                val["total_symbols"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+        CodeSubcommand::Search {
+            query,
+            repo,
+            kind,
+            include_tests,
+            limit,
+            json: as_json,
+        } => {
+            let payload = json!({
+                "query": query,
+                "repo": repo,
+                "kind": kind,
+                "include_tests": include_tests,
+                "limit": limit,
+            });
+            let raw = client::post("/code/search", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            let took = val["took_ms"].as_f64().unwrap_or(0.0);
+            let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            println!("Code Symbols ({}, {:.2} ms):", hits.len(), took);
+            for (idx, hit) in hits.iter().enumerate() {
+                println!(
+                    "  {}. [{}:{}] {} ({}:L{}-L{}) score={:.2}",
+                    idx + 1,
+                    hit["repo"].as_str().unwrap_or(""),
+                    hit["kind"].as_str().unwrap_or(""),
+                    hit["qualified_name"].as_str().unwrap_or(""),
+                    hit["file_path"].as_str().unwrap_or(""),
+                    hit["line_start"].as_u64().unwrap_or(0),
+                    hit["line_end"].as_u64().unwrap_or(0),
+                    hit["score"].as_f64().unwrap_or(0.0),
+                );
+                println!("     sig: {}", hit["signature"].as_str().unwrap_or(""));
+                if let Some(callers) = hit["callers"].as_array().filter(|a| !a.is_empty()) {
+                    let list: Vec<&str> = callers.iter().filter_map(Value::as_str).collect();
+                    println!("     callers: {}", list.join(", "));
+                }
+                if let Some(tests) = hit["related_tests"].as_array().filter(|a| !a.is_empty()) {
+                    let list: Vec<&str> = tests.iter().filter_map(Value::as_str).collect();
+                    println!("     tests: {}", list.join(", "));
+                }
+            }
+            Ok(())
+        }
+        CodeSubcommand::Graph {
+            symbol,
+            repo,
+            json: as_json,
+        } => {
+            let payload = json!({
+                "symbol": symbol,
+                "repo": repo,
+            });
+            let raw = client::post("/code/graph", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            println!("Symbol Graph: {}", val["symbol"].as_str().unwrap_or(""));
+            for (label, key) in [
+                ("Definitions", "definitions"),
+                ("Callers", "callers"),
+                ("Callees", "callees"),
+                ("Related Tests", "related_tests"),
+            ] {
+                let items = val[key].as_array().cloned().unwrap_or_default();
+                println!("  {label} ({}):", items.len());
+                for item in items.iter().take(12) {
+                    println!(
+                        "    - [{}] {} ({}:L{}-L{})",
+                        item["repo"].as_str().unwrap_or(""),
+                        item["qualified_name"].as_str().unwrap_or(""),
+                        item["file_path"].as_str().unwrap_or(""),
+                        item["line_start"].as_u64().unwrap_or(0),
+                        item["line_end"].as_u64().unwrap_or(0),
+                    );
+                }
+            }
+            Ok(())
+        }
+        CodeSubcommand::Repos { json: as_json } => {
+            let raw = client::get("/code/repos").await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let repos: Vec<Value> = serde_json::from_str(&raw)?;
+            println!("Indexed Code Repositories ({}):", repos.len());
+            for r in repos {
+                println!(
+                    "  - {} ({} files, {} symbols) -> {}",
+                    r["repo"].as_str().unwrap_or(""),
+                    r["file_count"].as_u64().unwrap_or(0),
+                    r["symbol_count"].as_u64().unwrap_or(0),
+                    r["root"].as_str().unwrap_or(""),
+                );
+            }
+            Ok(())
+        }
+    }
+}

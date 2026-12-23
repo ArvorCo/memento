@@ -1,7 +1,7 @@
 use crate::memory_classification::{exact_metadata_text, source_profile};
+use crate::temporal::DateConstraint;
 use crate::text_utils::{
-    ascii_fold, query_exactness_terms, tokenize_folded_text, tokenize_text, DateConstraint,
-    QueryMode,
+    ascii_fold, query_exactness_terms, tokenize_folded_text, tokenize_text, QueryMode,
 };
 use libmemento::format::{DocId, StoredChunk, StoredDocument};
 use std::collections::HashMap;
@@ -331,7 +331,7 @@ mod tests {
         let exact = dated_chunk("memory/2026-04-05-ceo-sprint.md");
         let different_day = dated_chunk("memory/2026-05-04-ceo-sprint.md");
         let query_date =
-            crate::text_utils::parse_date_constraint("what happened in the sprint on 2026-04-05?");
+            crate::temporal::parse_date_constraint("what happened in the sprint on 2026-04-05?");
 
         assert_eq!(temporal_match_score(query_date, &exact, &documents), 1.0);
         assert_eq!(

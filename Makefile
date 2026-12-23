@@ -1,6 +1,8 @@
 UV ?= uv
 
-.PHONY: uv-sync py-lint py-format py-test-vault-sync py-test rust-test rust-check shell-check agent-install-test docs-check test check release-check fmt
+.PHONY: uv-sync py-lint py-format py-test-vault-sync py-test-benchmarks py-test
+.PHONY: rust-test rust-check shell-check agent-install-test docs-check test check
+.PHONY: release-runtime-smoke release-check fmt
 
 uv-sync:
 	$(UV) sync --group dev
@@ -14,7 +16,10 @@ py-format:
 py-test-vault-sync:
 	$(UV) run python -m unittest discover -s tools/vault_sync/tests -v
 
-py-test: py-test-vault-sync
+py-test-benchmarks:
+	$(UV) run python -m unittest discover -s tools/benchmarks/tests -v
+
+py-test: py-test-vault-sync py-test-benchmarks
 
 rust-test:
 	cargo test
@@ -37,8 +42,12 @@ test: rust-test py-test
 
 check: rust-check py-lint py-test shell-check agent-install-test docs-check
 
+release-runtime-smoke:
+	scripts/test-release-runtime.sh target/release auto
+
 release-check: check
 	cargo build --release --locked -p memento-cli -p mementod -p memento-mcp
+	scripts/test-release-runtime.sh target/release auto
 
 fmt:
 	cargo fmt --all

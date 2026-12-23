@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tracing::{info, warn};
 
+const DEFAULT_INTERVAL: &str = "5m";
 const STARTUP_JOB_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -22,6 +23,8 @@ pub struct DaemonConfigFile {
 pub struct VaultConfig {
     pub root: String,
     pub vault_sync_config: String,
+    #[serde(default)]
+    pub index_db: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -75,6 +78,8 @@ pub struct ScheduledJobState {
     pub last_finished_unix_ms: Option<u64>,
     pub next_run_unix_ms: Option<u64>,
     pub last_duration_ms: Option<u64>,
+    pub last_success_unix_ms: Option<u64>,
+    pub freshness_age_ms: Option<u64>,
     pub last_result: Option<String>,
 }
 
@@ -118,7 +123,7 @@ pub async fn start_scheduler(manager: Arc<MementoManager>, data_dir: PathBuf) ->
                     .interval
                     .clone()
                     .or_else(|| config.scheduler.default_interval.clone())
-                    .unwrap_or_else(|| "8h".to_string()),
+                    .unwrap_or_else(|| DEFAULT_INTERVAL.to_string()),
                 command: job.command.clone(),
                 config: job.config.clone(),
                 running: false,
@@ -126,6 +131,8 @@ pub async fn start_scheduler(manager: Arc<MementoManager>, data_dir: PathBuf) ->
                 last_finished_unix_ms: None,
                 next_run_unix_ms: None,
                 last_duration_ms: None,
+                last_success_unix_ms: None,
+                freshness_age_ms: None,
                 last_result: None,
             })
             .collect(),
@@ -182,9 +189,7 @@ async fn scheduler_loop(
         .interval
         .clone()
         .or(default_interval)
-        .unwrap_or_else(|| "8h".to_string());
-    let interval = parse_interval(&interval_text)?;
-
+        .unwrap_or_else(|| DEFAULT_INTERVAL.to_string());
     if !job.enabled {
         manager
             .update_scheduled_job(&job.name, |state| {
@@ -194,9 +199,26 @@ async fn scheduler_loop(
         return Ok(());
     }
 
+    let interval = match parse_interval(&interval_text) {
+        Ok(interval) => interval,
+        Err(error) => {
+            manager
+                .update_scheduled_job(&job.name, |state| {
+                    state.last_result = Some(format!("error: {error}"));
+                })
+                .await;
+            return Err(error);
+        }
+    };
+
     if run_on_start {
         // Let the health/status surface become available before a feeder or
         // learning pass starts competing for CPU and runtime state.
+        manager
+            .update_scheduled_job(&job.name, |state| {
+                state.next_run_unix_ms = Some(now_unix_ms() + STARTUP_JOB_GRACE.as_millis() as u64);
+            })
+            .await;
         tokio::time::sleep(STARTUP_JOB_GRACE).await;
         run_job_once(&manager, &vault, runner.as_ref(), &job, batch_updates).await;
     }
@@ -204,7 +226,8 @@ async fn scheduler_loop(
     loop {
         manager
             .update_scheduled_job(&job.name, |state| {
-                state.next_run_unix_ms = Some(now_unix_ms() + interval.as_millis() as u64);
+                state.next_run_unix_ms =
+                    Some(now_unix_ms().saturating_add(interval.as_millis() as u64));
             })
             .await;
         tokio::time::sleep(interval).await;
@@ -224,7 +247,6 @@ async fn run_job_once(
         .update_scheduled_job(&job.name, |state| {
             state.running = true;
             state.last_started_unix_ms = Some(started_at);
-            state.last_result = None;
             state.next_run_unix_ms = None;
         })
         .await;
@@ -239,6 +261,9 @@ async fn run_job_once(
             state.running = false;
             state.last_finished_unix_ms = Some(finished_at);
             state.last_duration_ms = Some(duration_ms);
+            if result.is_ok() {
+                state.last_success_unix_ms = Some(finished_at);
+            }
             state.last_result = Some(match &result {
                 Ok(message) => format!("ok: {message}"),
                 Err(err) => format!("error: {err}"),
@@ -261,6 +286,7 @@ async fn execute_job(
 ) -> Result<String> {
     match job.job_type.as_str() {
         "vault_sync" => run_vault_sync_job(manager, vault, runner, job, batch_updates).await,
+        "vault_index" => index_vault(manager, vault, "direct vault indexing").await,
         other => Err(anyhow::anyhow!("unsupported scheduler job type `{other}`")),
     }
 }
@@ -272,14 +298,32 @@ async fn run_vault_sync_job(
     job: &ScheduledJobConfig,
     _batch_updates: bool,
 ) -> Result<String> {
+    ensure_vault_available(vault)?;
     let feeder_summary = run_vault_sync_command(runner, job, vault).await?;
+    index_vault(manager, vault, &feeder_summary).await
+}
+
+fn ensure_vault_available(vault: &VaultConfig) -> Result<()> {
+    let root = expand_user_path(&vault.root);
+    if !root.is_dir() {
+        anyhow::bail!("vault directory is unavailable: {}", root.display());
+    }
+    Ok(())
+}
+
+async fn index_vault(
+    manager: &MementoManager,
+    vault: &VaultConfig,
+    feeder_summary: &str,
+) -> Result<String> {
+    ensure_vault_available(vault)?;
     let sync = manager
         .sync(&ImportRequest {
             source: "folder".to_string(),
             path: Some(vault.root.clone()),
         })
         .await?;
-    Ok(summarize_job_result(&feeder_summary, &sync))
+    Ok(summarize_job_result(feeder_summary, &sync))
 }
 
 async fn run_vault_sync_command(
@@ -294,6 +338,7 @@ async fn run_vault_sync_command(
     };
     let (binary, args, working_dir) = build_vault_sync_command(runner)?;
     let mut command = Command::new(binary);
+    command.kill_on_drop(true);
     command.args(args);
     command.args(["--config", config_path, &job.command]);
     if let Some(working_dir) = working_dir {
@@ -342,21 +387,26 @@ fn parse_interval(raw: &str) -> Result<Duration> {
     if raw.len() < 2 {
         anyhow::bail!("invalid scheduler interval `{raw}`");
     }
-    let (value, unit) = raw.split_at(raw.len() - 1);
+    let (value, unit) = raw
+        .split_at_checked(raw.len() - 1)
+        .context("invalid interval unit")?;
     let amount: u64 = value
         .parse()
         .with_context(|| format!("invalid scheduler interval `{raw}`"))?;
-    match unit {
-        "m" => Ok(Duration::from_secs(amount * 60)),
-        "h" => Ok(Duration::from_secs(amount * 60 * 60)),
-        "d" => Ok(Duration::from_secs(amount * 60 * 60 * 24)),
-        _ => Err(anyhow::anyhow!(
-            "unsupported scheduler interval unit `{unit}` in `{raw}`"
-        )),
-    }
+    let multiplier = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => anyhow::bail!("unsupported scheduler interval unit `{unit}` in `{raw}`"),
+    };
+    let millis = amount
+        .checked_mul(multiplier * 1000)
+        .filter(|value| *value > 0)
+        .with_context(|| format!("invalid scheduler interval `{raw}`"))?;
+    Ok(Duration::from_millis(millis))
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -376,6 +426,20 @@ fn build_vault_sync_command(
             runner.command[1..].to_vec(),
             working_dir,
         ));
+    }
+
+    if let Some(feeder) = std::env::current_exe()
+        .ok()
+        .map(|exe| {
+            exe.with_file_name(if cfg!(windows) {
+                "memento-vault-sync.bat"
+            } else {
+                "memento-vault-sync"
+            })
+        })
+        .filter(|path| path.is_file())
+    {
+        return Ok((feeder.to_string_lossy().into_owned(), Vec::new(), None));
     }
 
     let repo_root = resolve_repo_root()

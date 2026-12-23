@@ -94,8 +94,8 @@ command = ["memento-vault-sync"]
 
 [scheduler]
 enabled = true
-default_interval = "8h"
-run_on_start = false
+default_interval = "5m"
+run_on_start = true
 batch_updates = true
 
 [[scheduler.jobs]]
@@ -104,7 +104,6 @@ enabled = true
 type = "vault_sync"
 config = "/home/user/.memento/config/vault_sync.toml"
 command = "run-all"
-interval = "8h"
 ```
 
 ### `[daemon]`
@@ -169,7 +168,7 @@ executes the program directly.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Start configured job loops |
-| `default_interval` | `8h` | Fallback for jobs without an interval |
+| `default_interval` | `5m` | Fallback for jobs without an interval |
 | `run_on_start` | `false` | Run enabled jobs shortly after daemon readiness |
 | `batch_updates` | `false` | Reserved batching policy; the current vault job already performs one consolidated sync |
 
@@ -182,7 +181,7 @@ Seconds, decimals, and compound values such as `1h30m` are invalid.
 | --- | ---: | --- |
 | `name` | yes | Unique operator-facing name |
 | `enabled` | no | Defaults to `true` |
-| `type` | yes | Only `vault_sync` is supported |
+| `type` | yes | `vault_sync` runs feeder then indexes; `vault_index` indexes the vault directly |
 | `config` | yes | Feeder config path; empty uses `[vault].vault_sync_config` |
 | `command` | yes | Feeder subcommand; normally `run-all` |
 | `interval` | no | Overrides `default_interval` |
@@ -194,6 +193,16 @@ A `vault_sync` job:
 3. incrementally syncs the configured vault into memory
 4. updates learned state as part of that sync
 5. records duration, result, and next run in status
+
+A new configuration runs once after startup and repeats the configured
+interval after each completed pass. Existing interval overrides and disabled
+jobs remain unchanged. A missing vault or unreadable Markdown tree reports a
+failure instead of treating unavailable files as removals. Read
+`memento status --no-start --json` for each job's `last_result`,
+`last_success_unix_ms`, `freshness_age_ms`, and `next_run_unix_ms`.
+Freshness is unknown until the current daemon has completed a successful pass;
+it is not reset by later failures. Restart the user service after editing
+`daemon.toml`.
 
 ## `vault_sync.toml`
 

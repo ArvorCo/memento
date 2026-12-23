@@ -205,7 +205,9 @@ pub async fn run(json_output: bool) -> Result<()> {
             let running = job["running"].as_bool().unwrap_or(false);
             let next_run = job["next_run_unix_ms"].as_u64();
             let last_result = job["last_result"].as_str().unwrap_or("pending");
-            let label = if running {
+            let label = if !job["enabled"].as_bool().unwrap_or(true) {
+                "disabled".dimmed()
+            } else if running {
                 "running".yellow().bold()
             } else {
                 "idle".green().bold()
@@ -222,6 +224,9 @@ pub async fn run(json_output: bool) -> Result<()> {
                     "Next Run:".dimmed(),
                     format_relative_unix_ms(next_run).bold()
                 );
+            }
+            if let Some(age) = job["freshness_age_ms"].as_u64() {
+                println!("  {:<20} {}s ago", "Last Success:".dimmed(), age / 1000);
             }
             println!("  {:<20} {}", "Last Result:".dimmed(), last_result);
         }

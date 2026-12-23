@@ -17,6 +17,7 @@ param(
     [string]$ProjectDir = (Get-Location).Path,
     [string]$Vault = "",
     [string]$DataDir = "",
+    [string]$Schedule = "",
     [string]$InstallRoot = "",
     [string]$Version = "latest",
 
@@ -25,6 +26,7 @@ param(
 
     [switch]$InstallConverters,
     [switch]$SkipInit,
+    [switch]$NoService,
     [switch]$NoPath,
     [switch]$DryRun
 )
@@ -457,15 +459,72 @@ function Verify-Installation {
     }
 }
 
+function Test-Daemon {
+    $binary = Resolve-MementoBinary "memento"
+    $previous = $env:MEMENTO_DATA_DIR
+    if ($DataDir) { $env:MEMENTO_DATA_DIR = $DataDir }
+    try {
+        $ErrorActionPreference = "Continue"
+        & $binary status --no-start --json 2>$null | Out-Null
+        return $LASTEXITCODE -eq 0
+    } finally {
+        $env:MEMENTO_DATA_DIR = $previous
+    }
+}
+
+function Start-PersistentDaemon {
+    $root = if ($DataDir) { $DataDir } elseif ($env:MEMENTO_DATA_DIR) { $env:MEMENTO_DATA_DIR } else { Join-Path $UserHome ".memento" }
+    $root = [IO.Path]::GetFullPath($root)
+    $quotedRoot = $root -replace '(\\+)$', '$1$1'
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $tag = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($root.ToUpperInvariant()))).Replace("-", "").Substring(0, 16)
+    } finally { $hash.Dispose() }
+    $task = "MementoDaemon-$tag"
+    Write-MementoLog "register and start logon task $task"
+    if ($DryRun) { return }
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $binary = Resolve-MementoBinary "mementod"
+    $action = New-ScheduledTaskAction -Execute $binary -Argument ('--foreground --data-dir "' + $quotedRoot + '"')
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -User $account -RunLevel Limited -Force | Out-Null
+    Start-ScheduledTask -TaskName $task
+}
+
 function Initialize-Runtime {
     if ($SkipInit) { Write-MementoLog "runtime initialization skipped"; return }
-    if (-not $Vault) {
-        Write-MementoLog "no -Vault supplied; onboarding remains pending"
+    if ($Program -eq "skip" -and -not $Vault) {
+        Write-MementoLog "agent-only setup: daemon and vault left unchanged"
         return
     }
-    Invoke-Memento "memento" @("init", "--preset", "windows", "--vault-root", ([IO.Path]::GetFullPath($Vault)))
-    Invoke-Memento "memento" @("doctor")
-    Invoke-Memento "memento" @("status")
+    if ($Vault) {
+        $initArgs = @("init", "--preset", "windows", "--vault-root", ([IO.Path]::GetFullPath($Vault)), "--configure-only")
+        if ($Schedule) { $initArgs += @("--schedule", $Schedule) }
+        Invoke-Memento "memento" $initArgs
+    }
+    if (-not $NoService) {
+        if (-not $DryRun -and (Test-Daemon)) {
+            Write-MementoLog "daemon already running; leaving its supervision unchanged"
+            if ($Vault) { Write-MementoWarning "restart the existing Memento daemon if the vault schedule changed" }
+        } else {
+            Start-PersistentDaemon
+            if (-not $DryRun) {
+                $attempt = 0
+                while (-not (Test-Daemon)) {
+                    $attempt += 1
+                    if ($attempt -ge 30) { throw "logon task registered, but daemon did not become reachable" }
+                    Start-Sleep -Seconds 1
+                }
+            }
+        }
+    } elseif ($Vault) {
+        Invoke-Memento "memento" @("status")
+    }
+    if ($Vault) {
+        Invoke-Memento "memento" @("doctor")
+        Invoke-Memento "memento" @("status", "--no-start")
+    }
 }
 
 try {

@@ -284,10 +284,17 @@ def _convert_delimited(path: Path, delimiter: str) -> ConversionResult:
 
 def _convert_docx(path: Path) -> ConversionResult:
     from docx import Document
+    from docx.table import Table
 
     document = Document(path)
     parts: list[str] = []
-    for paragraph in document.paragraphs:
+    for block in document.iter_inner_content():
+        if isinstance(block, Table):
+            rendered = _render_table([[cell.text for cell in row.cells] for row in block.rows])
+            if rendered:
+                parts.append("\n".join(rendered))
+            continue
+        paragraph = block
         text = paragraph.text.strip()
         if not text:
             continue
@@ -298,11 +305,6 @@ def _convert_docx(path: Path) -> ConversionResult:
             parts.append(f"{'#' * level} {text}")
         else:
             parts.append(text)
-    for table in document.tables:
-        rows = [[cell.text for cell in row.cells] for row in table.rows]
-        rendered = _render_table(rows)
-        if rendered:
-            parts.append("\n".join(rendered))
     if not parts:
         raise ConversionError(f"{path.name} contains no extractable text")
     return ConversionResult(normalize_markdown("\n\n".join(parts)), "python-docx", "docx")

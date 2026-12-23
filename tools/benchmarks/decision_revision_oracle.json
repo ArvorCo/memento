@@ -1,0 +1,35 @@
+{
+  "label": "explicit decision revision and historical lookup",
+  "documents": {
+    "council/alpha-current.md": "---\ndecision-id: alpha\nstatus: current\n---\n# Alpha rollout\nThe Alpha rollout decision is approved for May 14.",
+    "council/alpha-2026-04-11.md": "---\ndecision-id: alpha\nstatus: superseded\n---\n# Current Alpha rollout decision\nRecord dated 2026-04-11. The Alpha rollout decision originally approved April 30."
+  },
+  "cases": [
+    {
+      "id": "active",
+      "query": "What is the current Alpha rollout decision?",
+      "category": "date_conflict",
+      "gold": {
+        "council/alpha-current.md": [
+          "approved for May 14"
+        ]
+      },
+      "conflicts": [
+        "council/alpha-2026-04-11.md"
+      ]
+    },
+    {
+      "id": "historical",
+      "query": "What Alpha rollout decision was recorded on 2026-04-11?",
+      "category": "date_conflict",
+      "gold": {
+        "council/alpha-2026-04-11.md": [
+          "approved April 30"
+        ]
+      },
+      "conflicts": [
+        "council/alpha-current.md"
+      ]
+    }
+  ]
+}

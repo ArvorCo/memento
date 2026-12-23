@@ -10,6 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 
 mod baseline;
 use baseline::BaselineIndex;
+pub mod locomo;
+mod locomo_metrics;
+pub mod longmemeval;
 mod runtime;
 use runtime::{ensure_daemon, post};
 

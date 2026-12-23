@@ -222,16 +222,18 @@ impl MementoManager {
     }
 
     pub(super) fn collect_folder_files(&self, source_key: &str) -> Result<Vec<FileFingerprint>> {
-        libmemento::sync::discovery::discover_documents(Path::new(source_key)).map(|documents| {
-            documents
-                .into_iter()
-                .map(|document| FileFingerprint {
-                    path: document.path.to_string_lossy().to_string(),
-                    size: document.size,
-                    modified_unix_ms: document.modified_unix_ms,
-                })
-                .collect()
-        })
+        libmemento::sync::discovery::discover_documents_for_sync(Path::new(source_key)).map(
+            |documents| {
+                documents
+                    .into_iter()
+                    .map(|document| FileFingerprint {
+                        path: document.path.to_string_lossy().to_string(),
+                        size: document.size,
+                        modified_unix_ms: document.modified_unix_ms,
+                    })
+                    .collect()
+            },
+        )
     }
 
     pub(super) fn collect_obsidian_files(&self, source_key: &str) -> Result<Vec<FileFingerprint>> {

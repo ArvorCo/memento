@@ -5,6 +5,82 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-08-20
+
+### Added
+
+- public LongMemEval-S session-retrieval runner with isolated per-question
+  stores, an independently verified official-compatible BM25 baseline,
+  category ablations, ranking checksums, and CPU latency distributions
+- optional CPU-only BGE-small dense-embedding comparator with a pinned ONNX
+  runtime, exact cosine search, model revision provenance, and resumable
+  passage-level SQLite cache
+- native LongMemEval timestamp diagnostic with explicit historical reference
+  dates, date-bearing source metadata, and protocol labels that keep it
+  separate from the official flat retrieval score
+- public LoCoMo dialog-turn evidence runner with isolated conversation stores,
+  malformed-label normalization, local BM25, published DRAGON references,
+  category breakdowns, latency distributions, and ranking checksums
+- cross-platform public benchmark orchestrator with immutable upstream dataset
+  revisions, license metadata, SHA-256 download verification, smoke runs, and
+  exact accepted-report validation for LoCoMo and LongMemEval-S
+- context-gated personal-memory lexical families and bounded local token-graph
+  diffusion for category-to-instance and multi-session aggregation recall
+- stable sequential-record graph edges, weighted reciprocal-rank fusion of
+  literal and rich rankings, and a bounded passage-window lane after a
+  stage-local protected top-ten prefix for sparse transcript/feed retrieval
+
+### Changed
+
+- English inflection groups now bridge common singular, plural, and verb forms
+  for both lexical candidate recall and spectral query seeds
+- sparse learning now uses deterministic Lanczos initialization, stable
+  reorthogonalization, and canonical eigenvector signs so identical stores and
+  queries produce identical rankings
+- spectral query expansion is document-level recall-only: it cannot rerank
+  directly matched documents or seed graph propagation, enters after a
+  protected lexical prefix, and is skipped for arithmetic, ordering, and
+  relative-time queries whose operators it does not model
+- recommendation retrieval now fuses the complete utterance with a
+  subject-only corpus-local projection and applies bounded lexical salience
+  only when conversational scaffolding dominates the query
+- relative dates now resolve against a validated optional `reference_date`,
+  including named weekdays and day/week/month/year offsets in English and
+  Portuguese; elapsed-time questions remain distinct from aggregation
+- the final CPU-only LongMemEval-S baseline reaches 98.8% Recall-any@5, 93.8%
+  Recall-all@10, and 0.914 nDCG@10 across 419 scoreable questions with a
+  deterministic ranking checksum
+- the CPU-only LoCoMo baseline reaches 66.0%, 73.7%, 82.8%, and 87.5% dialog
+  evidence recall at 5/10/25/50 across 1,982 scoreable questions, exceeding
+  the paper's published DRAGON dialog results at every cutoff without an
+  embedding model or GPU
+- atomic conversation retrieval now builds a bounded speaker-aware passage
+  index that keeps each answer's provenance while indexing its preceding
+  question; a deterministic question-to-reply lane and `3:1` reciprocal-rank
+  fusion improve answer-turn recall without changing full-session retrieval
+- broad personal category families are enabled for sparse sequential records
+  but gated off for full-session corpora where direct evidence is more precise
+- release tags now run the complete locked release gate before building or
+  publishing artifacts; Linux archives use static-PIE MUSL targets and the
+  workflow rejects any binary that still requires a dynamic loader
+- every macOS and Linux release target now executes an isolated native runtime
+  smoke test covering aligned binary versions, initialization, diagnostics,
+  idempotent sync, learning, ready segments, and grounded source provenance
+- release publication now attests its checksum manifest and Homebrew formula,
+  then reinstalls the public artifacts through the checksum-verifying Unix
+  installer on both macOS/Linux architectures and through Homebrew on macOS
+
+### Fixed
+
+- fresh learning now publishes the consolidated sparse matrix together with
+  cached eigenvectors, fixing semantic expansion being silently unavailable
+  immediately after sync
+- elapsed-time questions such as “How many months ago?” no longer activate
+  aggregation diffusion and displace temporally relevant direct evidence
+- ordering questions such as “which event happened first?” no longer activate
+  collection diffusion, and open-ended activity suggestions no longer expand
+  into every hobby present in the corpus
+
 ## [0.2.1] - 2026-08-19
 
 ### Added
@@ -112,7 +188,8 @@ All notable changes to Memento are documented here. The project follows
 - optional HTTP is loopback-only unless remote access is explicitly allowed
 - HTTP requests require the generated bearer token outside the health endpoint
 
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ArvorCo/memento/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/ArvorCo/memento/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ArvorCo/memento/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ArvorCo/memento/compare/v0.1.0...v0.1.1

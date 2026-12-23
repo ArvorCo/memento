@@ -21,7 +21,7 @@ jobs:
       checks: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
       - name: Cache cargo
@@ -41,7 +41,7 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: clippy
       - uses: actions/setup-python@v7
@@ -111,7 +111,9 @@ jobs:
       - name: Ruff check
         run: uv run ruff check tools
       - name: Python tests
-        run: uv run python -m unittest discover -s tools/vault_sync/tests -v
+        run: |
+          uv run python -m unittest discover -s tools/vault_sync/tests -v
+          uv run python -m unittest discover -s tools/benchmarks/tests -v
 
   python:
     runs-on: ubuntu-latest
@@ -128,7 +130,9 @@ jobs:
       - name: Documentation
         run: uv run python tools/check_docs.py
       - name: Python tests
-        run: uv run python -m unittest discover -s tools/vault_sync/tests -v
+        run: |
+          uv run python -m unittest discover -s tools/vault_sync/tests -v
+          uv run python -m unittest discover -s tools/benchmarks/tests -v
 
   packaging:
     runs-on: macos-15

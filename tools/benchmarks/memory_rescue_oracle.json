@@ -1,0 +1,229 @@
+{
+  "label": "isolated synthetic benchmark",
+  "documents": {
+    "cargo/inspection-journal.md": "# Lantern cargo inspection\nThe cargo ledger labels the Cedar Annex handoff with routing token LNX-4517. Acceptance requires two signatures.",
+    "cargo/loading-protocol.md": "# Lantern loading protocol\nBefore the cargo leaves, put the chilled parcels in amber crates. Hold frozen parcels on a separate pallet.",
+    "cargo/loading-exception.md": "# Lantern loading exception\nAmbient parcels go in gray totes. The night crew skips the pallet transfer for empty packaging.",
+    "meridian/february-dispatch.md": "# Meridian dispatch schedule\nOn 2026-02-03 we approved the Meridian dispatch cutoff at 14:20 UTC. This schedule was effective for February.",
+    "meridian/april-dispatch.md": "# Meridian dispatch schedule\nOn 2026-04-17 we replaced the Meridian dispatch cutoff with 16:40 UTC. This supersedes the February rule and is the current cutoff.",
+    "meridian/ferry-routing.md": "# Meridian ferry routing\nFor the first crossing after heavy fog, use the western approach. The tug boat is named Blue Kestrel.",
+    "lending/september-terms.md": "# Quartz reading-room lending policy\nOn 2026-09-02 Quartz granted visitors a 12-day loan. The deposit was 30 crowns.",
+    "lending/october-terms.md": "# Quartz reading-room lending policy\nOn 2026-10-08 Quartz superseded its September rules. The current agreement permits a 21-day loan and charges a deposit of 45 crowns.",
+    "lending/returns-desk.md": "# Quartz returns desk\nReturns can be deposited in the brass slot after closing. Oversized atlases must be handed to a librarian.",
+    "orchard/probe-handoff.md": "# Briar orchard probe handoff\nProbe OQ-7092 measures soil salinity. Recalibrate the probe every eleven nights.",
+    "orchard/storm-contingency.md": "# Briar orchard storm contingency\nIf lightning knocks out the water pump, restart irrigation with the gravity-fed cistern. A striped flag signals manual service.",
+    "orchard/gate-roster.md": "# Briar orchard gate roster\nOn weekends the chain at the north gate is unlocked by the groundskeeper. Leave the south gate closed overnight.",
+    "archive/recovery-index.md": "# Sable archive recovery index\nThe archive's immutable snapshot is stored on spool R-8806. Restore the manifest before opening any boxes.",
+    "archive/recovery-check.md": "# Sable archive recovery check\nValidate an archive restoration against the SHA-256 manifest. The integrity review must be signed by the duty conservator.",
+    "archive/public-reading.md": "# Sable public archive reading\nThe public microfilm reader is available on Wednesday. Film reels are available by appointment only.",
+    "theatre/light-practice.md": "# Citrine theatre lighting practice\nThe wing lanterns are fitted with violet filters. Before an actor walks onstage, the stage manager taps the wooden rail twice.",
+    "theatre/dress-rehearsal.md": "# Citrine theatre dress rehearsal\nActors report to the rehearsal room at 08:35. Cast members enter through the green door."
+  },
+  "cases": [
+    {
+      "id": "cargo-token",
+      "category": "literal",
+      "query": "Lantern Cedar Annex routing token LNX-4517",
+      "gold": {
+        "cargo/inspection-journal.md": [
+          "LNX-4517",
+          "two signatures"
+        ]
+      }
+    },
+    {
+      "id": "soil-probe",
+      "category": "literal",
+      "query": "Briar orchard probe OQ-7092 soil salinity",
+      "gold": {
+        "orchard/probe-handoff.md": [
+          "soil salinity",
+          "every eleven nights"
+        ]
+      }
+    },
+    {
+      "id": "restore-spool",
+      "category": "literal",
+      "query": "Sable archive recovery immutable snapshot spool R-8806",
+      "gold": {
+        "archive/recovery-index.md": [
+          "R-8806",
+          "Restore the manifest"
+        ]
+      }
+    },
+    {
+      "id": "wing-lights",
+      "category": "literal",
+      "query": "Citrine theatre wing lanterns violet filters",
+      "gold": {
+        "theatre/light-practice.md": [
+          "violet filters",
+          "wooden rail twice"
+        ]
+      }
+    },
+    {
+      "id": "ferry-route",
+      "category": "literal",
+      "query": "Meridian ferry fog western approach Blue Kestrel",
+      "gold": {
+        "meridian/ferry-routing.md": [
+          "western approach",
+          "Blue Kestrel"
+        ]
+      }
+    },
+    {
+      "id": "closing-drop",
+      "category": "literal",
+      "query": "Quartz returns brass slot after closing oversized atlases",
+      "gold": {
+        "lending/returns-desk.md": [
+          "brass slot",
+          "handed to a librarian"
+        ]
+      }
+    },
+    {
+      "id": "chilled-cargo",
+      "category": "paraphrase",
+      "query": "For Lantern, which containers should carry refrigerated goods and where should the deep-freeze shipment go?",
+      "gold": {
+        "cargo/loading-protocol.md": [
+          "amber crates",
+          "separate pallet"
+        ]
+      }
+    },
+    {
+      "id": "failed-pump",
+      "category": "paraphrase",
+      "query": "How does Briar get water moving again when a thunderstorm disables the regular equipment?",
+      "gold": {
+        "orchard/storm-contingency.md": [
+          "gravity-fed cistern",
+          "striped flag"
+        ]
+      }
+    },
+    {
+      "id": "stage-signal",
+      "category": "paraphrase",
+      "query": "At Citrine, what cue tells a performer it is time to enter the stage?",
+      "gold": {
+        "theatre/light-practice.md": [
+          "taps the wooden rail twice"
+        ]
+      }
+    },
+    {
+      "id": "late-return",
+      "category": "paraphrase",
+      "query": "Where can a Quartz patron leave a book outside opening hours?",
+      "gold": {
+        "lending/returns-desk.md": [
+          "brass slot",
+          "after closing"
+        ]
+      }
+    },
+    {
+      "id": "archive-two-part",
+      "category": "paraphrase",
+      "query": "For Sable, where is the backup copy kept and how do we make sure bringing it back worked?",
+      "gold": {
+        "archive/recovery-index.md": [
+          "R-8806"
+        ],
+        "archive/recovery-check.md": [
+          "SHA-256 manifest",
+          "duty conservator"
+        ]
+      }
+    },
+    {
+      "id": "meridian-current",
+      "category": "date_conflict",
+      "query": "What is the current Meridian dispatch cutoff?",
+      "gold": {
+        "meridian/april-dispatch.md": [
+          "16:40 UTC",
+          "2026-04-17"
+        ]
+      },
+      "conflicts": [
+        "meridian/february-dispatch.md"
+      ]
+    },
+    {
+      "id": "meridian-feb",
+      "category": "date_conflict",
+      "query": "What Meridian dispatch cutoff was approved on 2026-02-03?",
+      "gold": {
+        "meridian/february-dispatch.md": [
+          "14:20 UTC"
+        ]
+      },
+      "conflicts": [
+        "meridian/april-dispatch.md"
+      ]
+    },
+    {
+      "id": "meridian-apr",
+      "category": "date_conflict",
+      "query": "What Meridian dispatch cutoff was approved on 2026-04-17?",
+      "gold": {
+        "meridian/april-dispatch.md": [
+          "16:40 UTC"
+        ]
+      },
+      "conflicts": [
+        "meridian/february-dispatch.md"
+      ]
+    },
+    {
+      "id": "quartz-current",
+      "category": "date_conflict",
+      "query": "What are the current Quartz lending terms for the loan and deposit?",
+      "gold": {
+        "lending/october-terms.md": [
+          "21-day loan",
+          "45 crowns"
+        ]
+      },
+      "conflicts": [
+        "lending/september-terms.md"
+      ]
+    },
+    {
+      "id": "quartz-sep",
+      "category": "date_conflict",
+      "query": "What were the Quartz lending terms on 2026-09-02?",
+      "gold": {
+        "lending/september-terms.md": [
+          "12-day loan",
+          "30 crowns"
+        ]
+      },
+      "conflicts": [
+        "lending/october-terms.md"
+      ]
+    },
+    {
+      "id": "quartz-oct",
+      "category": "date_conflict",
+      "query": "What were the Quartz lending terms on 2026-10-08?",
+      "gold": {
+        "lending/october-terms.md": [
+          "21-day loan",
+          "45 crowns"
+        ]
+      },
+      "conflicts": [
+        "lending/september-terms.md"
+      ]
+    }
+  ]
+}

@@ -144,7 +144,13 @@ impl MementoManager {
 
     pub async fn status(&self) -> StatusResponse {
         let state = self.state.read().await;
-        let scheduler = self.scheduler.read().await.clone();
+        let mut scheduler = self.scheduler.read().await.clone();
+        let now = crate::scheduler::now_unix_ms();
+        for job in &mut scheduler.jobs {
+            job.freshness_age_ms = job
+                .last_success_unix_ms
+                .map(|last| now.saturating_sub(last));
+        }
         let memento_path = self.data_dir.join("default.memento");
         let runtime_manifest = ManifestStore::init(&self.data_dir)
             .ok()

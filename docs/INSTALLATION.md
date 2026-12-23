@@ -14,14 +14,19 @@ Release automation builds these targets:
 | --- | --- | --- |
 | macOS | Apple Silicon | `aarch64-apple-darwin` |
 | macOS | Intel | `x86_64-apple-darwin` |
-| Linux | arm64 | `aarch64-unknown-linux-gnu` |
-| Linux | x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux | arm64 | `aarch64-unknown-linux-musl` |
+| Linux | x86_64 | `x86_64-unknown-linux-musl` |
 | Windows | arm64 | `aarch64-pc-windows-msvc` |
 | Windows | x86_64 | `x86_64-pc-windows-msvc` |
 
 Windows uses native `.exe` binaries and a private local named pipe. Unix uses a
 local Unix socket. Both transports expose the same daemon API without requiring
 a public TCP listener.
+
+Linux release binaries use self-contained static-PIE MUSL targets rather than
+inheriting the GitHub runner's glibc version. The verified archive installer works
+on a wider range of distributions without requiring Homebrew or a matching
+Ubuntu release.
 
 ## What gets installed
 
@@ -116,20 +121,32 @@ memento-vault-sync --help
 memento-agent-install --help
 ```
 
-Let Homebrew own the daemon, generate configuration, then restart once so the
-scheduler loads that configuration:
+Use the packaged installer to write the vault configuration before starting the
+persistent user service:
 
 ```bash
-brew services start memento
-memento init --vault-root "$HOME/Documents/MyVault"
-brew services restart memento
-memento doctor
-memento status
+memento-agent-install --vault "$HOME/Documents/MyVault"
+memento status --no-start --json
 ```
 
-Starting the service first also prevents onboarding from launching a separate
-background daemon. The restart is required because scheduler configuration is
-read during daemon startup.
+With no vault selected, a normal program installation starts the daemon but
+does not choose a source directory. Add a vault with the installer when ready.
+On macOS the installer uses the Homebrew service for the packaged default
+store and a LaunchAgent for standalone or custom-store installations. On Linux
+it uses a systemd user service for standalone installations, and on Windows a
+per-user Task Scheduler logon task keeps the daemon running. The user session
+and its service manager must be available; Linux hosts without a systemd user
+session can opt out with `--no-service`.
+
+For a new vault, the daemon indexes shortly after startup and then every five
+minutes by default; use `--schedule 15m` (Windows: `-Schedule 15m`) to
+choose the initial interval. Without the optional feeder, the daemon still
+indexes supported files already in the vault. Sync does not require OpenClaw.
+
+Reinstalling keeps existing configuration files and does not restart a running
+daemon. After editing the daemon configuration, restart only its owning user
+service to load the settings. Check the scheduler's last success, age, error,
+and next run with `memento status --no-start --json`.
 
 ### Conversion dependencies
 
@@ -178,14 +195,14 @@ sha256sum --check SHA256SUMS --ignore-missing
 macOS checksum example:
 
 ```bash
-shasum -a 256 memento-v0.1.0-aarch64-apple-darwin.tar.gz
-grep 'memento-v0.1.0-aarch64-apple-darwin.tar.gz' SHA256SUMS
+shasum -a 256 memento-v0.3.0-aarch64-apple-darwin.tar.gz
+grep 'memento-v0.3.0-aarch64-apple-darwin.tar.gz' SHA256SUMS
 ```
 
 Provenance example:
 
 ```bash
-gh attestation verify memento-v0.1.0-aarch64-apple-darwin.tar.gz \
+gh attestation verify memento-v0.3.0-aarch64-apple-darwin.tar.gz \
   --repo ArvorCo/memento
 ```
 
@@ -267,7 +284,7 @@ memento doctor
 memento status
 ```
 
-Source builds do not install a system service. Use foreground mode during
+A manual Cargo build does not register a user service; the source installer does. Use foreground mode during
 development, or create a user service that invokes the exact release binary and
 sets the intended `MEMENTO_DATA_DIR`.
 

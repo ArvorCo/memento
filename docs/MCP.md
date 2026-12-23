@@ -173,10 +173,17 @@ stdout; protocol frames own stdout.
 
 | Tool | Mutates memory? | Approval hint | Purpose |
 | --- | ---: | --- | --- |
-| `memento_search_memory` | no | read-only, idempotent | Bounded answer and ranked evidence |
+| `memento_preflight` | no | read-only, idempotent | Single token-budgeted context pack across handoffs, pitfalls, code symbols, commands, decisions, preferences, and vault |
+| `memento_diagnose` | no | read-only, idempotent | Match an error or stack trace against stored `error_fix` memories + related code symbols |
+| `memento_search_code` | no | read-only, idempotent | Tree-sitter AST symbol search returning compact signatures, exact `Lstart-Lend`, callers, and related tests |
+| `memento_code_graph` | no | read-only, idempotent | `< 1 ms` definitions, callers, callees, and related tests for a symbol |
+| `memento_search_memory` | no | read-only, idempotent | Bounded answer and ranked evidence across semantic memory + Tantivy vault |
 | `memento_get_document` | no | read-only, idempotent | Paginate one exact indexed document |
 | `memento_get_status` | no | read-only, idempotent | Inspect corpus and runtime readiness |
-| `memento_sync_source` | yes | destructive, idempotent | Incrementally add/update/remove one source |
+| `memento_remember` | yes | non-destructive, idempotent | Store distilled operational memory (auto-redacts secrets, supersedes `decision_id`) |
+| `memento_tool_cache` | yes | non-destructive, idempotent | Get/put fingerprint-verified summaries for expensive read-only tool calls |
+| `memento_index_code` | yes | non-destructive, idempotent | Incrementally index a local repository into Structural Code Memory |
+| `memento_sync_source` | yes | destructive, idempotent | Incrementally add/update/remove one tracked vault/session source |
 | `memento_learn` | yes | non-destructive, idempotent | Recompute local spectral state |
 
 `memento_sync_source` is marked destructive because removing a file from a

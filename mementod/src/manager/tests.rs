@@ -103,6 +103,7 @@ async fn test_query_matches_normalized_tokens() {
         .query(&QueryRequest {
             query: "refresh token?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -143,6 +144,7 @@ async fn test_query_matches_source_path_metadata() {
         .query(&QueryRequest {
             query: "obsidian sync blueprint".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -185,6 +187,7 @@ async fn test_query_surfaces_wikilinked_evidence_without_lexical_overlap() {
         .query(&QueryRequest {
             query: "where is the supporting evidence for nebula gateway?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -230,6 +233,7 @@ async fn test_query_recall_intent_prefers_episodic_memory_over_guide() {
         .query(&QueryRequest {
             query: "what did we record about hour, building, pattern?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -276,6 +280,7 @@ async fn test_query_rare_terms_beat_generic_tracking_doc() {
         .query(&QueryRequest {
             query: "what did we record about tracking, migrado, para?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -322,6 +327,7 @@ async fn test_query_recall_intent_prefers_session_note_over_review() {
         .query(&QueryRequest {
             query: "what did we record about hour, building, pattern?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -368,6 +374,7 @@ async fn test_query_review_terms_prefer_review_memory_class() {
         .query(&QueryRequest {
             query: "what did we record about evening, review, building?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -414,6 +421,7 @@ async fn test_query_research_terms_prefer_research_memory_class() {
         .query(&QueryRequest {
             query: "what did we record about article, insights, future?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -460,6 +468,7 @@ async fn test_query_ascii_fold_matches_accented_title_lookup() {
         .query(&QueryRequest {
             query: "what does Jose Roberto - IT Profile say?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -506,6 +515,7 @@ async fn test_document_lookup_prefers_titled_doc_over_daily_reference() {
         .query(&QueryRequest {
             query: "what does José Roberto - IT Profile say?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -552,6 +562,7 @@ async fn test_query_title_exactness_beats_generic_dense_note() {
         .query(&QueryRequest {
             query: "what did we record about evening, review, emails?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -702,6 +713,7 @@ async fn test_frontmatter_tag_rule_can_promote_project_note() {
         .query(&QueryRequest {
             query: "what did we record about tracking, migrado, para?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -748,6 +760,7 @@ async fn test_contextual_freshness_prefers_more_recent_matching_review() {
         .query(&QueryRequest {
             query: "what did we record about friday, evening, emails?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -794,6 +807,7 @@ async fn test_specific_project_note_beats_dense_generic_recent_note() {
         .query(&QueryRequest {
             query: "what did we record about tracking, migrado, para?".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -846,6 +860,7 @@ async fn test_sync_obsidian_reindexes_vault_without_duplicates() {
         .query(&QueryRequest {
             query: "obsidian sync".to_string(),
             top_k: 5,
+            reference_date: None,
         })
         .await
         .unwrap();
@@ -862,4 +877,44 @@ async fn test_sync_obsidian_reindexes_vault_without_duplicates() {
     assert_eq!(third.removed_files, 0);
     assert!(third.unchanged_files >= 1);
     assert!(mgr.load_active_operation().is_none());
+}
+
+#[tokio::test]
+async fn relative_date_query_uses_historical_reference_date() {
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("vault");
+    fs::create_dir_all(&vault_path).unwrap();
+    fs::write(
+        vault_path.join("2023-05-20-kitchen.md"),
+        "# Kitchen purchase\n\nI bought a countertop blender for fruit smoothies.",
+    )
+    .unwrap();
+    fs::write(
+        vault_path.join("2023-05-25-kitchen.md"),
+        "# Kitchen purchase\n\nI bought a compact toaster for breakfast.",
+    )
+    .unwrap();
+
+    let mgr = MementoManager::new(dir.path()).unwrap();
+    mgr.sync(&ImportRequest {
+        source: "obsidian".to_string(),
+        path: Some(vault_path.to_string_lossy().to_string()),
+    })
+    .await
+    .unwrap();
+
+    let response = mgr
+        .query(&QueryRequest {
+            query: "What kitchen appliance did I buy 10 days ago?".to_string(),
+            top_k: 2,
+            reference_date: Some("2023-05-30".to_string()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(response.results.len(), 2);
+    assert!(response.results[0]
+        .source_path
+        .ends_with("2023-05-20-kitchen.md"));
+    assert!(response.results[0].content.contains("blender"));
 }

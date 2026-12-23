@@ -1,0 +1,127 @@
+{
+  "documents": {
+    "aurora-handoff-2026-11-18.md": "# Aurora AUR-412 — production handoff\n\nThe Aurora production rollout was approved for the violet ring on 2026-11-20. Owner: Nadia Costa. Required predecessor: receipt QA-781. Next action: verify checkpoint checksum C9F4 before opening the violet ring.",
+    "aurora-handoff-2026-11-12.md": "# Aurora AUR-412 — archived production handoff\n\nArchived draft for the amber ring. Former owner: Owen Park. Proposed predecessor: receipt QA-415. This draft was superseded by the 2026-11-18 production handoff.",
+    "aurora-sandbox.md": "# Aurora AUR-412 — test rehearsal\n\nThe Aurora sandbox rehearsal uses the violet ring simulator. Test owner: Jorge Lima. Test receipt QA-612. This note is not production approval.",
+    "selene-decision.md": "# Selene SLM-228 — decision record\n\nThe team chose beacon snapshots as the Selene rollback mechanism, not replay logs. Decision owner: Mira Torres.",
+    "selene-blocker.md": "# Selene SLM-228 — overnight handoff\n\nThe Selene release is blocked until the observability team provides export receipt OBS-662. Next action: Ivo Ramos requests the receipt Tuesday morning.",
+    "selene-archive.md": "# Selene SLM-228 — design review archive\n\nReplay logs and beacon snapshots were both considered during design. The archive is a proposal, not the decision. The blocker receipt in this rehearsal was OBS-301.",
+    "marfim-transferencia.md": "# Marfim MRF-937 — passagem de turno\n\nA decisão oficial de Marfim é congelar a publicação até o aceite RC-617. A responsável pela validação é Bruna Neri. Próximo passo: validar a réplica norte.",
+    "marfim-simulacao.md": "# Marfim MRF-937 — simulação de passagem de turno\n\nA simulação de Marfim propõe liberar a publicação sem aceite. Responsável pela simulação: Caio Reis. A decisão oficial está em outro registro.",
+    "juniper-next.md": "# Juniper JNP-513 — maintenance handoff\n\nNext action: rotate the staging certificates after the backup verification. Owner: Felix Tavares. Certificate batch: CRT-552.",
+    "juniper-archive.md": "# Juniper JNP-513 — closed maintenance handoff\n\nThe earlier maintenance step was to inventory the production certificates. Certificate batch CRT-150. Closed; not the pending action.",
+    "opal-handoff.md": "# Opal OPL-501 — QA handoff\n\nThe desktop QA gate is already fulfilled. Keep the mobile gate suspended until the screenshot diff is reviewed. Owner: Eva Brito. Review ID: PRF-889."
+  },
+  "cases": [
+    {
+      "id": "exact",
+      "query": "AUR-412 latest production rollout handoff required predecessor receipt",
+      "gold": {
+        "aurora-handoff-2026-11-18.md": [
+          "QA-781"
+        ]
+      }
+    },
+    {
+      "id": "stale",
+      "query": "Who currently owns the Aurora AUR-412 production rollout, and which ring is approved?",
+      "gold": {
+        "aurora-handoff-2026-11-18.md": [
+          "Nadia Costa",
+          "violet ring"
+        ]
+      },
+      "conflicts": [
+        "aurora-handoff-2026-11-12.md",
+        "aurora-sandbox.md"
+      ]
+    },
+    {
+      "id": "decision",
+      "query": "What did Selene SLM-228 decide to use to undo a failed release?",
+      "gold": {
+        "selene-decision.md": [
+          "beacon snapshots"
+        ]
+      },
+      "conflicts": [
+        "selene-archive.md"
+      ]
+    },
+    {
+      "id": "multi-source",
+      "query": "Selene SLM-228 handoff: which rollback mechanism won and what is blocking the release?",
+      "gold": {
+        "selene-decision.md": [
+          "beacon snapshots"
+        ],
+        "selene-blocker.md": [
+          "OBS-662"
+        ]
+      },
+      "conflicts": [
+        "selene-archive.md"
+      ]
+    },
+    {
+      "id": "portuguese",
+      "query": "Marfim MRF-937 decisão oficial da publicação, aceite e responsável pela validação",
+      "gold": {
+        "marfim-transferencia.md": [
+          "RC-617",
+          "Bruna Neri"
+        ]
+      },
+      "conflicts": [
+        "marfim-simulacao.md"
+      ]
+    },
+    {
+      "id": "cross-language",
+      "query": "Marfim MRF-937 official publishing decision and who owns validation",
+      "gold": {
+        "marfim-transferencia.md": [
+          "RC-617",
+          "Bruna Neri"
+        ]
+      },
+      "conflicts": [
+        "marfim-simulacao.md"
+      ]
+    },
+    {
+      "id": "paraphrase",
+      "query": "Who will replace the test environment credentials once the backup has been checked, and which batch is it?",
+      "gold": {
+        "juniper-next.md": [
+          "Felix Tavares",
+          "CRT-552"
+        ]
+      },
+      "conflicts": [
+        "juniper-archive.md"
+      ]
+    },
+    {
+      "id": "next-action",
+      "query": "Opal OPL-501 next action before clearing the mobile gate",
+      "gold": {
+        "opal-handoff.md": [
+          "screenshot diff",
+          "PRF-889"
+        ]
+      }
+    },
+    {
+      "id": "missing-entity",
+      "query": "XQRZZXVQ741 NZZVWG998",
+      "gold": {}
+    },
+    {
+      "id": "missing-field",
+      "query": "Aurora AUR-412 production handoff: what is the invoice payment currency?",
+      "gold": {},
+      "contextual_negative": true
+    }
+  ]
+}

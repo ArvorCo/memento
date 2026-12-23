@@ -11,8 +11,9 @@
 
 Memento makes an Obsidian vault—or any directory of useful material—queryable
 without requiring a GPU, hosted embedding API, or proprietary LLM. It combines
-an inverted index, BM25-style lexical scoring, metadata constraints, document
-links, query-local PageRank, and optional spectral signals learned on-device.
+an inverted index, BM25-style lexical scoring, metadata constraints,
+context-gated lexical families, local graph diffusion, document links,
+query-local PageRank, and optional spectral signals learned on-device.
 
 It is not another vector database. Memento treats exact language, dates,
 provenance, file structure, and links as first-class evidence.
@@ -77,7 +78,7 @@ The core path has four steps:
 | Platform sources | Apple Notes and configured iCloud folders on macOS |
 | Runtime platforms | Native macOS, Linux, and Windows on arm64 and x86_64 |
 | Databases | Read-only SQLite, PostgreSQL, MySQL, and MariaDB queries |
-| Retrieval | Indexed lexical search, metadata, temporal signals, wikilink graph, spectral reranking |
+| Retrieval | Indexed lexical search, contextual families, temporal signals, token/document graphs, spectral reranking |
 | Interfaces | Human CLI, compact JSON, local stdio MCP, optional authenticated HTTP |
 | Operations | Guided setup, diagnostics, incremental sync, scheduler, ignore rules |
 
@@ -206,22 +207,37 @@ It never receives arbitrary filesystem access from the MCP server.
 
 ## Measured baseline
 
-The current regression benchmark used optimized arm64 macOS binaries, a frozen
-2,869-document personal-memory snapshot, and 30 curated English/Portuguese
-questions. No hosted embedding or LLM call was used.
+On the public LongMemEval-S session-retrieval track, Memento was measured on
+419 scoreable questions with optimized arm64 macOS binaries. Every system saw
+the same user-only sessions; no hosted API, LLM judge, or GPU was used.
 
-| Metric | Memento | Fielded BM25 baseline |
-| --- | ---: | ---: |
-| hit@5 | 100% | 73.3% |
-| mean reciprocal rank | 1.000 | 0.650 |
-| result-term recall | 0.980 | 0.947 |
-| query latency p50 | 14.8 ms | 1.7 ms |
-| query latency p95 | 17.6 ms | 2.0 ms |
+| Metric | Memento | Flat BM25 | BGE-small, CPU |
+| --- | ---: | ---: | ---: |
+| Recall-any@5 | 98.8% | 90.2% | 95.9% |
+| Recall-any@10 | 99.3% | 92.8% | 97.6% |
+| nDCG@10 | 0.914 | 0.798 | 0.882 |
+| MRR@10 | 0.912 | 0.801 | 0.890 |
+| warm query p50 | 2.31 ms | 1.09 ms | 2.84 ms |
 
-Against v0.2.0 on the same corpus, dataset, and persisted store, hit@5 improved
-from 86.7% to 100% and MRR from 0.793 to 1.000. Thirty cases are still a
-regression suite, not a universal quality claim. Read the
+The dense reference uses 384-dimensional BGE-small embeddings through ONNX
+Runtime's CPU provider and exact cosine search. Memento led it overall and on
+user facts, updates, temporal, multi-session, and preference retrieval; the
+preference subset reached 100% Recall-any@5 and 0.872 nDCG@10 without a model.
+On LoCoMo's 1,982 scoreable dialog questions, Memento reached 66.0%, 73.7%,
+82.8%, and 87.5% evidence recall at 5/10/25/50, exceeding the paper's published
+DRAGON dialog result at every cutoff without a model or GPU. A separate
+frozen 2,869-document personal vault regression suite reached 100% hit@5 across
+30 curated English/Portuguese questions. Read the
 [method, fingerprints, limitations, and reproduction guide](docs/BENCHMARKS.md).
+
+List or reproduce the fingerprinted public tracks with one cross-platform
+command; datasets are fetched from immutable upstream revisions and verified
+before use:
+
+```bash
+uv run python -m tools.benchmarks.public_benchmarks list
+uv run python -m tools.benchmarks.public_benchmarks run locomo
+```
 
 ## Documentation
 

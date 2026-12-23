@@ -89,6 +89,62 @@ enum BenchmarkCommands {
         #[arg(long, default_value = "research/reports/latest.json")]
         report: String,
     },
+    /// Run the public LongMemEval-S session-retrieval track
+    #[command(name = "longmemeval")]
+    LongMemEval {
+        /// Official longmemeval_s_cleaned.json dataset
+        #[arg(long)]
+        dataset: String,
+        /// Ignored directory for ephemeral isolated stores and corpora
+        #[arg(long, default_value = "research/work/longmemeval")]
+        work_dir: String,
+        /// Maximum retrieved sessions per question
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        /// Optional evenly sampled case limit for smoke runs
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Run one exact public question ID for failure analysis
+        #[arg(long)]
+        question_id: Option<String>,
+        /// Restrict evaluation to one exact LongMemEval question type
+        #[arg(long)]
+        question_type: Option<String>,
+        /// JSON report path
+        #[arg(long, default_value = "research/reports/longmemeval-s.json")]
+        report: String,
+        /// Preserve generated per-question stores and corpora for debugging
+        #[arg(long)]
+        keep_work: bool,
+        /// Native diagnostic: index session dates and resolve relative dates
+        #[arg(long)]
+        timestamp_aware: bool,
+    },
+    /// Run the public LoCoMo dialog-turn evidence retrieval track
+    #[command(name = "locomo")]
+    LoCoMo {
+        /// Official LoCoMo locomo10.json dataset
+        #[arg(long)]
+        dataset: String,
+        /// Ignored directory for isolated per-conversation stores
+        #[arg(long, default_value = "research/work/locomo")]
+        work_dir: String,
+        /// Maximum retrieved dialog turns per question
+        #[arg(long, default_value_t = 50)]
+        top_k: usize,
+        /// Optional evenly sampled question limit for smoke runs
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Restrict evaluation to LoCoMo category 1 through 5
+        #[arg(long)]
+        category: Option<u8>,
+        /// JSON report path
+        #[arg(long, default_value = "research/reports/locomo.json")]
+        report: String,
+        /// Preserve generated stores and turn corpora for debugging
+        #[arg(long)]
+        keep_work: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -178,6 +234,50 @@ async fn main() -> Result<()> {
                     repetitions,
                     &report,
                 )
+                .await?
+            }
+            BenchmarkCommands::LongMemEval {
+                dataset,
+                work_dir,
+                top_k,
+                limit,
+                question_id,
+                question_type,
+                report,
+                keep_work,
+                timestamp_aware,
+            } => {
+                benchmark::longmemeval::run(benchmark::longmemeval::RunConfig {
+                    dataset: &dataset,
+                    work_dir: &work_dir,
+                    top_k,
+                    limit,
+                    question_id: question_id.as_deref(),
+                    question_type: question_type.as_deref(),
+                    report: &report,
+                    keep_work,
+                    timestamp_aware,
+                })
+                .await?
+            }
+            BenchmarkCommands::LoCoMo {
+                dataset,
+                work_dir,
+                top_k,
+                limit,
+                category,
+                report,
+                keep_work,
+            } => {
+                benchmark::locomo::run(benchmark::locomo::RunConfig {
+                    dataset: &dataset,
+                    work_dir: &work_dir,
+                    top_k,
+                    limit,
+                    category,
+                    report: &report,
+                    keep_work,
+                })
                 .await?
             }
         },

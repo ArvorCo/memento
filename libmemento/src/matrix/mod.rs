@@ -12,6 +12,9 @@ pub use coherence::{
 pub use eigen::EigenDecomposition;
 pub use eigensolver::{select_eigensolver, DenseSvdEigenSolver, EigenSolver, LanczosEigenSolver};
 pub use error::{Result, SemanticMatrixError};
-pub use retrieval::{project_tokens_to_eigenspace, RetrievalConfig, RetrievalResult, TokenScore};
+pub use retrieval::{
+    diffuse_tokens, project_tokens_to_eigenspace, GraphDiffusionConfig, RetrievalConfig,
+    RetrievalResult, TokenScore,
+};
 pub use sparse_matrix::SemanticMatrix;
 pub use update::IncrementalEigen;

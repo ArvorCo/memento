@@ -11,18 +11,43 @@ remote workflow.
 
 ## Choose the access surface
 
+Memento runs as a unified local engine combining **Tantivy (Lucene in Rust) + Tree-sitter AST Code Memory + Operational Memory + learned Eigenvectors + Wikilink/Call Graphs + Reciprocal Rank Fusion (RRF)**. Do not start or query legacy Meilisearch (`localhost:7700`).
+
 Use this priority order:
 
-1. Use Memento MCP tools when the host exposes them.
-2. Otherwise use the installed `memento` CLI.
-3. Use `memento-vault-sync` only for heterogeneous source conversion or feeder
-   workflows.
-4. Use repository commands such as `cargo run` only when developing Memento
-   itself from a source checkout.
+1. **Before starting any non-trivial task**, run **preflight** to get a single token-budgeted context pack (active handoffs, known pitfalls, exact code symbols + line spans, verified commands, decisions, preferences, and vault notes):
+   - MCP: `memento_preflight(task, repo, token_budget: 1500)`
+   - CLI: `memento preflight "<task>" --repo <repo> --budget 1500`
+2. **Before reading whole source files**, locate exact symbols, signatures, callers, and related tests:
+   - MCP: `memento_search_code`, `memento_code_graph`
+   - CLI: `memento code search "<query>" --repo <repo>`, `memento code graph "<symbol>"`
+   - Then read **only** the returned `Lstart-Lend` line range instead of dumping entire files!
+3. **When any build, test, or command fails**, diagnose immediately before blind retries:
+   - MCP: `memento_diagnose(error, repo)`
+   - CLI: `memento diagnose "<error>" --repo <repo>`
+4. **For vault notes, decisions, and history**:
+   - MCP: `memento_search_memory`, `memento_get_document`, `memento_get_status`
+   - CLI (`vs` == `memento search`): `vs "<query>" --limit 5`, `vs "<query>" --semantic --limit 5`, `memento query "<question>" --limit 5 --output compact`
+5. **After solving a non-trivial bug, discovering a verified command/recipe, making a decision, or pausing work**, persist it (secrets are redacted automatically):
+   - MCP: `memento_remember(...)`, `memento_tool_cache(action: "get"|"put", ...)`
+   - CLI: `memento remember <kind> --title "..." --content "..." [--repo ...] [--command ...]`, `memento handoff --title "..." --content "..." --repo <repo>`
+6. Use `memento-vault-sync` only for heterogeneous source conversion or feeder workflows.
+7. Use repository commands such as `cargo run` only when developing Memento itself from a source checkout.
 
 Never assume MCP is configured merely because `memento-mcp` is installed.
 Never assume the CLI can see the same store as MCP when `MEMENTO_DATA_DIR`
 differs between processes.
+
+For a new agent host, verify a read-only search from the actual runtime, not
+only that the server binary or connector is installed. Session importers do
+not register MCP servers. Use the shared local CLI when the host allows local
+execution but does not expose MCP; do not assume a hosted bot can reach a
+local socket. See [Agent runtime integration](../../../docs/AGENT_RUNTIME_INTEGRATION.md)
+for the runtime matrix and isolated verification loop.
+
+Check feeder health separately from query readiness. A query can succeed
+against a stale index; verify a known recent source before using retrieval
+for time-sensitive automation.
 
 ## Bootstrap or repair installation
 
@@ -103,24 +128,31 @@ Only automate background synchronization after this loop succeeds.
 
 ## Use MCP as an agent
 
-Prefer this evidence-bounded workflow:
+Prefer this token-efficient, evidence-bounded workflow:
 
-1. Call `memento_get_status` to confirm readiness when state is uncertain.
-2. Call `memento_search_memory` with the user's actual question.
-3. Reason from returned evidence and retain each `source_path`.
-4. Call `memento_get_document` only for an exact source returned by search and
-   only when the excerpt is insufficient.
-5. Call `memento_sync_source` or `memento_learn` only when mutation is requested
-   or necessary and permitted.
+1. Call `memento_preflight` at task start (`token_budget: 1500`) to load active handoffs, known pitfalls, exact code symbols + line spans, verified commands, and decisions in one call.
+2. Use `memento_search_code` and `memento_code_graph` before reading full source files; read only the exact `line_start..line_end` span returned.
+3. Call `memento_diagnose` immediately when a build, test, or tool command fails.
+4. Use `memento_search_memory` (and `memento_get_document` only on exact returned `source_path`s) for vault notes and historical context.
+5. Use `memento_remember` to persist verified fixes, commands, tool recipes, decisions (`decision_id` supersedes old revisions), env facts, preferences, and handoffs. Never store raw secrets (Memento also redacts automatically).
+6. Use `memento_tool_cache` (`get`/`put` keyed by git HEAD SHA or file fingerprint) to avoid repeating expensive read-only inspections.
+7. Call `memento_index_code`, `memento_sync_source`, or `memento_learn` only when mutation is requested or necessary.
 
 Available tools:
 
 | Tool | Mutation | Use |
 | --- | --- | --- |
-| `memento_search_memory` | No | Search with bounded excerpts and optional grounded answer |
+| `memento_preflight` | No | Single token-budgeted context pack across all memory planes |
+| `memento_diagnose` | No | Match error/stack trace against known fixes + related code symbols |
+| `memento_search_code` | No | Tree-sitter AST symbol search (signatures, `Lstart-Lend`, callers, tests) |
+| `memento_code_graph` | No | `< 1 ms` definitions, callers, callees, and related tests for a symbol |
+| `memento_search_memory` | No | Search vault + semantic memory with bounded excerpts |
 | `memento_get_document` | No | Page through an exact indexed source |
 | `memento_get_status` | No | Inspect corpus and runtime readiness |
-| `memento_sync_source` | Yes | Synchronize one tracked source |
+| `memento_remember` | Yes | Save distilled operational memory (auto-redacted, deduplicated) |
+| `memento_tool_cache` | Yes | Get/put fingerprint-verified summary for read-only tool outputs |
+| `memento_index_code` | Yes | Incrementally index a local code repository |
+| `memento_sync_source` | Yes | Synchronize one tracked vault/session source |
 | `memento_learn` | Yes | Recompute local learned retrieval state |
 
 Do not use `memento_get_document` as an arbitrary filesystem reader. Copy the
@@ -129,15 +161,46 @@ unless the task demonstrably needs more context.
 
 ## Use the CLI as an agent
 
-Check status and retrieve compact evidence:
+Choose the narrowest, most token-efficient surface first:
 
 ```bash
-memento status --json
+# 1. Fast full-text, metadata, filters, and graph search (vs == memento search)
+memento search "exact term or topic" --limit 5 --json --fields path,title,snippet,score
+memento search "topic" --dir projects --after 2026-10-01 --limit 5 -q
+memento search agent heisenberg --limit 10 -q
+memento search links-to "Note Title" --limit 20 -q
+memento search links-from "projects/memento/README.md" --json
+memento search recent 10 --dir projects --tsv
+memento search facets --dir projects --json
+memento search orphans --dir agents --limit 20 -q
+
+# 2. Conceptual / paraphrase search (Tantivy + Eigenvectors)
+memento search "how does authentication work?" --semantic --limit 5 --json
+
+# 3. Grounded memory query with RRF fusion (compact for agents)
 memento query "What did we decide about authentication?" \
   --limit 5 \
   --output compact \
   --max-content-chars 600
+
+# 4. Operational & Structural Code Memory (token-saving loop)
+memento preflight "fix hybrid ranking" --repo memento --budget 1500
+memento code search "search_hybrid_question" --repo memento --limit 5
+memento code graph "search_hybrid_question" --repo memento
+memento diagnose "memory arena in bytes per thread" --repo memento
+memento remember error_fix --repo memento --title "Tantivy arena floor" \
+  --content "Use >= 20 MB per writer thread" --tags tantivy
+memento handoff --repo memento --title "WIP checkpoint" --content "Next step..."
+memento ops stats
+memento code repos
+
+# 5. Inspect daemon readiness
+memento status --json
 ```
+
+If a lexical `memento search` (`vs`) query returns empty or weak hits, retry with
+`memento search "<query>" --semantic` or `memento query "<query>" --output compact`
+before concluding nothing exists.
 
 Preserve provenance in the response. Distinguish retrieved facts from your own
 inference. If the query returns weak or empty evidence, report that honestly
@@ -148,6 +211,7 @@ Common operator commands:
 ```bash
 memento doctor
 memento status
+memento search index --root "/absolute/path/to/vault" --smart
 memento import file "/absolute/path/to/note.md"
 memento import folder "/absolute/path/to/documents"
 memento sync folder "/absolute/path/to/documents"
@@ -156,8 +220,12 @@ memento learn
 memento query "question"
 ```
 
-Repeated folders should normally use `sync`, which removes stale indexed chunks
-for files removed from that tracked source. Treat synchronization as a mutation.
+Do not manually run `memento search index`, `memento sync`, or `memento learn`
+on every turn when background schedulers already refresh the store; run
+`memento search index --root <vault> --smart` only after bulk edits that must
+become searchable immediately. Repeated folders should normally use `sync`,
+which removes stale indexed chunks for files removed from that tracked source.
+Treat synchronization as a mutation.
 
 ## Use the vault feeder
 

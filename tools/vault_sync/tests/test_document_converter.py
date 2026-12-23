@@ -39,6 +39,8 @@ class DocumentConverterTests(unittest.TestCase):
             document = Document()
             document.add_heading("Windows plan", level=1)
             document.add_paragraph("Named pipes keep the runtime local.")
+            document.add_table(rows=1, cols=1).cell(0, 0).text = "Budget: 500"
+            document.add_heading("Next project", level=2)
             document.save(path)
 
             result = convert_document(path)
@@ -46,6 +48,7 @@ class DocumentConverterTests(unittest.TestCase):
             self.assertEqual(result.converter, "python-docx")
             self.assertIn("Windows plan", result.markdown)
             self.assertIn("Named pipes", result.markdown)
+            self.assertLess(result.markdown.index("Budget: 500"), result.markdown.index("Next project"))
 
     def test_pptx_conversion_preserves_slide_text(self) -> None:
         from pptx import Presentation

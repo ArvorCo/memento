@@ -15,6 +15,7 @@ jobs:
       version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
       - id: version
         name: Validate release version
         shell: bash
@@ -27,8 +28,38 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
-  build:
+  quality:
     needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-quality
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: memento-web/package-lock.json
+      - name: Validate core, installers, feeder, and documentation
+        run: make release-check
+      - name: Validate web surface
+        working-directory: memento-web
+        run: |
+          npm ci
+          npm audit --audit-level=low
+          npm run lint
+          npm run build
+
+  build:
+    needs: [validate, quality]
     strategy:
       fail-fast: false
       matrix:
@@ -37,10 +68,10 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
           - os: windows-2025
@@ -52,14 +83,40 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - name: Configure self-contained MUSL build
+        if: contains(matrix.target, 'linux-musl')
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils file musl-tools
+          cc_var="CC_$(printf '%s' '${{ matrix.target }}' | tr '-' '_')"
+          rustflags_var="CARGO_TARGET_$(printf '%s' '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
+          echo "${cc_var}=musl-gcc" >> "$GITHUB_ENV"
+          echo "${rustflags_var}=-C link-self-contained=yes" >> "$GITHUB_ENV"
       - name: Build core binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p memento-cli -p mementod -p memento-mcp
+      - name: Verify self-contained Linux binaries
+        if: contains(matrix.target, 'linux-musl')
+        shell: bash
+        run: |
+          for binary in memento mementod memento-mcp; do
+            path="target/${{ matrix.target }}/release/${binary}"
+            file "$path"
+            if readelf -l "$path" | grep -F INTERP >/dev/null; then
+              echo "$path requires a dynamic loader" >&2
+              exit 1
+            fi
+          done
+      - name: Test native Unix runtime
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/test-release-runtime.sh "target/${{ matrix.target }}/release" auto
       - name: Package archive
         if: runner.os != 'Windows'
         shell: bash
@@ -133,6 +190,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -149,14 +208,20 @@ jobs:
           version="${{ needs.validate.outputs.version }}"
           sha_macos_arm64="$(sha256sum "dist/memento-v${version}-aarch64-apple-darwin.tar.gz" | cut -d' ' -f1)"
           sha_macos_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-apple-darwin.tar.gz" | cut -d' ' -f1)"
-          sha_linux_arm64="$(sha256sum "dist/memento-v${version}-aarch64-unknown-linux-gnu.tar.gz" | cut -d' ' -f1)"
-          sha_linux_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-unknown-linux-gnu.tar.gz" | cut -d' ' -f1)"
+          sha_linux_arm64="$(sha256sum "dist/memento-v${version}-aarch64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)"
+          sha_linux_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)"
           scripts/render-homebrew-formula.sh \
             "$version" \
             "$sha_macos_arm64" \
             "$sha_macos_x86_64" \
             "$sha_linux_arm64" \
             "$sha_linux_x86_64" > dist/memento.rb
+      - name: Attest checksum manifest and Homebrew formula
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/SHA256SUMS
+            dist/memento.rb
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -169,6 +234,32 @@ jobs:
             --verify-tag \
             --generate-notes \
             --title "Memento ${{ needs.validate.outputs.version }}"
+      - name: Verify published release provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          verify_release() {
+            gh release verify "$GITHUB_REF_NAME" || return 1
+
+            local asset
+            for asset in dist/*.tar.gz dist/*.zip dist/SHA256SUMS dist/memento.rb; do
+              gh release verify-asset "$GITHUB_REF_NAME" "$asset" || return 1
+            done
+          }
+
+          for attempt in 1 2 3 4 5; do
+            if verify_release; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 5 ]]; then
+              echo "release provenance is not queryable yet; retrying in 5 seconds" >&2
+              sleep 5
+            fi
+          done
+
+          echo "published release provenance verification failed" >&2
+          exit 1
       - name: Update optional Homebrew tap
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -220,3 +311,71 @@ jobs:
           if (-not (Test-Path "$env:MEMENTO_INSTALL_HOME\.agents\skills\memento-runtime\SKILL.md")) {
             throw "runtime skill is missing"
           }
+
+  verify-unix-installers:
+    needs: [validate, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-15
+          - macos-15-intel
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install and exercise the published Unix release
+        shell: bash
+        env:
+          MEMENTO_INSTALL_HOME: ${{ runner.temp }}/memento-published-home
+          MEMENTO_INSTALL_PREFIX: ${{ runner.temp }}/memento-published-prefix
+        run: |
+          version="${{ needs.validate.outputs.version }}"
+          scripts/install.sh \
+            --program release \
+            --version "$version" \
+            --prefix "$MEMENTO_INSTALL_PREFIX" \
+            --agent generic \
+            --integration cli \
+            --skip-init \
+            --no-service
+
+          for binary in memento mementod memento-mcp; do
+            actual="$("$MEMENTO_INSTALL_PREFIX/bin/$binary" --version)"
+            if [[ "$actual" != "$binary $version" ]]; then
+              echo "$binary version mismatch: $actual" >&2
+              exit 1
+            fi
+          done
+          test -x "$MEMENTO_INSTALL_PREFIX/bin/memento-agent-install"
+          test -x "$MEMENTO_INSTALL_PREFIX/bin/memento-vault-sync"
+          test -f "$MEMENTO_INSTALL_HOME/.agents/skills/memento-runtime/SKILL.md"
+          PYTHONNOUSERSITE=1 "$MEMENTO_INSTALL_PREFIX/bin/memento-vault-sync" --help >/dev/null
+          scripts/test-release-runtime.sh "$MEMENTO_INSTALL_PREFIX/bin" auto
+
+  verify-homebrew:
+    needs: [validate, publish]
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the attached formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/memento-formula"
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern memento.rb \
+            --dir "$RUNNER_TEMP/memento-formula"
+      - name: Install and exercise the published Homebrew formula
+        shell: bash
+        run: |
+          brew install --formula "$RUNNER_TEMP/memento-formula/memento.rb"
+          brew test memento
+          prefix="$(brew --prefix memento)"
+          test -f "$prefix/share/memento/skills/memento-runtime/SKILL.md"
+          scripts/test-release-runtime.sh "$prefix/bin" auto
