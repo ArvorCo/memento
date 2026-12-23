@@ -349,6 +349,7 @@ fn parse_vault_notes(std_root: &Path) -> Result<Vec<ParsedNote>> {
     md_files.sort();
 
     let mut notes = Vec::with_capacity(md_files.len());
+    let mut used_ids: HashSet<String> = HashSet::new();
     for file_path in md_files {
         let Ok(raw) = fs::read_to_string(&file_path) else {
             continue;
@@ -372,7 +373,7 @@ fn parse_vault_notes(std_root: &Path) -> Result<Vec<ParsedNote>> {
             .and_then(|s| s.to_str())
             .unwrap_or("note")
             .to_owned();
-        let node_id = sanitize_node_id(&rel_no_ext);
+        let node_id = unique_node_id(&rel_no_ext, &rel_path, &mut used_ids);
         let title = truncate_chars(&extract_title(&clean, &stem), 200);
         let kind = infer_node_kind(&rel_path, &title, &clean).to_owned();
         let tags = extract_tags(&clean);
@@ -539,13 +540,13 @@ fn generate_hygiene_suggestions(
 }
 
 fn sanitize_node_id(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let lc = ch.to_ascii_lowercase();
-        if lc == ' ' {
+    let folded = fold_text(raw);
+    let mut out = String::with_capacity(folded.len());
+    for ch in folded.chars() {
+        if ch == ' ' {
             out.push('-');
-        } else if lc.is_ascii_alphanumeric() || matches!(lc, '/' | '_' | '-') {
-            out.push(lc);
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '_' | '-') {
+            out.push(ch);
         }
     }
     if out.is_empty() {
@@ -553,6 +554,34 @@ fn sanitize_node_id(raw: &str) -> String {
     } else {
         truncate_chars(&out, 160)
     }
+}
+
+/// Deterministic 64-bit FNV-1a hex suffix (8 chars) used to guarantee every distinct
+/// relative file path gets a 100% unique `id` even when sanitized slugs collide.
+fn short_path_hash(rel_path: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in rel_path.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
+fn unique_node_id(raw_slug: &str, exact_rel_path: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_node_id(raw_slug);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let suffix = short_path_hash(exact_rel_path);
+    let prefix = truncate_chars(&base, 151);
+    let mut candidate = format!("{prefix}-{suffix}");
+    let mut counter = 2usize;
+    while !used.insert(candidate.clone()) {
+        let p = truncate_chars(&base, 146);
+        candidate = format!("{p}-{suffix}-{counter}");
+        counter += 1;
+    }
+    candidate
 }
 
 fn extract_title(markdown: &str, fallback: &str) -> String {
@@ -806,6 +835,7 @@ pub fn build_code_graph(repo_root: &Path, max_nodes: usize) -> Result<VaultGraph
     }
 
     let mut files: Vec<FileGraphInfo> = Vec::new();
+    let mut used_code_ids: HashSet<String> = HashSet::new();
     for entry in walkdir::WalkDir::new(&std_root)
         .follow_links(false)
         .max_depth(10)
@@ -887,7 +917,11 @@ pub fn build_code_graph(repo_root: &Path, max_nodes: usize) -> Result<VaultGraph
             .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
 
         files.push(FileGraphInfo {
-            id: sanitize_node_id(&format!("code/{repo_name}/{rel_path}")),
+            id: unique_node_id(
+                &format!("code/{repo_name}/{rel_path}"),
+                &rel_path,
+                &mut used_code_ids,
+            ),
             rel_path: truncate_chars(&rel_path, 512),
             title,
             kind,
@@ -1268,6 +1302,26 @@ mod tests {
             .any(|n| n.relative_path.as_deref() == Some("README.md")));
         assert!(graph.edges.iter().any(|e| e.relation == "wikilink"));
         assert!(graph.orphan_node_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn generates_unique_deterministic_node_ids_when_filenames_collide() -> Result<()> {
+        let dir = tempdir()?;
+        fs::write(dir.path().join("foo bar.md"), "# Foo Space\n")?;
+        fs::write(dir.path().join("foo-bar.md"), "# Foo Dash\n")?;
+        fs::write(dir.path().join("reuniao.md"), "# Reuniao ASCII\n")?;
+        fs::write(dir.path().join("reunião.md"), "# Reunião Accent\n")?;
+
+        let snap = build_vault_graph(dir.path())?;
+        assert_eq!(snap.nodes.len(), 4);
+        let unique_ids: HashSet<&str> = snap.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), 4, "every file must have a unique node id");
+        // Deterministic across repeated runs
+        let snap2 = build_vault_graph(dir.path())?;
+        let ids1: Vec<&str> = snap.nodes.iter().map(|n| n.id.as_str()).collect();
+        let ids2: Vec<&str> = snap2.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids1, ids2);
         Ok(())
     }
 }

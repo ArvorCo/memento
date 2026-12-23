@@ -82,4 +82,61 @@ class DocumentConverterTests(unittest.TestCase):
 
             self.assertEqual(result.converter, "openpyxl")
             self.assertIn("## Sheet: Decisions", result.markdown)
+            self.assertIn("Sheet summary:", result.markdown)
             self.assertIn("| transport | named pipe |", result.markdown)
+
+    def test_xlsx_detects_banner_title_and_computes_numeric_summary(self) -> None:
+        from openpyxl import Workbook
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "revenue.xlsx"
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "Q4"
+            worksheet.append(["Arvor Revenue Report"])
+            worksheet.append(["Month", "MRR", "Churn"])
+            worksheet.append(["Oct", 10000, 2])
+            worksheet.append(["Nov", 15000, 1])
+            workbook.save(path)
+
+            result = convert_document(path)
+
+            self.assertIn("**Arvor Revenue Report**", result.markdown)
+            self.assertIn("| Month | MRR | Churn |", result.markdown)
+            self.assertIn("MRR: sum=25000", result.markdown)
+
+    def test_eml_ics_and_srt_conversions_produce_structured_markdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            eml = Path(tempdir) / "notice.eml"
+            eml.write_text(
+                "Subject: Contract Addendum\n"
+                "From: counsel@example.com\n"
+                "To: leo@example.com\n"
+                "Date: Wed, 23 Dec 2026 10:00:00 -0300\n\n"
+                "Approved clause 4.2.\n",
+                encoding="utf-8",
+            )
+            eml_res = convert_document(eml)
+            self.assertEqual(eml_res.converter, "python-email")
+            self.assertIn("# Contract Addendum", eml_res.markdown)
+            self.assertIn("**From:** counsel@example.com", eml_res.markdown)
+            self.assertIn("Approved clause 4.2.", eml_res.markdown)
+
+            ics = Path(tempdir) / "meeting.ics"
+            ics.write_text(
+                "BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20261223T140000Z\n"
+                "SUMMARY:Board Review\nLOCATION:Zoom\nEND:VEVENT\nEND:VCALENDAR\n",
+                encoding="utf-8",
+            )
+            ics_res = convert_document(ics)
+            self.assertEqual(ics_res.converter, "python-ics")
+            self.assertIn("Board Review", ics_res.markdown)
+
+            srt = Path(tempdir) / "call.srt"
+            srt.write_text(
+                "1\n00:00:05,000 --> 00:00:09,000\nWe decided to ship local search first.\n",
+                encoding="utf-8",
+            )
+            srt_res = convert_document(srt)
+            self.assertEqual(srt_res.converter, "python-subtitles")
+            self.assertIn("[00:00:05] We decided to ship local search first.", srt_res.markdown)

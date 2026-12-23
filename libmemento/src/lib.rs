@@ -13,6 +13,8 @@ pub mod matrix;
 #[cfg(feature = "vault-search")]
 pub mod ops_memory;
 pub mod parser;
+#[cfg(feature = "vault-search")]
+pub mod session_memory;
 pub mod storage;
 pub mod sync;
 #[cfg(feature = "vault-search")]

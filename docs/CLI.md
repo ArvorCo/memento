@@ -42,6 +42,7 @@ Commands:
   handoff    Save an active working checkpoint for the next agent or session
   ops        List, search, or inspect operational memory & tool cache statistics
   code       Structural code memory (Tree-sitter AST index, symbol search, call/test graph)
+  sessions   Agent & bot session traces (T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw, Antigravity)
   graph      Emit unified knowledge graph (views: vault, code, all — Aginus v2 schema)
   orphans    List orphan Markdown note IDs in a vault
   hygiene    Generate safe vault hygiene suggestions (link_orphan, create_moc, promote_session_note)
@@ -411,6 +412,12 @@ memento ops list --repo myrepo
 memento ops search "tantivy" --repo myrepo
 memento ops stats
 ```
+
+# Agent & bot session traces (read-only direct indexing — never copies transcripts into your vault)
+memento sessions index
+memento sessions search "why did we switch to tantivy" --repo memento --limit 5
+memento sessions search "quaest" --agent entire --file "quaest-july-audit.py"
+memento sessions stats
 
 # Unified 3-view Knowledge Graph (vault, code, all — Aginus v2 schema)
 memento graph --vault /path/to/vault --json

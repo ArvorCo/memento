@@ -459,6 +459,39 @@ impl MementoMcp {
             )),
         }
     }
+
+    /// Search past agent & bot session traces across T3 Code, Aginus, Entire checkpoints, Claude Code, Codex, Droid, Pi, OpenClaw, and Antigravity (auto-redacted, filterable by repo, agent, file touched, and date).
+    #[tool(
+        name = "memento_search_sessions",
+        annotations(
+            title = "Search Agent & Bot Sessions",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn search_sessions(
+        &self,
+        Parameters(request): Parameters<SearchSessionsToolRequest>,
+    ) -> Result<Json<SearchSessionsResponse>, String> {
+        self.client
+            .post(
+                "/sessions/search",
+                &serde_json::json!({
+                    "query": request.query,
+                    "repo": request.repo,
+                    "agent": request.agent,
+                    "file": request.file,
+                    "after": request.after,
+                    "before": request.before,
+                    "limit": request.limit.unwrap_or(6).clamp(1, 25),
+                }),
+            )
+            .await
+            .map(Json)
+            .map_err(actionable_error)
+    }
 }
 
 #[tool_handler(
@@ -542,7 +575,7 @@ mod tests {
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for expected in [
             "memento_search_memory",
             "memento_get_document",
@@ -556,6 +589,7 @@ mod tests {
             "memento_code_graph",
             "memento_index_code",
             "memento_tool_cache",
+            "memento_search_sessions",
         ] {
             assert!(
                 tools.iter().any(|t| t.name == expected),
@@ -601,7 +635,7 @@ mod tests {
 
         let catalog = client.list_tools(None).await?;
 
-        assert_eq!(catalog.tools.len(), 12);
+        assert_eq!(catalog.tools.len(), 13);
         assert!(catalog
             .tools
             .iter()

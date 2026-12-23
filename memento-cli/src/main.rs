@@ -127,6 +127,11 @@ enum Commands {
         #[command(subcommand)]
         command: commands::ops::CodeSubcommand,
     },
+    /// Agent & bot session trace memory (T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw, Antigravity)
+    Sessions {
+        #[command(subcommand)]
+        command: commands::ops::SessionsSubcommand,
+    },
     /// Emit unified knowledge graph snapshot (views: vault, code, all — Aginus v2 schema)
     Graph {
         /// Path to the Markdown vault root directory (default: [vault].root in daemon.toml)
@@ -316,6 +321,7 @@ async fn main() -> Result<()> {
                 Commands::Handoff(args) => commands::ops::run_handoff(args).await,
                 Commands::Ops { command } => commands::ops::run_ops(command).await,
                 Commands::Code { command } => commands::ops::run_code(command).await,
+                Commands::Sessions { command } => commands::ops::run_sessions(command).await,
                 Commands::Doctor
                 | Commands::Search(_)
                 | Commands::Graph { .. }

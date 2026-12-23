@@ -197,6 +197,57 @@ pub enum CodeSubcommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SessionsSubcommand {
+    /// Incrementally index agent & bot sessions (T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw, Antigravity)
+    Index {
+        /// Optional comma-separated sources filter (e.g. t3,aginus,entire,claude,codex,droid,pi,openclaw,antigravity)
+        #[arg(long, value_delimiter = ',')]
+        sources: Vec<String>,
+        /// Optional extra project roots to scan for Entire checkpoints & repo resolution
+        #[arg(long = "projects-root")]
+        projects_roots: Vec<String>,
+        /// Optional extra vault roots to scan for Aginus sessions.sqlite
+        #[arg(long = "vault-root")]
+        vault_roots: Vec<String>,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Search past agent & bot session traces
+    Search {
+        /// Topic, error message, prompt snippet, or Entire checkpoint ID
+        query: String,
+        /// Filter by repository/project name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Filter by agent runtime (t3, aginus, entire, claude, codex, droid, pi, openclaw, antigravity)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Filter by touched file path
+        #[arg(long)]
+        file: Option<String>,
+        /// Inclusive UTC start date (YYYY-MM-DD)
+        #[arg(long)]
+        after: Option<String>,
+        /// Inclusive UTC end date (YYYY-MM-DD)
+        #[arg(long)]
+        before: Option<String>,
+        /// Max sessions to return
+        #[arg(short, long, default_value_t = 8)]
+        limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show indexed agent & bot session statistics
+    Stats {
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 fn normalize_kind(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "command" | "cmd" | "runbook" => Ok("command"),
@@ -464,6 +515,68 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             workspace,
             json: as_json,
         } => {
+            if workspace && path.is_none() {
+                let cfg = crate::config::load_daemon_config().ok().flatten();
+                let mut ws_roots: Vec<std::path::PathBuf> = Vec::new();
+                let mut single_repos: Vec<std::path::PathBuf> = Vec::new();
+                if let Some(code_cfg) = cfg.and_then(|c| c.code) {
+                    if let Some(r) = code_cfg.workspace_root {
+                        ws_roots.push(crate::config::expand_user_path(&r));
+                    }
+                    for r in code_cfg.workspace_roots {
+                        let p = crate::config::expand_user_path(&r);
+                        if !ws_roots.contains(&p) {
+                            ws_roots.push(p);
+                        }
+                    }
+                    for r in code_cfg.repos {
+                        single_repos.push(crate::config::expand_user_path(&r));
+                    }
+                }
+                if ws_roots.is_empty() && single_repos.is_empty() {
+                    bail!("path is required (or configure [code].workspace_root / workspace_roots / repos via `memento onboard --projects-root <PATH>`)");
+                }
+                for ws in ws_roots {
+                    let canonical = ws.canonicalize().unwrap_or(ws);
+                    let payload = json!({ "path": canonical.display().to_string() });
+                    let raw = client::post("/code/index-workspace", &payload.to_string()).await?;
+                    if as_json {
+                        println!("{raw}");
+                    } else {
+                        let val: Value = serde_json::from_str(&raw)?;
+                        println!(
+                            "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                            val["root"].as_str().unwrap_or(""),
+                            val["repos_indexed"].as_u64().unwrap_or(0),
+                            val["repos_scanned"].as_u64().unwrap_or(0),
+                            val["files_scanned"].as_u64().unwrap_or(0),
+                            val["files_updated"].as_u64().unwrap_or(0),
+                            val["files_unchanged"].as_u64().unwrap_or(0),
+                            val["files_deleted"].as_u64().unwrap_or(0),
+                            val["total_symbols"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+                for single in single_repos {
+                    let canonical = single.canonicalize().unwrap_or(single);
+                    let payload =
+                        json!({ "path": canonical.display().to_string(), "repo": Value::Null });
+                    let raw = client::post("/code/index", &payload.to_string()).await?;
+                    if as_json {
+                        println!("{raw}");
+                    } else {
+                        let val: Value = serde_json::from_str(&raw)?;
+                        println!(
+                            "Indexed repo `{}` ({}): {} files -> {} symbols",
+                            val["repo"].as_str().unwrap_or(""),
+                            val["root"].as_str().unwrap_or(""),
+                            val["files_scanned"].as_u64().unwrap_or(0),
+                            val["total_symbols"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let resolved_path = match path {
                 Some(p) => crate::config::expand_user_path(&p),
                 None => {
@@ -642,6 +755,159 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     r["symbol_count"].as_u64().unwrap_or(0),
                     r["root"].as_str().unwrap_or(""),
                 );
+            }
+            Ok(())
+        }
+    }
+}
+
+pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
+    match cmd {
+        SessionsSubcommand::Index {
+            sources,
+            projects_roots,
+            vault_roots,
+            json: as_json,
+        } => {
+            let cfg = crate::config::load_daemon_config().ok().flatten();
+            let mut proj_paths: Vec<String> = projects_roots
+                .into_iter()
+                .map(|p| crate::config::expand_user_path(&p).display().to_string())
+                .collect();
+            let mut v_paths: Vec<String> = vault_roots
+                .into_iter()
+                .map(|p| crate::config::expand_user_path(&p).display().to_string())
+                .collect();
+            let mut srcs = sources;
+
+            if let Some(c) = cfg {
+                if let Some(code_cfg) = c.code {
+                    if let Some(r) = code_cfg.workspace_root {
+                        proj_paths.push(crate::config::expand_user_path(&r).display().to_string());
+                    }
+                    for r in code_cfg.workspace_roots {
+                        proj_paths.push(crate::config::expand_user_path(&r).display().to_string());
+                    }
+                    for r in code_cfg.repos {
+                        if let Some(parent) = crate::config::expand_user_path(&r).parent() {
+                            proj_paths.push(parent.display().to_string());
+                        }
+                    }
+                }
+                if let Some(v_cfg) = c.vault {
+                    v_paths.push(
+                        crate::config::expand_user_path(&v_cfg.root)
+                            .display()
+                            .to_string(),
+                    );
+                    for r in v_cfg.roots {
+                        v_paths.push(crate::config::expand_user_path(&r).display().to_string());
+                    }
+                }
+                if srcs.is_empty() {
+                    if let Some(s_cfg) = c.sessions {
+                        srcs = s_cfg.sources;
+                    }
+                }
+            }
+
+            let payload = json!({
+                "project_roots": proj_paths,
+                "vault_roots": v_paths,
+                "sources": srcs,
+            });
+            let raw = client::post("/sessions/index", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            println!(
+                "Indexed sessions: scanned {} sources ({} updated, {} unchanged) -> {} new/refreshed, {} total sessions",
+                val["sources_scanned"].as_u64().unwrap_or(0),
+                val["sources_updated"].as_u64().unwrap_or(0),
+                val["sources_unchanged"].as_u64().unwrap_or(0),
+                val["sessions_indexed"].as_u64().unwrap_or(0),
+                val["total_sessions"].as_u64().unwrap_or(0),
+            );
+            if let Some(map) = val.get("by_agent").and_then(Value::as_object) {
+                for (k, v) in map {
+                    println!("  {:14} {}", k, v.as_u64().unwrap_or(0));
+                }
+            }
+            Ok(())
+        }
+        SessionsSubcommand::Search {
+            query,
+            repo,
+            agent,
+            file,
+            after,
+            before,
+            limit,
+            json: as_json,
+        } => {
+            let payload = json!({
+                "query": query,
+                "repo": repo,
+                "agent": agent,
+                "file": file,
+                "after": after,
+                "before": before,
+                "limit": limit,
+            });
+            let raw = client::post("/sessions/search", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            let took = val["took_ms"].as_f64().unwrap_or(0.0);
+            let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            println!("Agent & Bot Sessions ({}, {:.2} ms):", hits.len(), took);
+            for (idx, hit) in hits.iter().enumerate() {
+                let cp = hit["checkpoint_id"]
+                    .as_str()
+                    .map(|c| format!(" [entire:{c}]"))
+                    .unwrap_or_default();
+                let date = hit["timestamp_iso"]
+                    .as_str()
+                    .and_then(|s| s.get(..10))
+                    .unwrap_or("");
+                println!(
+                    "  {}. [{}|{}] {} ({}){} score={:.2}",
+                    idx + 1,
+                    hit["agent"].as_str().unwrap_or(""),
+                    hit["repo"].as_str().unwrap_or(""),
+                    hit["title"].as_str().unwrap_or(""),
+                    date,
+                    cp,
+                    hit["score"].as_f64().unwrap_or(0.0),
+                );
+                println!("     {}", hit["summary"].as_str().unwrap_or(""));
+                if let Some(files) = hit["files_touched"].as_array().filter(|a| !a.is_empty()) {
+                    let list: Vec<&str> = files.iter().take(5).filter_map(Value::as_str).collect();
+                    println!("     files: {}", list.join(", "));
+                }
+            }
+            Ok(())
+        }
+        SessionsSubcommand::Stats { json: as_json } => {
+            let raw = client::get("/sessions/stats").await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            println!(
+                "Indexed Sessions: {} total across {} tracked sources",
+                val["total_sessions"].as_u64().unwrap_or(0),
+                val["tracked_sources"].as_u64().unwrap_or(0),
+            );
+            if let Some(map) = val.get("by_agent").and_then(Value::as_object) {
+                for (k, v) in map {
+                    println!("  {:14} {}", k, v.as_u64().unwrap_or(0));
+                }
             }
             Ok(())
         }

@@ -217,6 +217,8 @@ pub struct PreflightResponse {
     pub commands: Vec<OpsHitDto>,
     pub decisions: Vec<OpsHitDto>,
     pub env_and_prefs: Vec<OpsHitDto>,
+    #[serde(default)]
+    pub recent_sessions: Vec<SessionHitDto>,
     pub vault_notes: Vec<PreflightVaultNoteDto>,
     pub prompt_block: String,
 }
@@ -378,4 +380,45 @@ pub struct ToolCacheEntryDto {
 pub struct ToolCacheResponse {
     pub hit: bool,
     pub entry: Option<ToolCacheEntryDto>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchSessionsToolRequest {
+    /// Natural-language query, topic, error, or Entire checkpoint ID to locate across past agent/bot sessions.
+    pub query: String,
+    /// Optional repository/project filter (e.g., "memento", "aginus", "PNAD", "vault").
+    pub repo: Option<String>,
+    /// Optional agent runtime filter (t3, aginus, entire, claude, codex, droid, pi, openclaw, antigravity).
+    pub agent: Option<String>,
+    /// Optional touched file path filter (e.g., "vault_search/mod.rs").
+    pub file: Option<String>,
+    /// Inclusive UTC start date `YYYY-MM-DD`.
+    pub after: Option<String>,
+    /// Inclusive UTC end date `YYYY-MM-DD`.
+    pub before: Option<String>,
+    /// Maximum sessions to return (1-25, default 6).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHitDto {
+    pub id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub repo: String,
+    pub title: String,
+    pub summary: String,
+    pub source_path: String,
+    pub checkpoint_id: Option<String>,
+    pub branch: Option<String>,
+    pub files_touched: Vec<String>,
+    pub timestamp_iso: String,
+    pub turn_count: usize,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchSessionsResponse {
+    pub hits: Vec<SessionHitDto>,
+    pub took_ms: f64,
 }

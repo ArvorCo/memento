@@ -21,6 +21,10 @@ use libmemento::ops_memory::{
     DiagnoseResult, OpsHit, OpsKind, OpsRecord, OpsSearchRequest, OpsStats, OpsStore,
     RememberInput, ToolCacheEntry,
 };
+use libmemento::session_memory::{
+    SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionSearchRequest, SessionStats,
+    SessionStore,
+};
 use serde::{Deserialize, Serialize};
 
 use super::hybrid::Hybrid;
@@ -30,15 +34,18 @@ use crate::manager::MementoManager;
 pub struct OpsLayer {
     pub ops: Arc<OpsStore>,
     pub code: Arc<CodeStore>,
+    pub sessions: Arc<SessionStore>,
 }
 
 impl OpsLayer {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let ops = OpsStore::open_or_create(&data_dir.join("ops"))?;
         let code = CodeStore::open_or_create(&data_dir.join("code"))?;
+        let sessions = SessionStore::open_or_create(&data_dir.join("sessions"))?;
         Ok(Self {
             ops: Arc::new(ops),
             code: Arc::new(code),
+            sessions: Arc::new(sessions),
         })
     }
 }
@@ -356,6 +363,8 @@ pub struct PreflightResponse {
     pub commands: Vec<OpsHit>,
     pub decisions: Vec<OpsHit>,
     pub env_and_prefs: Vec<OpsHit>,
+    #[serde(default)]
+    pub recent_sessions: Vec<SessionHit>,
     pub vault_notes: Vec<PreflightVaultNote>,
     pub prompt_block: String,
 }
@@ -386,13 +395,17 @@ pub async fn preflight_post(
     let ops_for_search = Arc::clone(&layer.ops);
     let ops_for_pinned = Arc::clone(&layer.ops);
     let code_store = Arc::clone(&layer.code);
+    let session_store = Arc::clone(&layer.sessions);
     let repo_search = req.repo.clone();
     let repo_pinned = req.repo.clone();
     let repo_code = req.repo.clone();
+    let repo_sess = req.repo.clone();
     let task_ops = task.clone();
     let task_code = task.clone();
+    let task_sess = task.clone();
     let sem_ops = semantic_pairs.clone();
     let sem_code = semantic_pairs.clone();
+    let sem_sess = semantic_pairs.clone();
     let include_code = req.include_code;
     let include_vault = req.include_vault;
 
@@ -426,6 +439,18 @@ pub async fn preflight_post(
         code_store.search(&task_code, repo_code.as_deref(), None, false, &sem_code, 8)
     });
 
+    let sess_fut = tokio::task::spawn_blocking(move || {
+        session_store.search(
+            &SessionSearchRequest {
+                query: task_sess,
+                repo: repo_sess,
+                limit: 3,
+                ..Default::default()
+            },
+            &sem_sess,
+        )
+    });
+
     let vault_fut = async {
         if !include_vault {
             return Vec::new();
@@ -446,14 +471,15 @@ pub async fn preflight_post(
         }
     };
 
-    let (ops_res, pinned_res, code_res, vault_candidates) =
-        tokio::join!(ops_search_fut, pinned_fut, code_fut, vault_fut);
+    let (ops_res, pinned_res, code_res, sess_res, vault_candidates) =
+        tokio::join!(ops_search_fut, pinned_fut, code_fut, sess_fut, vault_fut);
 
     let mut all_ops = ops_res
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
     let pinned_records = pinned_res.ok().and_then(|r| r.ok()).unwrap_or_default();
     let code_candidates = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let session_candidates = sess_res.ok().and_then(|r| r.ok()).unwrap_or_default();
 
     // Merge pinned records without duplicating already-retrieved ops hits
     let mut seen_ids: HashSet<String> = all_ops.iter().map(|h| h.record.id.clone()).collect();
@@ -494,6 +520,7 @@ pub async fn preflight_post(
         command_cands,
         decision_cands,
         env_pref_cands,
+        session_candidates,
         vault_candidates,
         started.elapsed().as_secs_f64() * 1000.0,
     );
@@ -513,6 +540,7 @@ fn pack_preflight(
     command_cands: Vec<OpsHit>,
     decision_cands: Vec<OpsHit>,
     env_pref_cands: Vec<OpsHit>,
+    session_candidates: Vec<SessionHit>,
     vault_candidates: Vec<PreflightVaultNote>,
     took_ms: f64,
 ) -> PreflightResponse {
@@ -530,6 +558,7 @@ fn pack_preflight(
     let mut commands = Vec::new();
     let mut decisions = Vec::new();
     let mut env_and_prefs = Vec::new();
+    let mut recent_sessions = Vec::new();
     let mut vault_notes = Vec::new();
 
     // Helper: try adding a formatted line while respecting strict token_budget
@@ -699,6 +728,28 @@ fn pack_preflight(
         prompt.push_str(&sec);
     }
 
+    // Priority 6.5: Relevant Past Agent & Bot Sessions
+    {
+        let mut sec = String::new();
+        for sess in session_candidates.into_iter().take(2) {
+            let line = format!(
+                "- [session:{}:{}] {} ({}): {}",
+                sess.agent,
+                sess.repo,
+                compact_line(&sess.title, 100),
+                sess.timestamp_iso.get(..10).unwrap_or(&sess.timestamp_iso),
+                compact_line(&sess.summary, 180)
+            );
+            if try_push(&mut sec, &line) {
+                recent_sessions.push(sess);
+            }
+        }
+        if !sec.is_empty() {
+            prompt.push_str("\n### Relevant Agent Sessions\n");
+            prompt.push_str(&sec);
+        }
+    }
+
     // Priority 7: Vault Notes (only if remaining budget allows)
     {
         let mut sec = String::new();
@@ -733,6 +784,7 @@ fn pack_preflight(
         commands,
         decisions,
         env_and_prefs,
+        recent_sessions,
         vault_notes,
         prompt_block: prompt,
     }
@@ -898,6 +950,64 @@ pub async fn code_repos_get(
         .map_err(internal_err)
 }
 
+// ---------------------------------------------------------------------------
+// Agent & Bot Session Memory Endpoints: /sessions/index, /sessions/search, /sessions/stats
+// ---------------------------------------------------------------------------
+
+pub async fn sessions_index_post(
+    layer: Option<Extension<OpsLayer>>,
+    Json(cfg): Json<SessionDiscoverConfig>,
+) -> Result<Json<SessionIndexStats>, (StatusCode, String)> {
+    let layer = require_layer(layer)?;
+    let sessions = Arc::clone(&layer.sessions);
+    tokio::task::spawn_blocking(move || sessions.index_all(&cfg))
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map(Json)
+        .map_err(internal_err)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionSearchResponse {
+    pub hits: Vec<SessionHit>,
+    pub took_ms: f64,
+}
+
+pub async fn sessions_search_post(
+    State(mgr): State<Arc<MementoManager>>,
+    layer: Option<Extension<OpsLayer>>,
+    Json(req): Json<SessionSearchRequest>,
+) -> Result<Json<SessionSearchResponse>, (StatusCode, String)> {
+    let started = Instant::now();
+    let layer = require_layer(layer)?;
+    let semantic_terms = if req.query.trim().is_empty() {
+        Vec::new()
+    } else {
+        mgr.semantic_expansion_terms(&req.query, 8).await
+    };
+    let sessions = Arc::clone(&layer.sessions);
+    let hits = tokio::task::spawn_blocking(move || sessions.search(&req, &semantic_terms))
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map_err(internal_err)?;
+    Ok(Json(SessionSearchResponse {
+        hits,
+        took_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+pub async fn sessions_stats_get(
+    layer: Option<Extension<OpsLayer>>,
+) -> Result<Json<SessionStats>, (StatusCode, String)> {
+    let layer = require_layer(layer)?;
+    let sessions = Arc::clone(&layer.sessions);
+    tokio::task::spawn_blocking(move || sessions.stats())
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map(Json)
+        .map_err(internal_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +1075,7 @@ mod tests {
                 "Run tests",
                 "Use rustup toolchain",
             )],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             notes,

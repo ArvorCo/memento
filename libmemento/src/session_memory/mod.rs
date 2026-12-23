@@ -1,0 +1,1341 @@
+//! Zero-RAM mmap Tantivy Session Memory (`~/.memento/sessions/`).
+//!
+//! Indexes agent & bot session traces directly from their native locations
+//! (T3 Code, Aginus, Entire commit-linked checkpoints, Claude Code, Codex,
+//! Factory Droid, OpenClaw) without ever copying raw transcripts into the Vault.
+
+pub mod parsers;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use tantivy::collector::TopDocs;
+use tantivy::index::IndexSettings;
+use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, TermQuery};
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value,
+    FAST, STORED, STRING,
+};
+use tantivy::store::{Compressor, ZstdCompressor};
+use tantivy::tokenizer::{
+    AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+};
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+pub use parsers::{SessionDiscoverConfig, SessionRecord};
+
+const TOKENIZER_NAME: &str = "session_folded";
+const META_FILENAME: &str = "session_meta.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedSessionMeta {
+    /// source key (file path, sqlite path, or entire repo path) -> stamp (`mtime:size` or git ref sha)
+    fingerprints: HashMap<String, String>,
+    /// source key -> count of indexed sessions
+    source_counts: HashMap<String, usize>,
+    /// agent -> total indexed sessions
+    by_agent: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct SessionIndexStats {
+    pub sources_scanned: usize,
+    pub sources_updated: usize,
+    pub sources_unchanged: usize,
+    pub sessions_indexed: usize,
+    pub total_sessions: usize,
+    pub by_agent: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Inclusive UTC date `YYYY-MM-DD`
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Inclusive UTC date `YYYY-MM-DD`
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default = "default_session_limit")]
+    pub limit: usize,
+}
+
+fn default_session_limit() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHit {
+    pub id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub repo: String,
+    pub title: String,
+    pub summary: String,
+    pub source_path: String,
+    pub checkpoint_id: Option<String>,
+    pub branch: Option<String>,
+    pub files_touched: Vec<String>,
+    pub timestamp: i64,
+    pub timestamp_iso: String,
+    pub turn_count: usize,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub total_sessions: usize,
+    pub tracked_sources: usize,
+    pub by_agent: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionFields {
+    id: Field,
+    source_key: Field,
+    agent_ci: Field,
+    repo_ci: Field,
+    timestamp: Field,
+    payload: Field,
+    title_text: Field,
+    body_text: Field,
+    files_text: Field,
+    checkpoint_exact: Field,
+}
+
+fn build_schema() -> (Schema, SessionFields) {
+    let mut b = Schema::builder();
+    let idx = TextFieldIndexing::default()
+        .set_tokenizer(TOKENIZER_NAME)
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let text = TextOptions::default().set_indexing_options(idx);
+
+    let id = b.add_text_field("id", STRING | STORED);
+    let source_key = b.add_text_field("source_key", STRING);
+    let agent_ci = b.add_text_field("agent_ci", STRING | FAST);
+    let repo_ci = b.add_text_field("repo_ci", STRING | FAST);
+    let timestamp = b.add_i64_field("timestamp", FAST | STORED);
+    let payload = b.add_text_field("payload", STORED);
+    let title_text = b.add_text_field("title_text", text.clone());
+    let body_text = b.add_text_field("body_text", text.clone());
+    let files_text = b.add_text_field("files_text", text);
+    let checkpoint_exact = b.add_text_field("checkpoint_exact", STRING);
+
+    let schema = b.build();
+    let fields = SessionFields {
+        id,
+        source_key,
+        agent_ci,
+        repo_ci,
+        timestamp,
+        payload,
+        title_text,
+        body_text,
+        files_text,
+        checkpoint_exact,
+    };
+    (schema, fields)
+}
+
+fn fields_from_schema(schema: &Schema) -> Result<SessionFields> {
+    let f = |n: &str| {
+        schema
+            .get_field(n)
+            .with_context(|| format!("session schema missing field `{n}`"))
+    };
+    Ok(SessionFields {
+        id: f("id")?,
+        source_key: f("source_key")?,
+        agent_ci: f("agent_ci")?,
+        repo_ci: f("repo_ci")?,
+        timestamp: f("timestamp")?,
+        payload: f("payload")?,
+        title_text: f("title_text")?,
+        body_text: f("body_text")?,
+        files_text: f("files_text")?,
+        checkpoint_exact: f("checkpoint_exact")?,
+    })
+}
+
+fn register_tokenizer(index: &Index) {
+    let analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(64))
+        .filter(LowerCaser)
+        .filter(AsciiFoldingFilter)
+        .build();
+    index.tokenizers().register(TOKENIZER_NAME, analyzer);
+}
+
+struct SessionStoreInner {
+    meta: PersistedSessionMeta,
+    index: Index,
+    reader: IndexReader,
+    fields: SessionFields,
+}
+
+pub struct SessionStore {
+    dir: PathBuf,
+    inner: Mutex<SessionStoreInner>,
+}
+
+impl SessionStore {
+    pub fn open_or_create(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let meta_path = dir.join(META_FILENAME);
+        let mut meta: PersistedSessionMeta = if meta_path.is_file() {
+            serde_json::from_slice(&fs::read(&meta_path)?).unwrap_or_default()
+        } else {
+            PersistedSessionMeta::default()
+        };
+
+        let index_dir = dir.join("tantivy");
+        let (index, fields) = if index_dir.join("meta.json").is_file() {
+            match Index::open_in_dir(&index_dir).ok().and_then(|idx| {
+                let f = fields_from_schema(&idx.schema()).ok()?;
+                Some((idx, f))
+            }) {
+                Some((idx, f)) => {
+                    register_tokenizer(&idx);
+                    (idx, f)
+                }
+                None => {
+                    let _ = fs::remove_dir_all(&index_dir);
+                    meta = PersistedSessionMeta::default();
+                    create_fresh_index(&index_dir)?
+                }
+            }
+        } else {
+            meta = PersistedSessionMeta::default();
+            create_fresh_index(&index_dir)?
+        };
+
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            inner: Mutex::new(SessionStoreInner {
+                meta,
+                index,
+                reader,
+                fields,
+            }),
+        })
+    }
+
+    pub fn stats(&self) -> Result<SessionStats> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+        let total_sessions: usize = guard.meta.source_counts.values().sum();
+        Ok(SessionStats {
+            total_sessions,
+            tracked_sources: guard.meta.fingerprints.len(),
+            by_agent: guard.meta.by_agent.clone(),
+        })
+    }
+
+    /// Incrementally index all discovered agent & bot sessions on this machine
+    /// (T3 Code, Aginus, Entire, Claude Code, Codex, Droid, OpenClaw) in ONE batched Tantivy commit.
+    pub fn index_all(&self, cfg: &SessionDiscoverConfig) -> Result<SessionIndexStats> {
+        let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        else {
+            return Ok(SessionIndexStats::default());
+        };
+        let known_repos = collect_known_repos(&cfg.project_roots);
+
+        let prev_fp = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+            guard.meta.fingerprints.clone()
+        };
+
+        enum PendingJob {
+            T3Sqlite {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            AginusSqlite {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            EntireRepo {
+                key: String,
+                repo: String,
+                root: PathBuf,
+                stamp: String,
+            },
+            ClaudeJsonl {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            CodexJsonl {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            DroidJsonl {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            OpenClawMd {
+                key: String,
+                agent: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            OpenClawSqlite {
+                key: String,
+                agent: String,
+                path: PathBuf,
+                stamp: String,
+            },
+            HermesSqlite {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
+        }
+
+        let mut jobs: Vec<PendingJob> = Vec::new();
+        let mut sources_scanned = 0usize;
+        let mut sources_unchanged = 0usize;
+
+        // 0. Hermes (`~/.hermes/state.db`)
+        if cfg.allows("hermes") {
+            let hermes_db = home.join(".hermes/state.db");
+            if let Ok(m) = fs::metadata(&hermes_db) {
+                sources_scanned += 1;
+                let key = format!("hermes::{}", hermes_db.display());
+                let wal_stamp = fs::metadata(home.join(".hermes/state.db-wal"))
+                    .ok()
+                    .map(|wm| parsers::file_stamp(&wm))
+                    .unwrap_or_default();
+                let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                    sources_unchanged += 1;
+                } else {
+                    jobs.push(PendingJob::HermesSqlite {
+                        key,
+                        path: hermes_db,
+                        stamp,
+                    });
+                }
+            }
+        }
+
+        // 1. T3 Code (`~/.t3/userdata/statev2.sqlite`)
+        if cfg.allows("t3") {
+            let t3_db = home.join(".t3/userdata/statev2.sqlite");
+            if let Ok(m) = fs::metadata(&t3_db) {
+                sources_scanned += 1;
+                let key = format!("t3::{}", t3_db.display());
+                // Include WAL mtime if present so live updates are caught immediately!
+                let wal_stamp = fs::metadata(home.join(".t3/userdata/statev2.sqlite-wal"))
+                    .ok()
+                    .map(|wm| parsers::file_stamp(&wm))
+                    .unwrap_or_default();
+                let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                    sources_unchanged += 1;
+                } else {
+                    jobs.push(PendingJob::T3Sqlite {
+                        key,
+                        path: t3_db,
+                        stamp,
+                    });
+                }
+            }
+        }
+
+        // 2. Aginus native bots (`~/Aginus/*/sessions.sqlite`, `~/.agnus/bots/*/sessions.sqlite`, + configured vault_roots)
+        if cfg.allows("aginus") {
+            let mut aginus_roots = vec![home.join("Aginus"), home.join(".agnus/bots")];
+            aginus_roots.extend(cfg.vault_roots.iter().cloned());
+            let mut seen_dbs = HashSet::new();
+            for root in aginus_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                for entry in walkdir::WalkDir::new(&root)
+                    .max_depth(3)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    if entry.file_name().to_str() != Some("sessions.sqlite") {
+                        continue;
+                    }
+                    let Ok(canon) = entry.path().canonicalize() else {
+                        continue;
+                    };
+                    if !seen_dbs.insert(canon.clone()) {
+                        continue;
+                    }
+                    let Ok(m) = entry.metadata() else { continue };
+                    sources_scanned += 1;
+                    let key = format!("aginus::{}", canon.display());
+                    let wal_path = PathBuf::from(format!("{}-wal", canon.display()));
+                    let wal_stamp = fs::metadata(&wal_path)
+                        .ok()
+                        .map(|wm| parsers::file_stamp(&wm))
+                        .unwrap_or_default();
+                    let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::AginusSqlite {
+                            key,
+                            path: canon,
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Entire commit-linked checkpoints across all project repos
+        if cfg.allows("entire") {
+            let mut seen_repos = HashSet::new();
+            for root in &cfg.project_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(root) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() || !p.join(".git").exists() {
+                        continue;
+                    }
+                    let ref_path = p.join(".git/refs/heads/entire/checkpoints/v1");
+                    let has_entire = ref_path.is_file() || p.join(".entire").is_dir();
+                    if !has_entire {
+                        continue;
+                    }
+                    let Ok(canon) = p.canonicalize() else {
+                        continue;
+                    };
+                    if !seen_repos.insert(canon.clone()) {
+                        continue;
+                    }
+                    let Some(repo_name) = canon
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let stamp = fs::read_to_string(&ref_path)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .or_else(|| {
+                            std::process::Command::new("git")
+                                .args([
+                                    "-C",
+                                    &canon.display().to_string(),
+                                    "rev-parse",
+                                    "--verify",
+                                    "entire/checkpoints/v1",
+                                ])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        });
+                    let Some(stamp) = stamp.filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    sources_scanned += 1;
+                    let key = format!("entire::{}", canon.display());
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::EntireRepo {
+                            key,
+                            repo: repo_name,
+                            root: canon,
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Claude Code CLI + Claude Desktop GUI (`~/.claude/projects`, `~/Library/Application Support/Claude/...`)
+        if cfg.allows("claude") {
+            let claude_roots = [
+                home.join(".claude/projects"),
+                home.join("Library/Application Support/Claude/claude-code-sessions"),
+                home.join("Library/Application Support/Claude/local-agent-mode-sessions"),
+            ];
+            for claude_root in claude_roots {
+                if !claude_root.is_dir() {
+                    continue;
+                }
+                for entry in walkdir::WalkDir::new(&claude_root)
+                    .max_depth(4)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Ok(m) = entry.metadata() else { continue };
+                    if m.len() < 200 {
+                        continue;
+                    }
+                    sources_scanned += 1;
+                    let key = format!("claude::{}", p.display());
+                    let stamp = parsers::file_stamp(&m);
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::ClaudeJsonl {
+                            key,
+                            path: p.to_path_buf(),
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Codex CLI & GUI (`~/.codex/sessions`, `~/.codex/archived_sessions`)
+        if cfg.allows("codex") {
+            let codex_roots = [
+                home.join(".codex/sessions"),
+                home.join(".codex/archived_sessions"),
+            ];
+            for codex_root in codex_roots {
+                if !codex_root.is_dir() {
+                    continue;
+                }
+                for entry in walkdir::WalkDir::new(&codex_root)
+                    .max_depth(5)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Ok(m) = entry.metadata() else { continue };
+                    if m.len() < 200 {
+                        continue;
+                    }
+                    sources_scanned += 1;
+                    let key = format!("codex::{}", p.display());
+                    let stamp = parsers::file_stamp(&m);
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::CodexJsonl {
+                            key,
+                            path: p.to_path_buf(),
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 6. Factory Droid + Pi (`~/.factory/sessions`, `~/.pi/agent/sessions`)
+        if cfg.allows("droid") || cfg.allows("pi") {
+            let extra_jsonl_roots = [
+                ("droid", home.join(".factory/sessions")),
+                ("pi", home.join(".pi/agent/sessions")),
+            ];
+            for (tag, dir_root) in extra_jsonl_roots {
+                if !cfg.allows(tag) || !dir_root.is_dir() {
+                    continue;
+                }
+                for entry in walkdir::WalkDir::new(&dir_root)
+                    .max_depth(4)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let Ok(m) = entry.metadata() else { continue };
+                    if m.len() < 150 {
+                        continue;
+                    }
+                    sources_scanned += 1;
+                    let key = format!("{tag}::{}", p.display());
+                    let stamp = parsers::file_stamp(&m);
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::DroidJsonl {
+                            key,
+                            path: p.to_path_buf(),
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 7. OpenClaw agents (`~/.openclaw/agents/<agent>/qmd/sessions/*.md` & `*/sessions/*.jsonl`)
+        //    + Antigravity standalone brain sessions (`~/.gemini/antigravity/brain/*/*.md`)
+        if cfg.allows("openclaw") {
+            let oc_root = home.join(".openclaw/agents");
+            if oc_root.is_dir() {
+                if let Ok(agents) = fs::read_dir(&oc_root) {
+                    for agent_dir in agents.flatten() {
+                        let Some(agent_name) = agent_dir.file_name().to_str().map(str::to_owned)
+                        else {
+                            continue;
+                        };
+                        let oc_db = agent_dir.path().join("agent/openclaw-agent.sqlite");
+                        if let Ok(m) = fs::metadata(&oc_db) {
+                            sources_scanned += 1;
+                            let key = format!("openclaw::{}", oc_db.display());
+                            let wal_path = PathBuf::from(format!("{}-wal", oc_db.display()));
+                            let wal_stamp = fs::metadata(&wal_path)
+                                .ok()
+                                .map(|wm| parsers::file_stamp(&wm))
+                                .unwrap_or_default();
+                            let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                            if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                                sources_unchanged += 1;
+                            } else {
+                                jobs.push(PendingJob::OpenClawSqlite {
+                                    key,
+                                    agent: agent_name.clone(),
+                                    path: oc_db,
+                                    stamp,
+                                });
+                            }
+                        }
+                        for sub in ["qmd/sessions", "sessions"] {
+                            let sess_dir = agent_dir.path().join(sub);
+                            if !sess_dir.is_dir() {
+                                continue;
+                            }
+                            for entry in walkdir::WalkDir::new(&sess_dir)
+                                .max_depth(2)
+                                .into_iter()
+                                .flatten()
+                            {
+                                if !entry.file_type().is_file() {
+                                    continue;
+                                }
+                                let p = entry.path();
+                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                if ext != "md" && ext != "jsonl" {
+                                    continue;
+                                }
+                                let Ok(m) = entry.metadata() else { continue };
+                                if m.len() < 80 {
+                                    continue;
+                                }
+                                sources_scanned += 1;
+                                let key = format!("openclaw::{}", p.display());
+                                let stamp = parsers::file_stamp(&m);
+                                if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                                    sources_unchanged += 1;
+                                } else if ext == "md" {
+                                    jobs.push(PendingJob::OpenClawMd {
+                                        key,
+                                        agent: agent_name.clone(),
+                                        path: p.to_path_buf(),
+                                        stamp,
+                                    });
+                                } else {
+                                    jobs.push(PendingJob::DroidJsonl {
+                                        key,
+                                        path: p.to_path_buf(),
+                                        stamp,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cfg.allows("antigravity") {
+            let ag_root = home.join(".gemini/antigravity/brain");
+            if ag_root.is_dir() {
+                for entry in walkdir::WalkDir::new(&ag_root)
+                    .max_depth(2)
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("md") {
+                        continue;
+                    }
+                    let Ok(m) = entry.metadata() else { continue };
+                    if m.len() < 120 {
+                        continue;
+                    }
+                    sources_scanned += 1;
+                    let key = format!("antigravity::{}", p.display());
+                    let stamp = parsers::file_stamp(&m);
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::OpenClawMd {
+                            key,
+                            agent: "antigravity".to_owned(),
+                            path: p.to_path_buf(),
+                            stamp,
+                        });
+                    }
+                }
+            }
+        }
+
+        let sources_updated = jobs.len();
+        if sources_updated == 0 {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+            let total_sessions: usize = guard.meta.source_counts.values().sum();
+            return Ok(SessionIndexStats {
+                sources_scanned,
+                sources_updated: 0,
+                sources_unchanged,
+                sessions_indexed: 0,
+                total_sessions,
+                by_agent: guard.meta.by_agent.clone(),
+            });
+        }
+
+        // Parse jobs in parallel across up to 6 CPU workers (no mutex contention!)
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 6))
+            .unwrap_or(2)
+            .min(jobs.len().max(1));
+        let chunk_size = jobs.len().div_ceil(worker_count);
+
+        type ParsedJob = (String, String, Vec<SessionRecord>);
+        let parsed_batches: Vec<Vec<ParsedJob>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in jobs.chunks(chunk_size) {
+                let repos_ref = &known_repos;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for job in chunk {
+                        match job {
+                            PendingJob::T3Sqlite { key, path, stamp } => {
+                                let recs =
+                                    parsers::parse_t3_sqlite(path, repos_ref).unwrap_or_default();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::AginusSqlite { key, path, stamp } => {
+                                let recs = parsers::parse_aginus_sqlite(path).unwrap_or_default();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::EntireRepo {
+                                key,
+                                repo,
+                                root,
+                                stamp,
+                            } => {
+                                let recs =
+                                    parsers::parse_entire_repo(repo, root).unwrap_or_default();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::ClaudeJsonl { key, path, stamp } => {
+                                let recs = parsers::parse_claude_jsonl(path, repos_ref)
+                                    .ok()
+                                    .flatten()
+                                    .into_iter()
+                                    .collect();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::CodexJsonl { key, path, stamp } => {
+                                let recs = parsers::parse_codex_jsonl(path, repos_ref)
+                                    .ok()
+                                    .flatten()
+                                    .into_iter()
+                                    .collect();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::DroidJsonl { key, path, stamp } => {
+                                let recs = parsers::parse_droid_jsonl(path, repos_ref)
+                                    .ok()
+                                    .flatten()
+                                    .into_iter()
+                                    .collect();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::OpenClawMd {
+                                key,
+                                agent,
+                                path,
+                                stamp,
+                            } => {
+                                let recs = parsers::parse_openclaw_markdown(path, agent)
+                                    .ok()
+                                    .flatten()
+                                    .into_iter()
+                                    .collect();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::OpenClawSqlite {
+                                key,
+                                agent,
+                                path,
+                                stamp,
+                            } => {
+                                let recs = parsers::parse_openclaw_sqlite(path, agent, repos_ref)
+                                    .unwrap_or_default();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::HermesSqlite { key, path, stamp } => {
+                                let recs = parsers::parse_hermes_sqlite(path, repos_ref)
+                                    .unwrap_or_default();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+        let fields = guard.fields;
+        let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 32_000_000)?;
+        let mut sessions_indexed = 0usize;
+
+        for batch in parsed_batches {
+            for (key, stamp, recs) in batch {
+                writer.delete_term(Term::from_field_text(fields.source_key, &key));
+                let count = recs.len();
+                for rec in recs {
+                    let agent_bucket = rec.agent.split('/').next().unwrap_or(&rec.agent).to_owned();
+                    writer.add_document(session_to_doc(&rec, &key, fields))?;
+                    sessions_indexed += 1;
+                    *guard.meta.by_agent.entry(agent_bucket).or_default() += 1;
+                }
+                guard.meta.fingerprints.insert(key.clone(), stamp);
+                guard.meta.source_counts.insert(key, count);
+            }
+        }
+
+        writer.commit()?;
+        drop(writer);
+        guard.reader.reload()?;
+        recompute_agent_counts_from_sources(&mut guard.meta);
+        persist_meta(&self.dir, &guard.meta)?;
+
+        let total_sessions: usize = guard.meta.source_counts.values().sum();
+        Ok(SessionIndexStats {
+            sources_scanned,
+            sources_updated,
+            sources_unchanged,
+            sessions_indexed,
+            total_sessions,
+            by_agent: guard.meta.by_agent.clone(),
+        })
+    }
+
+    /// Search agent & bot sessions by natural language, repo, agent, file touched, date range,
+    /// and eigenvector semantic expansion terms.
+    pub fn search(
+        &self,
+        req: &SessionSearchRequest,
+        semantic_terms: &[(String, f64)],
+    ) -> Result<Vec<SessionHit>> {
+        let limit = req.limit.clamp(1, 50);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+        if guard.meta.source_counts.values().sum::<usize>() == 0 {
+            return Ok(Vec::new());
+        }
+
+        let fields = guard.fields;
+        let searcher = guard.reader.searcher();
+        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+
+        if let Some(repo) = req.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            musts.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.repo_ci, &repo.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(agent) = req
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = agent.to_lowercase();
+            musts.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.agent_ci, &norm),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(file) = req.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let file_tokens = tokenize_query(file);
+            for tok in file_tokens {
+                musts.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(fields.files_text, &tok),
+                        IndexRecordOption::WithFreqs,
+                    )),
+                ));
+            }
+        }
+
+        let tokens = tokenize_query(&req.query);
+        let has_query = !tokens.is_empty() || !semantic_terms.is_empty();
+        let base_filters = musts;
+
+        let build_query = |filters: &[(Occur, Box<dyn Query>)],
+                           include_tokens: bool,
+                           include_semantic: bool|
+         -> Box<dyn Query> {
+            let mut clauses: Vec<(Occur, Box<dyn Query>)> = filters
+                .iter()
+                .map(|(occ, q)| (*occ, q.box_clone()))
+                .collect();
+
+            if include_tokens && !tokens.is_empty() {
+                let mut token_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                for tok in &tokens {
+                    token_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(fields.checkpoint_exact, tok),
+                                IndexRecordOption::Basic,
+                            )),
+                            20.0,
+                        )),
+                    ));
+                    token_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            multi_field_session_term(fields, tok, false),
+                            3.0,
+                        )),
+                    ));
+                    if tok.chars().count() >= 5 {
+                        token_shoulds.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                multi_field_session_term(fields, tok, true),
+                                0.45,
+                            )),
+                        ));
+                    }
+                }
+                if !token_shoulds.is_empty() {
+                    clauses.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
+                }
+            }
+
+            if include_semantic && !semantic_terms.is_empty() {
+                let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+                let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                for (sem, w) in semantic_terms.iter().take(6) {
+                    let folded = fold_text(sem);
+                    if *w >= 0.40
+                        && folded.chars().count() >= 3
+                        && !token_set.contains(folded.as_str())
+                    {
+                        let boost = (*w as f32 * 0.30).clamp(0.08, 0.35);
+                        sem_shoulds.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                multi_field_session_term(fields, &folded, false),
+                                boost,
+                            )),
+                        ));
+                    }
+                }
+                if !sem_shoulds.is_empty() {
+                    let occ = if include_tokens && !tokens.is_empty() {
+                        // Never let eigenvector expansion hijack an explicit lexical query;
+                        // use it as a gentle semantic rerank boost on matching sessions.
+                        Occur::Should
+                    } else {
+                        Occur::Must
+                    };
+                    clauses.push((occ, Box::new(BooleanQuery::new(sem_shoulds))));
+                }
+            }
+
+            if clauses.is_empty() {
+                Box::new(AllQuery)
+            } else {
+                Box::new(BooleanQuery::new(clauses))
+            }
+        };
+
+        let after_ts = req.after.as_deref().and_then(|s| parse_date_ts(s, false));
+        let before_ts = req.before.as_deref().and_then(|s| parse_date_ts(s, true));
+
+        let primary_q = build_query(&base_filters, true, true);
+        let mut top = searcher.search(
+            primary_q.as_ref(),
+            &TopDocs::with_limit(limit.saturating_mul(4).max(32)).order_by_score(),
+        )?;
+        // Semantic fallback only when literal/fuzzy query yields zero matches
+        if top.is_empty() && !tokens.is_empty() && !semantic_terms.is_empty() {
+            let fallback_q = build_query(&base_filters, false, true);
+            top = searcher.search(
+                fallback_q.as_ref(),
+                &TopDocs::with_limit(limit.saturating_mul(4).max(32)).order_by_score(),
+            )?;
+        }
+        let max_raw = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
+
+        let mut hits = Vec::new();
+        for (raw, addr) in top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
+                continue;
+            };
+            if after_ts.is_some_and(|a| rec.timestamp < a)
+                || before_ts.is_some_and(|b| rec.timestamp > b)
+            {
+                continue;
+            }
+            let bm25 = if has_query {
+                let rel = (raw as f64 / max_raw).clamp(0.0, 1.0);
+                let abs = (raw as f64 / (raw as f64 + 8.0)).clamp(0.0, 1.0);
+                0.55 * rel + 0.45 * abs
+            } else {
+                0.5
+            };
+            // Boost commit-linked Entire checkpoints slightly for high signal
+            let entire_bonus = if rec.checkpoint_id.is_some() {
+                0.06
+            } else {
+                0.0
+            };
+            let score = (bm25 + entire_bonus).clamp(0.0, 1.0);
+
+            hits.push(SessionHit {
+                id: rec.id,
+                session_id: rec.session_id,
+                agent: rec.agent,
+                repo: rec.repo,
+                title: rec.title,
+                summary: rec.summary,
+                source_path: rec.source_path,
+                checkpoint_id: rec.checkpoint_id,
+                branch: rec.branch,
+                files_touched: rec.files_touched,
+                timestamp: rec.timestamp,
+                timestamp_iso: rec.timestamp_iso,
+                turn_count: rec.turn_count,
+                score,
+            });
+        }
+
+        if has_query {
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.timestamp.cmp(&a.timestamp))
+            });
+        } else {
+            hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        }
+        hits.truncate(limit);
+        Ok(hits)
+    }
+}
+
+fn create_fresh_index(index_dir: &Path) -> Result<(Index, SessionFields)> {
+    fs::create_dir_all(index_dir)?;
+    let (schema, fields) = build_schema();
+    let mut settings = IndexSettings::default();
+    settings.docstore_compression = Compressor::Zstd(ZstdCompressor::default());
+    let index = Index::builder()
+        .schema(schema)
+        .settings(settings)
+        .create_in_dir(index_dir)?;
+    register_tokenizer(&index);
+    Ok((index, fields))
+}
+
+fn session_to_doc(rec: &SessionRecord, source_key: &str, f: SessionFields) -> TantivyDocument {
+    let mut doc = TantivyDocument::new();
+    doc.add_text(f.id, &rec.id);
+    doc.add_text(f.source_key, source_key);
+    // Index both exact agent (`t3/antigravity`) and base agent (`t3`) so `--agent t3` matches!
+    let lower_agent = rec.agent.to_lowercase();
+    doc.add_text(f.agent_ci, &lower_agent);
+    if let Some((base, _)) = lower_agent.split_once('/') {
+        doc.add_text(f.agent_ci, base);
+    }
+    doc.add_text(f.repo_ci, rec.repo.to_lowercase());
+    doc.add_i64(f.timestamp, rec.timestamp);
+    if let Some(cp) = &rec.checkpoint_id {
+        doc.add_text(f.checkpoint_exact, cp.to_lowercase());
+    }
+    doc.add_text(f.title_text, &rec.title);
+    doc.add_text(f.body_text, &rec.transcript);
+    if !rec.files_touched.is_empty() {
+        doc.add_text(f.files_text, &rec.files_touched.join(" "));
+    }
+
+    // Store compact record (without duplicating giant transcript in stored summary payload)
+    let mut compact = rec.clone();
+    compact.transcript = compact.summary.clone();
+    if let Ok(json) = serde_json::to_string(&compact) {
+        doc.add_text(f.payload, json);
+    }
+    doc
+}
+
+fn multi_field_session_term(f: SessionFields, folded: &str, fuzzy: bool) -> Box<dyn Query> {
+    let make = |field: Field, boost: f32| -> Box<dyn Query> {
+        let term = Term::from_field_text(field, folded);
+        let q: Box<dyn Query> = if fuzzy {
+            let dist = if folded.chars().count() >= 9 { 2 } else { 1 };
+            Box::new(FuzzyTermQuery::new(term, dist, true))
+        } else {
+            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
+        };
+        Box::new(BoostQuery::new(q, boost))
+    };
+    Box::new(BooleanQuery::union(vec![
+        make(f.title_text, 8.0),
+        make(f.files_text, 6.0),
+        make(f.body_text, 3.0),
+    ]))
+}
+
+fn collect_known_repos(project_roots: &[PathBuf]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for root in project_roots {
+        if let Some(name) = root.file_name().and_then(|s| s.to_str()) {
+            map.insert(name.to_lowercase(), name.to_owned());
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    if let Some(name) = e.file_name().to_str() {
+                        if !name.starts_with('.') {
+                            map.insert(name.to_lowercase(), name.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn recompute_agent_counts_from_sources(meta: &mut PersistedSessionMeta) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, cnt) in &meta.source_counts {
+        if *cnt == 0 {
+            continue;
+        }
+        let agent = key.split("::").next().unwrap_or("other").to_owned();
+        *counts.entry(agent).or_default() += *cnt;
+    }
+    meta.by_agent = counts;
+}
+
+fn persist_meta(dir: &Path, meta: &PersistedSessionMeta) -> Result<()> {
+    let path = dir.join(META_FILENAME);
+    let tmp = dir.join(".session_meta.json.tmp");
+    fs::write(&tmp, serde_json::to_vec(meta)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn parse_date_ts(raw: &str, end_of_day: bool) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
+    let dt = if end_of_day {
+        d.and_hms_opt(23, 59, 59)?
+    } else {
+        d.and_hms_opt(0, 0, 0)?
+    };
+    Some(dt.and_utc().timestamp())
+}
+
+fn fold_text(text: &str) -> String {
+    text.nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn tokenize_query(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "and", "are", "as", "at", "be", "by", "com", "como", "da", "das", "de", "do",
+        "dos", "e", "em", "for", "from", "how", "in", "is", "it", "na", "no", "o", "of", "on",
+        "or", "os", "para", "por", "que", "se", "the", "to", "um", "uma", "with",
+    ];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in text.split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch)) {
+        let f = fold_text(raw);
+        if f.chars().count() < 2 || STOP.contains(&f.as_str()) {
+            continue;
+        }
+        if seen.insert(f.clone()) {
+            out.push(f);
+        }
+        if out.len() >= 18 {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn indexes_and_searches_sessions_with_repo_agent_and_file_filters() -> Result<()> {
+        let dir = tempdir()?;
+        let store = SessionStore::open_or_create(dir.path())?;
+
+        // Manually write two parsed sessions through Tantivy to test search + filters cleanly
+        {
+            let mut guard = store.inner.lock().unwrap();
+            let f = guard.fields;
+            let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+            let r1 = SessionRecord {
+                id: "t3::thr-1".to_owned(),
+                session_id: "thr-1".to_owned(),
+                agent: "t3/antigravity".to_owned(),
+                repo: "memento".to_owned(),
+                title: "Replace SQLite FTS5 with Tantivy 0.27".to_owned(),
+                summary: "U: Replace FTS5 | A: Implemented Tantivy vault_search".to_owned(),
+                transcript: "Replaced SQLite FTS5 with Tantivy 0.27 mmap Block-Max WAND".to_owned(),
+                source_path: "statev2.sqlite#thread:thr-1".to_owned(),
+                checkpoint_id: None,
+                branch: Some("main".to_owned()),
+                files_touched: vec!["libmemento/src/vault_search/mod.rs".to_owned()],
+                timestamp: 1_798_000_000,
+                timestamp_iso: "2026-12-23T00:00:00Z".to_owned(),
+                turn_count: 6,
+                redacted: false,
+            };
+            let r2 = SessionRecord {
+                id: "entire::PNAD::abc123".to_owned(),
+                session_id: "sess-pnad".to_owned(),
+                agent: "entire".to_owned(),
+                repo: "PNAD".to_owned(),
+                title: "Sankey transfer audit for Quaest".to_owned(),
+                summary: "Audited voter transfer sankey chart".to_owned(),
+                transcript: "Audited voter transfer sankey chart in quaest-july-audit.py"
+                    .to_owned(),
+                source_path: "PNAD#entire:abc123".to_owned(),
+                checkpoint_id: Some("abc123".to_owned()),
+                branch: Some("main".to_owned()),
+                files_touched: vec!["scripts/quaest-july-audit.py".to_owned()],
+                timestamp: 1_798_010_000,
+                timestamp_iso: "2026-12-23T02:46:40Z".to_owned(),
+                turn_count: 4,
+                redacted: false,
+            };
+            writer.add_document(session_to_doc(&r1, "t3::db", f))?;
+            writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
+            writer.commit()?;
+            drop(writer);
+            guard.reader.reload()?;
+            guard.meta.source_counts.insert("t3::db".to_owned(), 1);
+            guard
+                .meta
+                .source_counts
+                .insert("entire::pnad".to_owned(), 1);
+        }
+
+        let hits = store.search(
+            &SessionSearchRequest {
+                query: "tantivy".to_owned(),
+                repo: Some("memento".to_owned()),
+                agent: Some("t3".to_owned()),
+                file: Some("vault_search".to_owned()),
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "thr-1");
+
+        let cp_hits = store.search(
+            &SessionSearchRequest {
+                query: "abc123".to_owned(),
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(cp_hits.len(), 1);
+        assert_eq!(cp_hits[0].repo, "PNAD");
+        Ok(())
+    }
+}

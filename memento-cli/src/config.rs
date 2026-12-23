@@ -42,6 +42,7 @@ pub struct DaemonConfigFile {
     pub daemon: Option<DaemonRuntimeConfig>,
     pub vault: Option<VaultConfig>,
     pub code: Option<CodeConfig>,
+    pub sessions: Option<SessionsConfig>,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
     pub vault_sync_runner: Option<VaultSyncRunnerConfig>,
@@ -51,9 +52,24 @@ pub struct DaemonConfigFile {
 pub struct CodeConfig {
     #[serde(default)]
     pub workspace_root: Option<String>,
+    /// Optional list of multiple project workspace roots (each scanned for child repos)
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
+    /// Optional explicit individual repository directories to index
+    #[serde(default)]
+    pub repos: Vec<String>,
     #[allow(dead_code)]
     #[serde(default = "default_enabled")]
     pub index_markdown: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionsConfig {
+    #[allow(dead_code)]
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -67,6 +83,9 @@ pub struct DaemonRuntimeConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VaultConfig {
     pub root: String,
+    /// Optional additional Obsidian / Aginus vault roots
+    #[serde(default)]
+    pub roots: Vec<String>,
     pub vault_sync_config: String,
     #[serde(default)]
     pub index_db: Option<String>,

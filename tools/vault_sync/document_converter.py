@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import csv
+import datetime
+import email
+import email.policy
 import html
 import importlib.util
 import io
 import json
+import mailbox
 import re
 import shutil
 import subprocess
@@ -60,10 +65,13 @@ def conversion_capabilities() -> dict[str, bool]:
     return {
         "pandoc": shutil.which("pandoc") is not None,
         "pdftotext": shutil.which("pdftotext") is not None,
+        "pdf_pymupdf4llm": importlib.util.find_spec("pymupdf4llm") is not None,
         "pdf_python_fallback": importlib.util.find_spec("pypdf") is not None,
         "docx_python": importlib.util.find_spec("docx") is not None,
         "pptx_python": importlib.util.find_spec("pptx") is not None,
         "xlsx_python": importlib.util.find_spec("openpyxl") is not None,
+        "email_native": True,
+        "calendar_contacts_subtitles_native": True,
         "pdf_ocr": shutil.which("pdftoppm") is not None and shutil.which("tesseract") is not None,
         "legacy_office": shutil.which("libreoffice") is not None or shutil.which("textutil") is not None,
     }
@@ -79,6 +87,16 @@ def convert_document(path: Path) -> ConversionResult:
         return _convert_delimited(path, "\t" if suffix == ".tsv" else ",")
     if suffix == ".json":
         return _convert_json(path)
+    if suffix == ".eml":
+        return _convert_eml(path)
+    if suffix == ".mbox":
+        return _convert_mbox(path)
+    if suffix == ".ics":
+        return _convert_ics(path)
+    if suffix == ".vcf":
+        return _convert_vcf(path)
+    if suffix in {".srt", ".vtt"}:
+        return _convert_subtitles(path)
     if suffix == ".doc":
         return _convert_legacy_doc(path)
     if suffix == ".docx" and importlib.util.find_spec("docx") is not None:
@@ -151,6 +169,17 @@ def _convert_legacy_doc(path: Path) -> ConversionResult:
 
 
 def _convert_pdf(path: Path) -> ConversionResult:
+    # Prefer rich structure-preserving Markdown PDF extractor when installed locally.
+    if importlib.util.find_spec("pymupdf4llm") is not None:
+        try:
+            import pymupdf4llm
+
+            md_text = pymupdf4llm.to_markdown(str(path))
+            if isinstance(md_text, str) and sum(c.isalnum() for c in md_text) >= 24:
+                return ConversionResult(normalize_markdown(md_text), "pymupdf4llm", "pdf")
+        except Exception:
+            pass
+
     pages: list[str] = []
     converter = ""
     warnings: list[str] = []
@@ -282,6 +311,33 @@ def _convert_delimited(path: Path, delimiter: str) -> ConversionResult:
     return ConversionResult(normalize_markdown("\n".join(lines)), "python-csv", path.suffix.lstrip("."))
 
 
+def _format_docx_paragraph_runs(paragraph) -> str:
+    runs = getattr(paragraph, "runs", None)
+    if not runs:
+        return paragraph.text.strip()
+    pieces: list[str] = []
+    for run in runs:
+        text = run.text
+        if not text:
+            continue
+        stripped = text.strip()
+        if not stripped:
+            pieces.append(text)
+            continue
+        leading = text[: len(text) - len(text.lstrip())]
+        trailing = text[len(text.rstrip()) :]
+        if run.bold and run.italic:
+            pieces.append(f"{leading}***{stripped}***{trailing}")
+        elif run.bold:
+            pieces.append(f"{leading}**{stripped}**{trailing}")
+        elif run.italic:
+            pieces.append(f"{leading}*{stripped}*{trailing}")
+        else:
+            pieces.append(text)
+    rendered = "".join(pieces).strip()
+    return rendered or paragraph.text.strip()
+
+
 def _convert_docx(path: Path) -> ConversionResult:
     from docx import Document
     from docx.table import Table
@@ -295,16 +351,23 @@ def _convert_docx(path: Path) -> ConversionResult:
                 parts.append("\n".join(rendered))
             continue
         paragraph = block
-        text = paragraph.text.strip()
-        if not text:
+        raw_text = paragraph.text.strip()
+        if not raw_text:
             continue
         style = ((paragraph.style.name if paragraph.style else "") or "").lower()
-        if style.startswith("heading"):
-            match = re.search(r"(\d+)", style)
-            level = min(int(match.group(1)), 6) if match else 2
-            parts.append(f"{'#' * level} {text}")
+        if style.startswith("heading") or style == "title":
+            if style == "title":
+                level = 1
+            else:
+                match = re.search(r"(\d+)", style)
+                level = min(int(match.group(1)), 6) if match else 2
+            parts.append(f"{'#' * level} {raw_text}")
+        elif "list bullet" in style or "bullet" in style:
+            parts.append(f"- {_format_docx_paragraph_runs(paragraph)}")
+        elif "list number" in style or "numbered" in style:
+            parts.append(f"1. {_format_docx_paragraph_runs(paragraph)}")
         else:
-            parts.append(text)
+            parts.append(_format_docx_paragraph_runs(paragraph))
     if not parts:
         raise ConversionError(f"{path.name} contains no extractable text")
     return ConversionResult(normalize_markdown("\n\n".join(parts)), "python-docx", "docx")
@@ -336,6 +399,68 @@ def _convert_pptx(path: Path) -> ConversionResult:
     return ConversionResult(normalize_markdown("\n\n".join(parts)), "python-pptx", "pptx")
 
 
+def _format_cell_value(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime.datetime):
+        if value.hour == 0 and value.minute == 0 and value.second == 0:
+            return value.strftime("%Y-%m-%d")
+        return value.strftime("%Y-%m-%d %H:%M")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def _detect_header_index(rows: list[list[str]]) -> int:
+    """Detect the real table header row when spreadsheets have 1-3 leading title/banner rows."""
+    if len(rows) < 2:
+        return 0
+    best_idx = 0
+    best_width = sum(1 for cell in rows[0] if cell.strip())
+    for idx in range(1, min(len(rows), 5)):
+        non_empty = sum(1 for cell in rows[idx] if cell.strip())
+        if non_empty > best_width and best_width <= 2:
+            best_idx = idx
+            best_width = non_empty
+    return best_idx
+
+
+def _summarize_spreadsheet(header: list[str], data_rows: list[list[str]]) -> str:
+    cols = [c.strip() for c in header if c.strip()]
+    col_preview = ", ".join(cols[:12]) + ("…" if len(cols) > 12 else "")
+    totals: list[str] = []
+    for col_idx, col_name in enumerate(header):
+        name = col_name.strip()
+        if not name:
+            continue
+        nums: list[float] = []
+        for row in data_rows:
+            if col_idx >= len(row):
+                continue
+            raw = row[col_idx].strip().replace(",", "")
+            if not raw or raw.startswith("http"):
+                continue
+            with contextlib.suppress(ValueError):
+                nums.append(float(raw))
+        if nums and len(nums) >= max(2, len(data_rows) // 2):
+            total = sum(nums)
+            lo = _format_cell_value(min(nums))
+            hi = _format_cell_value(max(nums))
+            totals.append(f"{name}: sum={_format_cell_value(total)} (min={lo}, max={hi})")
+            if len(totals) >= 5:
+                break
+    summary = f"> Sheet summary: {len(data_rows)} data row(s) × {len(header)} column(s)"
+    if col_preview:
+        summary += f" | Columns: {col_preview}"
+    if totals:
+        summary += f" | Numeric stats: {'; '.join(totals)}"
+    return summary
+
+
 def _convert_xlsx(path: Path) -> ConversionResult:
     from openpyxl import load_workbook
 
@@ -355,13 +480,27 @@ def _convert_xlsx(path: Path) -> ConversionResult:
                 if row_number > max_rows:
                     warnings.append(f"sheet {worksheet.title}: truncated after {max_rows} rows")
                     break
-                values = ["" if value is None else str(value) for value in row[:max_columns]]
+                values = [_format_cell_value(value) for value in row[:max_columns]]
                 while values and not values[-1]:
                     values.pop()
                 if values:
                     rows.append(values)
-            if rows:
-                parts.append(f"## Sheet: {worksheet.title}\n\n" + "\n".join(_render_table(rows)))
+            if not rows:
+                continue
+            header_idx = _detect_header_index(rows)
+            banner_lines = [
+                " — ".join(cell.strip() for cell in r if cell.strip())
+                for r in rows[:header_idx]
+                if any(cell.strip() for cell in r)
+            ]
+            table_rows = rows[header_idx:]
+            summary_line = _summarize_spreadsheet(table_rows[0], table_rows[1:])
+            section = [f"## Sheet: {worksheet.title}"]
+            if banner_lines:
+                section.append("\n".join(f"**{line}**" for line in banner_lines))
+            section.append(summary_line)
+            section.append("\n".join(_render_table(table_rows)))
+            parts.append("\n\n".join(section))
     finally:
         workbook.close()
     if not parts:
@@ -409,6 +548,193 @@ def _convert_json(path: Path) -> ConversionResult:
     value = json.loads(path.read_text(encoding="utf-8-sig"))
     body = f"```json\n{json.dumps(value, indent=2, ensure_ascii=False)}\n```"
     return ConversionResult(normalize_markdown(body), "python-json", "json")
+
+
+def _render_email_message(msg: email.message.Message) -> str:
+    subject = str(msg.get("subject") or "(no subject)").strip()
+    sender = str(msg.get("from") or "").strip()
+    recipient = str(msg.get("to") or "").strip()
+    cc = str(msg.get("cc") or "").strip()
+    date_header = str(msg.get("date") or "").strip()
+
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    attachments: list[str] = []
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            disposition = (part.get_content_disposition() or "").lower()
+            filename = part.get_filename()
+            if filename or disposition == "attachment":
+                attachments.append(filename or "attachment")
+                continue
+            ctype = part.get_content_type().lower()
+            if ctype not in {"text/plain", "text/html"}:
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace").strip()
+            if not decoded:
+                continue
+            if ctype == "text/plain":
+                plain_parts.append(decoded)
+            else:
+                html_parts.append(decoded)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            decoded = payload.decode(charset, errors="replace").strip()
+            if msg.get_content_type().lower() == "text/html":
+                html_parts.append(decoded)
+            else:
+                plain_parts.append(decoded)
+
+    body = "\n\n".join(plain_parts) if plain_parts else _html_fallback("\n\n".join(html_parts))
+    lines = [f"# {subject}", ""]
+    if sender:
+        lines.append(f"- **From:** {sender}")
+    if recipient:
+        lines.append(f"- **To:** {recipient}")
+    if cc:
+        lines.append(f"- **Cc:** {cc}")
+    if date_header:
+        lines.append(f"- **Date:** {date_header}")
+    if attachments:
+        lines.append(f"- **Attachments:** {', '.join(attachments)}")
+    lines.extend(["", body.strip()])
+    return "\n".join(lines).strip()
+
+
+def _convert_eml(path: Path) -> ConversionResult:
+    msg = email.message_from_bytes(path.read_bytes(), policy=email.policy.default)
+    rendered = _render_email_message(msg)
+    if not rendered:
+        raise ConversionError(f"{path.name} contains no readable email content")
+    return ConversionResult(normalize_markdown(rendered), "python-email", "email")
+
+
+def _convert_mbox(path: Path) -> ConversionResult:
+    box = mailbox.mbox(str(path))
+    parts: list[str] = []
+    warnings: list[str] = []
+    max_messages = 500
+    try:
+        for idx, msg in enumerate(box, start=1):
+            if idx > max_messages:
+                warnings.append(f"truncated after {max_messages} messages")
+                break
+            rendered = _render_email_message(msg)
+            if rendered:
+                # Demote top heading so each email becomes a clean section
+                demoted = re.sub(r"^# ", f"## Email {idx}: ", rendered, count=1)
+                parts.append(demoted)
+    finally:
+        box.close()
+    if not parts:
+        raise ConversionError(f"{path.name} contains no readable mbox messages")
+    return ConversionResult(normalize_markdown("\n\n---\n\n".join(parts)), "python-mbox", "email", warnings)
+
+
+def _convert_ics(path: Path) -> ConversionResult:
+    raw = _read_text(path)
+    # Unfold folded iCalendar lines (CRLF/LF followed by space or tab)
+    unfolded = re.sub(r"\r?\n[ \t]", "", raw)
+    events: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for line in unfolded.splitlines():
+        if line == "BEGIN:VEVENT":
+            current = {}
+        elif line == "END:VEVENT" and current is not None:
+            events.append(current)
+            current = None
+        elif current is not None and ":" in line:
+            key_part, value = line.split(":", 1)
+            key = key_part.split(";", 1)[0].upper()
+            if key in {"SUMMARY", "DTSTART", "DTEND", "LOCATION", "DESCRIPTION", "ORGANIZER"}:
+                current[key] = value.replace("\\n", " ").replace("\\,", ",").strip()
+    if not events:
+        raise ConversionError(f"{path.name} contains no calendar events")
+    rows = [["Start", "End", "Summary", "Location", "Description"]]
+    for ev in events[:2000]:
+        rows.append(
+            [
+                ev.get("DTSTART", ""),
+                ev.get("DTEND", ""),
+                ev.get("SUMMARY", "(untitled)"),
+                ev.get("LOCATION", ""),
+                ev.get("DESCRIPTION", "")[:240],
+            ]
+        )
+    body = f"# Calendar Events ({len(events)})\n\n" + "\n".join(_render_table(rows))
+    return ConversionResult(normalize_markdown(body), "python-ics", "calendar")
+
+
+def _convert_vcf(path: Path) -> ConversionResult:
+    raw = _read_text(path)
+    unfolded = re.sub(r"\r?\n[ \t]", "", raw)
+    contacts: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for line in unfolded.splitlines():
+        if line.upper() == "BEGIN:VCARD":
+            current = {}
+        elif line.upper() == "END:VCARD" and current is not None:
+            contacts.append(current)
+            current = None
+        elif current is not None and ":" in line:
+            key_part, value = line.split(":", 1)
+            key = key_part.split(";", 1)[0].upper()
+            if key in {"FN", "ORG", "EMAIL", "TEL", "TITLE", "NOTE"}:
+                prev = current.get(key)
+                clean_v = value.replace("\\n", " ").strip()
+                current[key] = f"{prev}; {clean_v}" if prev else clean_v
+    if not contacts:
+        raise ConversionError(f"{path.name} contains no contacts")
+    rows = [["Name", "Organization", "Email", "Phone", "Notes"]]
+    for c in contacts[:2000]:
+        rows.append(
+            [
+                c.get("FN", "(unnamed)"),
+                c.get("ORG", ""),
+                c.get("EMAIL", ""),
+                c.get("TEL", ""),
+                c.get("NOTE", "")[:200],
+            ]
+        )
+    body = f"# Contacts ({len(contacts)})\n\n" + "\n".join(_render_table(rows))
+    return ConversionResult(normalize_markdown(body), "python-vcf", "contacts")
+
+
+def _convert_subtitles(path: Path) -> ConversionResult:
+    raw = _read_text(path)
+    blocks: list[str] = []
+    current_ts = ""
+    current_lines: list[str] = []
+    ts_re = re.compile(r"^(\d{2}:\d{2}:\d{2})[.,]\d+\s*-->")
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped == "WEBVTT" or stripped.isdigit():
+            if current_lines:
+                prefix = f"[{current_ts}] " if current_ts else ""
+                blocks.append(f"{prefix}{' '.join(current_lines)}")
+                current_lines = []
+                current_ts = ""
+            continue
+        match = ts_re.match(stripped)
+        if match:
+            current_ts = match.group(1)
+            continue
+        clean = re.sub(r"<[^>]+>", "", stripped).strip()
+        if clean:
+            current_lines.append(clean)
+    if current_lines:
+        prefix = f"[{current_ts}] " if current_ts else ""
+        blocks.append(f"{prefix}{' '.join(current_lines)}")
+    if not blocks:
+        raise ConversionError(f"{path.name} contains no subtitle text")
+    return ConversionResult(normalize_markdown("\n\n".join(blocks)), "python-subtitles", "transcript")
 
 
 class _TextHTMLParser(HTMLParser):

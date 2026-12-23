@@ -146,6 +146,7 @@ Available tools:
 | `memento_diagnose` | No | Match error/stack trace against known fixes + related code symbols |
 | `memento_search_code` | No | Tree-sitter AST symbol search (signatures, `Lstart-Lend`, callers, tests) |
 | `memento_code_graph` | No | `< 1 ms` definitions, callers, callees, and related tests for a symbol |
+| `memento_search_sessions` | No | Search past agent/bot session traces (T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw, Antigravity) |
 | `memento_search_memory` | No | Search vault + semantic memory with bounded excerpts |
 | `memento_get_document` | No | Page through an exact indexed source |
 | `memento_get_status` | No | Inspect corpus and runtime readiness |
@@ -193,6 +194,8 @@ memento remember error_fix --repo memento --title "Tantivy arena floor" \
 memento handoff --repo memento --title "WIP checkpoint" --content "Next step..."
 memento ops stats
 memento code repos
+memento sessions search "what happened yesterday" --repo memento --limit 5
+memento sessions stats
 
 # 5. Inspect daemon readiness
 memento status --json
