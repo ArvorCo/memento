@@ -667,12 +667,31 @@ fn extract_rust(
                         "macro_definition" => "macro",
                         _ => "const",
                     };
+                    let mut doc = leading_doc_comment(child, bytes);
+                    // Capture trailing inline comment on same line (e.g. `pub const DEFAULT_TTL_SECONDS: u64 = 86_400; // 24 hours`)
+                    if let Some(next) = child.next_sibling() {
+                        if next.kind() == "line_comment"
+                            && next.start_position().row == child.end_position().row
+                        {
+                            let inline = node_text(next, bytes)
+                                .trim()
+                                .trim_start_matches("//")
+                                .trim();
+                            if !inline.is_empty() {
+                                if doc.is_empty() {
+                                    doc = inline.to_owned();
+                                } else {
+                                    doc = format!("{doc} {inline}");
+                                }
+                            }
+                        }
+                    }
                     out.push(ExtractedSymbol {
                         symbol: symbol.clone(),
                         qualified_name: symbol,
                         kind: kind.to_owned(),
                         signature: compact_signature(child, bytes),
-                        doc: leading_doc_comment(child, bytes),
+                        doc,
                         body: compact_body_digest(node_text(child, bytes), 4000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,

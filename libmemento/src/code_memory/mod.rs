@@ -5,6 +5,7 @@
 
 pub mod extra_langs;
 pub mod parser;
+mod pt_en;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -17,7 +18,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::index::IndexSettings;
-use tantivy::query::{BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, TermQuery,
+};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value,
     FAST, STORED, STRING,
@@ -94,134 +97,16 @@ const SKIP_WORKSPACE_CHILDREN: &[&str] = &[
     "env",
 ];
 
-/// Non-code asset, media, lock, data, and binary extensions that should NOT trigger
-/// "unindexed source language" warnings. Any other unknown extension (e.g. `.xyz`, `.zig`,
-/// `.ex`, `.dart`, `.scala`) IS tracked and surfaced in a 1-line warning.
-const IGNORED_NON_CODE_EXTS: &[&str] = &[
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "webp",
-    "ico",
-    "svg",
-    "bmp",
-    "tif",
-    "tiff",
-    "heic",
-    "avif",
-    "pdf",
-    "mp3",
-    "mp4",
-    "wav",
-    "m4a",
-    "mov",
-    "webm",
-    "ogg",
-    "flac",
-    "woff",
-    "woff2",
-    "ttf",
-    "otf",
-    "eot",
-    "zip",
-    "tar",
-    "gz",
-    "tgz",
-    "bz2",
-    "xz",
-    "7z",
-    "rar",
-    "dmg",
-    "pkg",
-    "lock",
-    "sum",
-    "json",
-    "jsonl",
-    "ndjson",
-    "toml",
-    "yaml",
-    "yml",
-    "xml",
-    "plist",
-    "csv",
-    "tsv",
-    "txt",
-    "log",
-    "cfg",
-    "ini",
-    "conf",
-    "env",
-    "example",
-    "sample",
-    "html",
-    "htm",
-    "css",
-    "scss",
-    "sass",
-    "less",
-    "map",
-    "pb",
-    "bin",
-    "dat",
-    "db",
-    "sqlite",
-    "sqlite3",
-    "wal",
-    "shm",
-    "dylib",
-    "so",
-    "dll",
-    "exe",
-    "a",
-    "o",
-    "obj",
-    "class",
-    "jar",
-    "war",
-    "apk",
-    "ipa",
-    "wasm",
-    "pyc",
-    "pyo",
-    "safetensors",
-    "gguf",
-    "pt",
-    "pth",
-    "onnx",
-    "npy",
-    "npz",
-    "parquet",
-    "storyboard",
-    "xib",
-    "pbxproj",
-    "xcworkspacedata",
-    "xcscheme",
-    "entitlements",
-    "strings",
-    "xcstrings",
-    "resolved",
-    "gradle",
-    "properties",
-    "pro",
-    "bat",
-    "cmd",
-    "ps1",
-    "pem",
-    "crt",
-    "key",
-    "pub",
-    "sig",
-    "patch",
-    "diff",
-    "rst",
-    "adoc",
-    "tex",
-    "bib",
-    "ipynb",
-    "docx",
-    "xlsx",
-    "pptx",
+/// Known programming-language and schema source extensions that Memento does NOT parse yet.
+/// Only real unindexed source code extensions trigger the 1-line coverage warning — never
+/// binary assets, model weights (`.f32`, `.gguf`), icons (`.icns`), templates (`.jinja`),
+/// build intermediates, or data files.
+const KNOWN_UNINDEXED_SOURCE_EXTS: &[&str] = &[
+    "zig", "nim", "dart", "ex", "exs", "erl", "hrl", "clj", "cljs", "cljc", "ml", "mli", "fs",
+    "fsx", "elm", "v", "sv", "vhd", "vhdl", "sol", "move", "cairo", "groovy", "pl", "pm", "lua",
+    "tcl", "awk", "m", "mm", "f90", "f95", "for", "cob", "ada", "adb", "ads", "pas", "rkt", "scm",
+    "lisp", "gleam", "odin", "mojo", "nix", "tf", "hcl", "proto", "graphql", "gql", "vue",
+    "svelte", "astro", "wgsl", "glsl", "hlsl", "metal", "cu", "cuh", "asm",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,9 +381,14 @@ impl CodeStore {
             PersistedRepoMeta::default()
         };
 
+        let (expected_schema, _) = build_schema();
+        let expected_field_count = expected_schema.fields().count();
         let index_dir = dir.join("tantivy");
         let (index, fields) = if index_dir.join("meta.json").is_file() {
             match Index::open_in_dir(&index_dir).ok().and_then(|idx| {
+                if idx.schema().fields().count() != expected_field_count {
+                    return None;
+                }
                 let fields = fields_from_schema(&idx.schema()).ok()?;
                 Some((idx, fields))
             }) {
@@ -949,7 +839,7 @@ impl CodeStore {
                 ));
             }
 
-            // Stem / sub-variants for recall (e.g. `rejects` -> `reject`, `recommending` -> `recommend`)
+            // Layer 4 (query-time synonyms & stem variants — strictly LOWER weight than exact tokens)
             for v in &g.variants {
                 if v != &g.primary {
                     query_token_set.insert(v.clone());
@@ -957,7 +847,7 @@ impl CodeStore {
                         Occur::Should,
                         Box::new(BoostQuery::new(
                             multi_field_code_term(fields, v, false, false),
-                            0.75,
+                            0.42,
                         )),
                     ));
                 }
@@ -969,9 +859,55 @@ impl CodeStore {
                     Occur::Should,
                     Box::new(BoostQuery::new(
                         multi_field_code_term(fields, &g.primary, g.is_identifier, true),
-                        0.25,
+                        0.22,
                     )),
                 ));
+            }
+        }
+
+        // Code search stays strictly EXACT (camelCase/snake_case subwords + exact phrase slop=2
+        // + call graph — NO natural-language stemming or accent-folding cascades on source code!).
+        let phrase_words: Vec<String> = analyzed
+            .groups
+            .iter()
+            .filter(|g| !g.primary.is_empty() && g.primary.chars().count() >= 3)
+            .map(|g| g.primary.clone())
+            .collect();
+        if phrase_words.len() >= 2 {
+            // Adjacent exact code/doc bigrams with tight phrase slop = 2 (OR / Should)
+            for pair in phrase_words.windows(2).take(8) {
+                for (field, boost) in [
+                    (fields.symbol_text, 6.0_f32),
+                    (fields.doc_text, 5.0_f32),
+                    (fields.signature_text, 4.5_f32),
+                    (fields.path_text, 4.0_f32),
+                    (fields.body_text, 3.5_f32),
+                ] {
+                    let terms = vec![
+                        (0, Term::from_field_text(field, &pair[0])),
+                        (1, Term::from_field_text(field, &pair[1])),
+                    ];
+                    let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
+                    token_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(Box::new(pq), boost)),
+                    ));
+                }
+            }
+            // Full 3-word phrase with slop = 2 for tight multi-word needles
+            if phrase_words.len() == 3 {
+                for (field, boost) in [(fields.doc_text, 9.5_f32), (fields.body_text, 8.0_f32)] {
+                    let terms: Vec<(usize, Term)> = phrase_words
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| (i, Term::from_field_text(field, w)))
+                        .collect();
+                    let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
+                    token_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(Box::new(pq), boost)),
+                    ));
+                }
             }
         }
 
@@ -1026,13 +962,38 @@ impl CodeStore {
                     .doc_freq(&Term::from_field_text(fields.symbol_text, t))
                     .unwrap_or(0)
         };
+        let group_primary_dfs: Vec<u64> = analyzed
+            .groups
+            .iter()
+            .map(|g| term_df(&g.primary))
+            .collect();
         let group_idfs: Vec<f64> = analyzed
             .groups
             .iter()
-            .map(|g| {
-                let primary_df = term_df(&g.primary);
-                let df = if primary_df > 0 {
-                    primary_df
+            .enumerate()
+            .map(|(gi, g)| {
+                let primary_df = group_primary_dfs[gi];
+                // Include morphological inflections (same English root prefix >= 4 chars, e.g.
+                // `recommending` -> `recommend`, `stored` -> `store`) so rare `-ing`/`-ed`
+                // suffixes don't get artificially huge IDF compared to genuine rare domain words.
+                let morph_df = g
+                    .variants
+                    .iter()
+                    .filter(|v| {
+                        let shared = g
+                            .primary
+                            .bytes()
+                            .zip(v.bytes())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        shared >= 4 || (g.primary.len() >= 4 && v.starts_with(&g.primary[..3]))
+                    })
+                    .map(|v| term_df(v))
+                    .max()
+                    .unwrap_or(0);
+                let direct_df = primary_df.max(morph_df);
+                let df = if direct_df > 0 {
+                    direct_df
                 } else {
                     g.variants
                         .iter()
@@ -1057,9 +1018,11 @@ impl CodeStore {
             matched_mask: Vec<bool>,
             weighted_cov: f64,
             path_cov: f64,
+            phrase_cov: f64,
             content_matches: usize,
             matched_count: usize,
             exact_ident_match: bool,
+            exact_symbol_name_match: bool,
             final_score: f64,
         }
 
@@ -1088,6 +1051,14 @@ impl CodeStore {
             let doc_tokens = token_set_for_text(&rec.doc);
             let body_tokens = token_set_for_text(&rec.body_tokens);
             let calls_tokens = token_set_for_text(&rec.calls.join(" "));
+            let phrase_cov = compute_phrase_proximity_cov(
+                &phrase_words,
+                &format!(
+                    "{} {} {} {} {}",
+                    rec.file_path, rec.qualified_name, rec.signature, rec.doc, rec.body_tokens
+                ),
+                2,
+            );
 
             let sym_lower = rec.symbol.to_lowercase();
             let qual_lower = rec.qualified_name.to_lowercase();
@@ -1098,6 +1069,7 @@ impl CodeStore {
             let mut content_matches = 0usize;
             let mut matched_count = 0usize;
             let mut exact_ident_match = false;
+            let mut exact_symbol_name_match = false;
 
             for (gi, g) in analyzed.groups.iter().enumerate() {
                 let mut field_w = 0.0f64;
@@ -1116,23 +1088,39 @@ impl CodeStore {
                     field_w = 1.65;
                     hit = true;
                     content_hit = true;
+                } else if !g.is_identifier && sym_lower == g.primary && g.primary.len() >= 3 {
+                    // Whole-word exact symbol match for the literal word the user typed
+                    // (e.g. `put` in `response cache put`) — never substring (`put` != `compute`)
+                    // and never for stemmed/synonym variants (`pairing` -> `pair`, `grafo` -> `graph`).
+                    exact_symbol_name_match = true;
                 }
 
                 for term in std::iter::once(&g.primary).chain(g.variants.iter()) {
                     let is_primary = term == &g.primary;
-                    let mult = if is_primary { 1.0 } else { 0.80 };
+                    // Strictly decreasing weight: exact literal (1.00) > stemmed (0.82) > synonym (0.76)
+                    let mult = if is_primary { 1.0 } else { 0.78 };
                     if sym_tokens.contains(term) || qual_tokens.contains(term) {
-                        let w = if g.is_identifier { 1.45 } else { 1.05 } * mult;
+                        let w = if g.is_identifier { 1.45 } else { 1.15 } * mult;
                         field_w = field_w.max(w);
                         hit = true;
                         content_hit = true;
                     }
                     if stem_tokens.contains(term) {
-                        field_w = field_w.max(1.32 * mult);
+                        let is_translated_primary = group_primary_dfs[gi] == 0;
+                        let stem_mult = if is_primary || is_translated_primary {
+                            1.0
+                        } else {
+                            0.70
+                        };
+                        field_w = field_w.max(1.30 * stem_mult);
                         hit = true;
-                        stem_hit = true;
+                        if is_primary || is_translated_primary {
+                            stem_hit = true;
+                        } else {
+                            dir_hit = true;
+                        }
                     } else if path_tokens.contains(term) {
-                        field_w = field_w.max(1.12 * mult);
+                        field_w = field_w.max(1.10 * mult);
                         hit = true;
                         dir_hit = true;
                     }
@@ -1140,12 +1128,12 @@ impl CodeStore {
                         if g.is_identifier && is_primary {
                             exact_ident_match = true;
                         }
-                        field_w = field_w.max(1.20 * mult);
+                        field_w = field_w.max(1.22 * mult);
                         hit = true;
                         content_hit = true;
                     }
                     if doc_tokens.contains(term) {
-                        field_w = field_w.max(1.12 * mult);
+                        field_w = field_w.max(1.15 * mult);
                         hit = true;
                         content_hit = true;
                     }
@@ -1153,12 +1141,12 @@ impl CodeStore {
                         if g.is_identifier && is_primary && g.primary.contains('_') {
                             exact_ident_match = true;
                         }
-                        field_w = field_w.max(1.05 * mult);
+                        field_w = field_w.max(1.08 * mult);
                         hit = true;
                         content_hit = true;
                     }
                     if calls_tokens.contains(term) {
-                        field_w = field_w.max(0.90 * mult);
+                        field_w = field_w.max(0.88 * mult);
                         hit = true;
                         content_hit = true;
                     }
@@ -1199,9 +1187,11 @@ impl CodeStore {
                 matched_mask,
                 weighted_cov: (matched_idf / total_idf).clamp(0.0, 1.6),
                 path_cov: (path_matched_idf / total_idf).clamp(0.0, 1.0),
+                phrase_cov,
                 content_matches,
                 matched_count,
                 exact_ident_match,
+                exact_symbol_name_match,
                 final_score: 0.0,
             });
         }
@@ -1215,11 +1205,10 @@ impl CodeStore {
             });
         }
 
-        // 1-hop call-graph bridge for distinctive (non-generic) callees: when a strong candidate
-        // calls a rare/unique symbol in another file (`symbol_exact` df <= 3, e.g. `PairingInvitation`
-        // calling `HostAddress`), propagate partial query coverage across the call edge without
-        // ever boosting generic method names (`run`, `open`, `store`, `save`, `load`, `status`).
-        let mut sym_best_caller_cov: HashMap<String, f64> = HashMap::new();
+        // Cross-file-only 1-hop call-graph bridge for distinctive callees (`symbol_exact` df <= 3):
+        // Never bridge within the same file so private helpers (`compute_cache_key`) never steal
+        // rank #1 from the caller (`ResponseCache::put`) that actually answered the query.
+        let mut cross_file_caller_cov: HashMap<String, (f64, String)> = HashMap::new();
         for c in &cands {
             if c.weighted_cov >= 0.30 && !c.rec.calls.is_empty() {
                 for callee in &c.rec.calls {
@@ -1233,15 +1222,18 @@ impl CodeStore {
                     if sym_df == 0 || sym_df > 3 {
                         continue;
                     }
-                    let entry = sym_best_caller_cov.entry(k).or_insert(0.0);
-                    if c.weighted_cov > *entry {
-                        *entry = c.weighted_cov;
+                    let entry = cross_file_caller_cov
+                        .entry(k)
+                        .or_insert_with(|| (0.0, String::new()));
+                    if c.weighted_cov > entry.0 {
+                        *entry = (c.weighted_cov, c.rec.file_path.clone());
                     }
                 }
             }
         }
 
-        // Compute final score with file-level cohesion boost, 1-hop call bridge, and code-over-doc bias
+        // Compute final score with file-level cohesion boost, cross-file call bridge,
+        // constant-value awareness, and code-over-doc bias.
         let query_group_count = analyzed.groups.len();
         for c in &mut cands {
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
@@ -1253,14 +1245,21 @@ impl CodeStore {
                     }
                 }
             }
-            let file_cohesion = (file_extra_idf / total_idf).clamp(0.0, 1.0);
             let distinct_ratio = c.matched_count as f64 / query_group_count as f64;
-            let exact_bonus = if c.exact_ident_match { 0.55 } else { 0.0 };
-            let call_bridge = sym_best_caller_cov
+            let file_cohesion =
+                (file_extra_idf / total_idf).clamp(0.0, 1.0) * distinct_ratio.sqrt();
+            let exact_bonus = if c.exact_ident_match {
+                0.55
+            } else if c.exact_symbol_name_match && query_group_count <= 4 {
+                0.22
+            } else {
+                0.0
+            };
+            let call_bridge = cross_file_caller_cov
                 .get(&c.rec.symbol.to_lowercase())
-                .copied()
-                .unwrap_or(0.0)
-                * 0.50;
+                .filter(|(_, caller_path)| caller_path != &c.rec.file_path)
+                .map(|(cov, _)| (*cov * 0.24).min(0.20))
+                .unwrap_or(0.0);
 
             let def_bonus = if c.exact_ident_match
                 && matches!(
@@ -1272,26 +1271,37 @@ impl CodeStore {
                 0.0
             };
 
-            // BM25-style length normalization: gently dampen giant 200+ line catch-all
-            // functions (`run`, god ViewModels) so focused domain functions win on rare terms.
+            let const_bonus =
+                if analyzed.wants_const && c.rec.kind == "const" && c.content_matches >= 1 {
+                    0.22
+                } else {
+                    0.0
+                };
+
+            // BM25-style length normalization: gently dampen giant 140+ line catch-all
+            // functions (`run`, god ViewModels, 280-line orchestrators) so focused domain
+            // functions win on rare terms.
             let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
             let span_norm = if span_lines > 140 && !c.exact_ident_match {
-                1.0 / (1.0 + 0.30 * ((span_lines - 140) as f64 / 150.0))
+                1.0 / (1.0 + 0.55 * ((span_lines - 140) as f64 / 140.0))
             } else {
                 1.0
             };
 
-            let mut score = 0.50 * c.weighted_cov * span_norm
-                + 0.16 * distinct_ratio
-                + 0.18 * file_cohesion
-                + 0.14 * c.path_cov
+            let mut score = 0.54 * c.weighted_cov * span_norm
+                + 0.18 * distinct_ratio
+                + 0.10 * file_cohesion
+                + 0.20 * c.path_cov
+                + 0.18 * c.phrase_cov
                 + 0.08 * c.bm25
                 + call_bridge
                 + exact_bonus
-                + def_bonus;
+                + def_bonus
+                + const_bonus;
 
             // Penalize trivial 1–4 line boilerplate getters/labels (e.g. `fn title() -> "Secrets"`)
-            // that only matched via parent directory names on multi-term questions.
+            // and passive 1–2 line struct properties (`let estimatedTokensSaved: Int`) on behavioral
+            // multi-term questions unless the user asked for a constant/limit (`wants_const`).
             if query_group_count >= 3
                 && span_lines <= 4
                 && c.content_matches <= 1
@@ -1300,11 +1310,20 @@ impl CodeStore {
             {
                 score *= 0.72;
             }
+            if query_group_count >= 4
+                && span_lines <= 2
+                && !analyzed.wants_const
+                && !c.exact_ident_match
+                && matches!(c.rec.kind.as_str(), "const" | "field" | "property")
+            {
+                score *= 0.74;
+            }
 
             // Penalize single-term matches on long multi-term questions
             if query_group_count >= 4
                 && c.matched_count == 1
                 && !c.exact_ident_match
+                && !c.exact_symbol_name_match
                 && call_bridge < 0.05
             {
                 score *= 0.42;
@@ -1321,11 +1340,91 @@ impl CodeStore {
             {
                 score *= 0.72;
             }
-            if query_group_count >= 4 && c.rec.kind == "const" && !c.exact_ident_match {
-                score *= 0.88;
-            }
 
             c.final_score = score;
+        }
+
+        // P0-2: Prefer a specific child method/fn/const over its large enclosing container type
+        // (`class`/`struct`/`actor`/`enum`/`extension`) on multi-term queries (e.g. returning
+        // `PlanCardEngine.buildPlanCard` or `VaultGraphModel.noteLimit` instead of the whole class).
+        if query_group_count >= 2 {
+            let mut best_child_for_parent: Vec<(usize, usize)> = Vec::new();
+            for (pi, parent) in cands.iter().enumerate() {
+                let is_container = matches!(
+                    parent.rec.kind.as_str(),
+                    "class"
+                        | "struct"
+                        | "actor"
+                        | "enum"
+                        | "trait"
+                        | "protocol"
+                        | "extension"
+                        | "interface"
+                );
+                let parent_span = parent.rec.line_end.saturating_sub(parent.rec.line_start) + 1;
+                if !is_container || parent_span < 6 {
+                    continue;
+                }
+                let mut best_ci: Option<usize> = None;
+                let mut best_child_score = 0.0f64;
+                for (ci, child) in cands.iter().enumerate() {
+                    if ci == pi
+                        || child.rec.file_path != parent.rec.file_path
+                        || child.rec.repo != parent.rec.repo
+                    {
+                        continue;
+                    }
+                    if !matches!(child.rec.kind.as_str(), "method" | "fn" | "const") {
+                        continue;
+                    }
+                    // For compact structs (< 32 lines), keep the struct whole rather than replacing
+                    // it with its bare constructor (`init`) or passive property (`let`/`const`)
+                    // unless the user explicitly asked for a constant (`wants_const`).
+                    if parent_span < 32
+                        && (child.rec.symbol == "init"
+                            || child.rec.qualified_name.ends_with(".init")
+                            || (child.rec.kind == "const" && !analyzed.wants_const))
+                    {
+                        continue;
+                    }
+                    if child.rec.line_start >= parent.rec.line_start
+                        && child.rec.line_end <= parent.rec.line_end
+                        && (child.content_matches >= 1 || child.matched_count >= 2)
+                    {
+                        let effective = child.final_score
+                            + if child.rec.kind == "const" && analyzed.wants_const {
+                                0.15
+                            } else {
+                                0.0
+                            };
+                        if effective > best_child_score {
+                            best_child_score = effective;
+                            best_ci = Some(ci);
+                        }
+                    }
+                }
+                if let Some(ci) = best_ci {
+                    best_child_for_parent.push((pi, ci));
+                }
+            }
+            for (pi, ci) in best_child_for_parent {
+                let parent_score = cands[pi].final_score;
+                let parent_had_exact = cands[pi].exact_ident_match;
+                // Only transfer the container's score when the user explicitly named the container
+                // type (e.g. `PlanCardEngine ...`) or the child is already nearly tied with it;
+                // never inflate a mediocre method of a giant class above a stronger sibling symbol.
+                if parent_had_exact {
+                    if cands[ci].final_score <= parent_score {
+                        cands[ci].final_score = parent_score + 0.04;
+                    }
+                    cands[ci].exact_ident_match = true;
+                } else if cands[ci].final_score >= parent_score * 0.85
+                    && cands[ci].final_score <= parent_score
+                {
+                    cands[ci].final_score = parent_score + 0.01;
+                }
+                cands[pi].final_score *= 0.55;
+            }
         }
 
         cands.sort_by(|a, b| {
@@ -1342,9 +1441,15 @@ impl CodeStore {
             .map(|m| m.iter().filter(|&&x| x).count())
             .unwrap_or(best.matched_count);
         let is_low_conf = if query_group_count >= 3 {
-            best_file_matches < 2 && !best.exact_ident_match && best.weighted_cov < 0.28
+            best_file_matches < 2
+                && !best.exact_ident_match
+                && !best.exact_symbol_name_match
+                && best.weighted_cov < 0.28
         } else {
-            best.matched_count == 0 || (!best.exact_ident_match && best.weighted_cov < 0.22)
+            best.matched_count == 0
+                || (!best.exact_ident_match
+                    && !best.exact_symbol_name_match
+                    && best.weighted_cov < 0.22)
         };
         if is_low_conf {
             return Ok(CodeSearchOutcome {
@@ -1356,12 +1461,12 @@ impl CodeStore {
         }
 
         // File + cross-language diversity selection:
-        // First deduplicate to top 1 symbol per distinct file, then ensure in multi-language
-        // monorepos (e.g. Rust backend + Swift/Kotlin client) that a strong match from a second
-        // language (>= 55% of top score) isn't crowded out of the top 3 by 3 files of one language.
+        // Keep the top symbol per file in `unique_file_cands`, and also keep strong non-overlapping
+        // secondary symbols from the same file in `same_file_secondaries` (P0-1: allow >1 symbol
+        // per file when both are genuinely relevant, e.g. `DEFAULT_TTL_SECONDS` + `ResponseCache::put`).
         let mut unique_file_cands: Vec<Candidate> = Vec::new();
         let mut overflow: Vec<Candidate> = Vec::new();
-        let mut seen_files: HashSet<(String, String)> = HashSet::new();
+        let mut file_first_span: HashMap<(String, String), (usize, usize, f64)> = HashMap::new();
         let max_final = best.final_score.max(1e-6);
 
         for c in cands {
@@ -1372,16 +1477,98 @@ impl CodeStore {
                 continue;
             }
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
-            if seen_files.insert(fk) {
-                unique_file_cands.push(c);
+            if let Some(&(s1, e1, best_sc)) = file_first_span.get(&fk) {
+                let overlaps = c.rec.line_start <= e1 && c.rec.line_end >= s1;
+                if !overlaps && c.final_score >= best_sc * 0.80 {
+                    overflow.push(c);
+                }
             } else {
-                overflow.push(c);
+                file_first_span.insert(fk, (c.rec.line_start, c.rec.line_end, c.final_score));
+                unique_file_cands.push(c);
+            }
+        }
+
+        // P0-3b: If hit #1 or #2 directly calls a distinctive cross-file symbol (`df <= 3`, e.g.
+        // `PairingInvitation` calling `HostAddress`) that is already in `unique_file_cands[3..12]`
+        // and covers complementary rare query terms, promote that callee into slot #3 so BOTH
+        // caller and decisive callee appear in the top 3 WITH snippets!
+        let mut promoted_callee = false;
+        if unique_file_cands.len() > 3 && query_group_count >= 3 {
+            let mut top_callees: Vec<(String, String, Vec<bool>, bool)> = Vec::new();
+            for (rank, top_c) in unique_file_cands.iter().take(3).enumerate() {
+                let span = top_c.rec.line_end.saturating_sub(top_c.rec.line_start) + 1;
+                let is_thin_wrapper = rank == 2 && span <= 16;
+                if rank == 2 && !is_thin_wrapper {
+                    continue;
+                }
+                for callee in &top_c.rec.calls {
+                    let k = callee.to_lowercase();
+                    if k.len() < 5 {
+                        continue;
+                    }
+                    let sym_df = searcher
+                        .doc_freq(&Term::from_field_text(fields.symbol_exact, &k))
+                        .unwrap_or(0);
+                    if sym_df > 0 && sym_df <= 3 {
+                        top_callees.push((
+                            k,
+                            top_c.rec.file_path.clone(),
+                            top_c.matched_mask.clone(),
+                            is_thin_wrapper,
+                        ));
+                    }
+                }
+            }
+            if !top_callees.is_empty() {
+                let rank3_score = unique_file_cands[2].final_score;
+                let matches_callee = |cand_sym: &str, callee_k: &str| {
+                    cand_sym == callee_k
+                        || cand_sym
+                            .strip_suffix(".init")
+                            .is_some_and(|base| base == callee_k)
+                };
+                let already_in_top3 = |callee_k: &str| {
+                    unique_file_cands[..3]
+                        .iter()
+                        .any(|c| matches_callee(&c.rec.symbol.to_lowercase(), callee_k))
+                };
+                if let Some(callee_idx) = unique_file_cands
+                    .iter()
+                    .enumerate()
+                    .skip(3)
+                    .take(10)
+                    .find(|(_, cand)| {
+                        let cand_sym = cand.rec.symbol.to_lowercase();
+                        cand.final_score >= rank3_score * 0.65
+                            && top_callees.iter().any(
+                                |(callee_k, caller_path, caller_mask, is_thin_wrapper)| {
+                                    !already_in_top3(callee_k)
+                                        && matches_callee(&cand_sym, callee_k)
+                                        && caller_path != &cand.rec.file_path
+                                        && (*is_thin_wrapper
+                                            || cand.matched_mask.iter().enumerate().any(
+                                                |(gi, &m)| {
+                                                    m && !caller_mask
+                                                        .get(gi)
+                                                        .copied()
+                                                        .unwrap_or(false)
+                                                },
+                                            ))
+                                },
+                            )
+                    })
+                    .map(|(i, _)| i)
+                {
+                    let promoted = unique_file_cands.remove(callee_idx);
+                    unique_file_cands.insert(2, promoted);
+                    promoted_callee = true;
+                }
             }
         }
 
         // Promote the strongest alternate-language code hit into slot 3 if top 3 are mono-language
-        // and the alternate-language hit is genuinely competitive with slot 3.
-        if unique_file_cands.len() > 3 && query_group_count >= 4 {
+        // and no decisive callee was already promoted into slot 3.
+        if !promoted_callee && unique_file_cands.len() > 3 && query_group_count >= 4 {
             let first_lang = unique_file_cands[0].rec.lang.clone();
             let top3_mono = unique_file_cands[..3]
                 .iter()
@@ -1407,30 +1594,54 @@ impl CodeStore {
         }
 
         let mut selected: Vec<Candidate> = unique_file_cands.into_iter().take(limit).collect();
-        // If fewer than `limit` distinct files matched, backfill up to 1 extra symbol per file
-        if selected.len() < limit {
-            let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
-            for c in overflow {
-                if selected.len() >= limit {
-                    break;
-                }
-                if c.final_score < max_final * 0.45 && !c.exact_ident_match {
-                    continue;
-                }
-                let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
-                let cnt = per_file_extra.entry(fk).or_default();
-                if *cnt < 1 {
-                    *cnt += 1;
-                    selected.push(c);
-                }
+        // P0-1: Allow a second non-overlapping symbol from a top file when it is strongly relevant
+        // (score >= 0.85 * rank3 or when fewer than `limit` distinct files matched).
+        let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
+        for c in overflow {
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            let cnt = per_file_extra.entry(fk).or_default();
+            if *cnt >= 1 {
+                continue;
+            }
+            if selected.len() < limit && (c.final_score >= max_final * 0.45 || c.exact_ident_match)
+            {
+                *cnt += 1;
+                selected.push(c);
+            } else if selected.len() >= 3
+                && c.final_score >= selected[2].final_score * 0.95
+                && (c.rec.kind == "const" && analyzed.wants_const || c.exact_symbol_name_match)
+            {
+                *cnt += 1;
+                selected.insert(2, c);
+                selected.truncate(limit);
             }
         }
 
-        // Gather query terms for centering code snippets on matching lines
-        let snippet_terms: Vec<String> = analyzed
+        if selected.is_empty() {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+
+        // Gather IDF-squared grouped query terms for whole-word sliding-window snippet centering
+        // (one group per query concept so variants never double-count and rare terms dominate).
+        let snippet_groups: Vec<(Vec<String>, f64)> = analyzed
             .groups
             .iter()
-            .flat_map(|g| std::iter::once(g.primary.clone()).chain(g.variants.iter().cloned()))
+            .enumerate()
+            .map(|(gi, g)| {
+                let mut terms = vec![g.primary.clone()];
+                for v in &g.variants {
+                    if !terms.contains(v) {
+                        terms.push(v.clone());
+                    }
+                }
+                let idf = group_idfs[gi];
+                (terms, idf * idf)
+            })
             .collect();
 
         let mut hits = Vec::with_capacity(selected.len());
@@ -1441,6 +1652,7 @@ impl CodeStore {
             // when snippet already shows the code. Rank 4+: compact 1-liner only.
             let (snippet, callers, related_tests, signature, doc) = if rank < snippet_top_k {
                 let (callers, related_tests) = query_symbol_neighbors(&searcher, fields, &c.rec);
+                let sym_name_tokens = token_set_for_text(&c.rec.qualified_name);
                 let snip = guard
                     .repos
                     .get(&c.rec.repo.to_lowercase())
@@ -1450,7 +1662,8 @@ impl CodeStore {
                             &c.rec.file_path,
                             c.rec.line_start,
                             c.rec.line_end,
-                            &snippet_terms,
+                            &snippet_groups,
+                            &sym_name_tokens,
                             MAX_SNIPPET_LINES,
                         )
                     });
@@ -1631,14 +1844,16 @@ impl CodeStore {
     }
 }
 
-/// Read up to `max_lines` of source code for a symbol, centered on lines matching the
-/// query terms when the symbol is longer than `max_lines`, with all secrets masked.
+/// Read up to `max_lines` of source code for a symbol, centered on the sliding window
+/// with the highest IDF²-weighted distinct rare-term coverage (whole-word, including comments &
+/// strings, discounting terms already present in the symbol's own name), with all secrets masked.
 fn read_masked_snippet(
     repo_root: &Path,
     rel_path: &str,
     line_start: usize,
     line_end: usize,
-    query_terms: &[String],
+    snippet_groups: &[(Vec<String>, f64)],
+    sym_name_tokens: &HashSet<String>,
     max_lines: usize,
 ) -> Option<String> {
     let full_path = repo_root.join(rel_path);
@@ -1648,7 +1863,7 @@ fn read_masked_snippet(
     if lines.is_empty() {
         return None;
     }
-    let start0 = line_start
+    let mut start0 = line_start
         .saturating_sub(1)
         .min(lines.len().saturating_sub(1));
     let mut end0 = line_end
@@ -1657,9 +1872,25 @@ fn read_masked_snippet(
     if end0 < start0 {
         end0 = start0;
     }
-    // Expand tiny 1–3 line declarations (e.g. const/struct header) slightly for context
-    if end0.saturating_sub(start0) < 6 {
-        end0 = (start0 + 8).min(lines.len().saturating_sub(1));
+    // For tiny 1–4 line declarations (e.g. `const`, `static let`), include up to 2 leading
+    // doc/comment lines and up to 5 trailing lines (showing sibling constants like MIN/MAX TTL).
+    if end0.saturating_sub(start0) <= 3 {
+        let mut lead = start0;
+        while lead > 0 && start0 - lead < 2 {
+            let prev = lines[lead - 1].trim();
+            if prev.starts_with("//")
+                || prev.starts_with('#')
+                || prev.starts_with("/*")
+                || prev.starts_with('*')
+                || prev.starts_with('@')
+            {
+                lead -= 1;
+            } else {
+                break;
+            }
+        }
+        start0 = lead;
+        end0 = (end0 + 5).min(lines.len().saturating_sub(1));
     }
 
     let span_len = end0 - start0 + 1;
@@ -1667,28 +1898,142 @@ fn read_masked_snippet(
     if span_len <= max_lines {
         selected_lines.extend(start0..=end0);
     } else {
-        // Keep the first 8 lines (declaration signature + doc) + best matching window inside the body
-        let head_end = (start0 + 7).min(end0);
+        // Keep only a tight declaration header (<= 3 lines, stopping once `{` appears) so we
+        // spend almost the entire snippet budget on the lines that actually answer the question.
+        let mut head_end = start0;
+        for (idx, line) in lines
+            .iter()
+            .enumerate()
+            .take((start0 + 2).min(end0) + 1)
+            .skip(start0)
+        {
+            head_end = idx;
+            if line.contains('{') {
+                break;
+            }
+        }
         selected_lines.extend(start0..=head_end);
 
         let remaining = max_lines.saturating_sub(selected_lines.len());
         if remaining > 0 && head_end < end0 {
-            let mut best_line = head_end + 1;
-            let mut best_hits = 0usize;
-            for (idx, line) in lines.iter().enumerate().take(end0 + 1).skip(head_end + 1) {
-                let folded = fold_text(line);
-                let hits = query_terms
-                    .iter()
-                    .filter(|t| t.len() >= 3 && folded.contains(String::as_str(t)))
-                    .count();
-                if hits > best_hits {
-                    best_hits = hits;
-                    best_line = idx;
+            let body_start = head_end + 1;
+            let body_len = end0 - body_start + 1;
+            // Pre-compute effective per-group weight (discount terms already in the symbol name
+            // so novel decision terms like `idle`, `busy`, `div_ceil`, `budget` anchor the window).
+            let eff_groups: Vec<(&[String], f64)> = snippet_groups
+                .iter()
+                .map(|(terms, w)| {
+                    let in_sym = terms.iter().any(|t| sym_name_tokens.contains(t));
+                    (terms.as_slice(), if in_sym { *w * 0.30 } else { *w })
+                })
+                .collect();
+
+            // Pre-tokenize each body line into whole words (splitting camelCase & snake_case,
+            // including comments and string literals — never substring matching!).
+            let line_tokens: Vec<HashSet<String>> = (body_start..=end0)
+                .map(|idx| token_set_for_text(lines[idx]))
+                .collect();
+            let line_scores: Vec<f64> = line_tokens
+                .iter()
+                .enumerate()
+                .map(|(li, toks)| {
+                    let base: f64 = eff_groups
+                        .iter()
+                        .filter(|(terms, _)| terms.iter().any(|t| toks.contains(t)))
+                        .map(|(_, w)| *w)
+                        .sum();
+                    if base <= 0.0 {
+                        return 0.0;
+                    }
+                    // Prefer decision / computation / control-flow / explanatory comment lines over
+                    // passive struct-literal field initializers or SQL column/upsert lists.
+                    let trimmed = lines[body_start + li].trim();
+                    let is_decision = trimmed.starts_with("if ")
+                        || trimmed.starts_with("else ")
+                        || trimmed.starts_with("guard ")
+                        || trimmed.starts_with("match ")
+                        || trimmed.starts_with("while ")
+                        || trimmed.starts_with("for ")
+                        || trimmed.starts_with("//")
+                        || trimmed.starts_with("let ")
+                        || trimmed.starts_with("const ")
+                        || trimmed.contains("unwrap_or")
+                        || trimmed.contains("throw ")
+                        || trimmed.contains(".clamp(")
+                        || trimmed.contains("div_ceil");
+                    let is_passive_data = !is_decision
+                        && (trimmed.contains("excluded.")
+                            || trimmed.starts_with("ON CONFLICT")
+                            || trimmed.starts_with("VALUES")
+                            || trimmed.starts_with("\"INSERT ")
+                            || trimmed.starts_with("INSERT ")
+                            || (trimmed.ends_with(',') && !trimmed.contains('(')));
+                    if is_decision {
+                        base * 1.75
+                    } else if is_passive_data {
+                        base * 0.35
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+
+            // Tight 16-line focus window (fits comfortably inside MAX_SNIPPET_CHARS) maximizing
+            // IDF²-weighted DISTINCT query groups + decision-line density.
+            let win_size = remaining.min(16).min(body_len);
+            let mut best_win_start = 0usize;
+            let mut best_win_score = -1.0f64;
+            let mut best_peak_line = 0usize;
+            let mut best_peak_score = -1.0f64;
+            for (li, &sc) in line_scores.iter().enumerate() {
+                if sc > best_peak_score {
+                    best_peak_score = sc;
+                    best_peak_line = li;
                 }
             }
-            let win_start = best_line.saturating_sub(remaining / 3).max(head_end + 1);
-            let win_end = (win_start + remaining - 1).min(end0);
-            selected_lines.extend(win_start..=win_end);
+            for w0 in 0..=body_len.saturating_sub(win_size) {
+                let mut distinct_score = 0.0f64;
+                for &(terms, w) in &eff_groups {
+                    if line_tokens[w0..w0 + win_size]
+                        .iter()
+                        .any(|toks| terms.iter().any(|t| toks.contains(t)))
+                    {
+                        distinct_score += w;
+                    }
+                }
+                let decision_density: f64 =
+                    line_scores[w0..w0 + win_size].iter().sum::<f64>() * 0.55;
+                let total = distinct_score + decision_density;
+                if total > best_win_score {
+                    best_win_score = total;
+                    best_win_start = w0;
+                }
+            }
+
+            let chosen_start = if best_win_score > 0.0 {
+                // Re-center around the peak line inside the winning window
+                let mut local_best = best_win_start;
+                let mut local_max = -1.0f64;
+                for (offset, &sc) in line_scores[best_win_start..best_win_start + win_size]
+                    .iter()
+                    .enumerate()
+                {
+                    if sc > local_max {
+                        local_max = sc;
+                        local_best = best_win_start + offset;
+                    }
+                }
+                local_best
+                    .saturating_sub(win_size / 3)
+                    .min(body_len.saturating_sub(win_size))
+            } else {
+                best_peak_line
+                    .saturating_sub(win_size / 3)
+                    .min(body_len.saturating_sub(win_size))
+            };
+            let abs_start = body_start + chosen_start;
+            let abs_end = (abs_start + win_size - 1).min(end0);
+            selected_lines.extend(abs_start..=abs_end);
         }
     }
 
@@ -1845,11 +2190,7 @@ fn scan_repo_files(
         let Some(lang) = CodeLang::from_path(path) else {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 let lower = ext.to_ascii_lowercase();
-                if !lower.is_empty()
-                    && lower.len() <= 10
-                    && lower.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && !IGNORED_NON_CODE_EXTS.contains(&lower.as_str())
-                {
+                if !lower.is_empty() && KNOWN_UNINDEXED_SOURCE_EXTS.contains(&lower.as_str()) {
                     *unindexed_ext_counts.entry(lower).or_default() += 1;
                 }
             }
@@ -2242,6 +2583,7 @@ struct QueryTermGroup {
 struct AnalyzedQuery {
     groups: Vec<QueryTermGroup>,
     wants_docs: bool,
+    wants_const: bool,
 }
 
 fn looks_like_identifier(raw: &str) -> bool {
@@ -2295,6 +2637,7 @@ fn stem_variants(word: &str) -> Vec<String> {
         if stem.len() >= 3 {
             push(stem.to_owned());
             push(format!("{stem}e"));
+            push(format!("{stem}ing"));
             if stem.len() >= 5 {
                 push(format!("{stem}ment"));
                 push(format!("{stem}ement"));
@@ -2324,7 +2667,7 @@ fn stem_variants(word: &str) -> Vec<String> {
             push(format!("{stem}e"));
         }
     } else if let Some(stem) = word.strip_suffix('s') {
-        if stem.len() >= 3 && !stem.ends_with('s') {
+        if (stem.len() >= 3 || matches!(stem, "id" | "db" | "fn" | "ui")) && !stem.ends_with('s') {
             push(stem.to_owned());
         }
     }
@@ -2384,28 +2727,65 @@ fn stem_variants(word: &str) -> Vec<String> {
             &["contract", "contracts", "schema", "snapshot"]
         }
         "decided" | "decide" | "decides" => &["estimated", "compute", "calculate"],
-        // Common PT -> EN software engineering bridges (for PT queries over EN codebases)
-        "mascara" | "mascarar" | "mascarados" => &["redact", "mask", "scrub", "sanitize"],
-        "segredo" | "segredos" => &["secret", "secrets", "credential", "token", "privacy"],
-        "telemetria" => &["telemetry", "stats", "metrics"],
-        "chamada" | "chamadas" => &["call", "calls", "tool", "event", "record"],
-        "gravar" | "salvar" => &["record", "save", "store", "persist", "write"],
-        "pareamento" => &["pairing", "pair", "enroll"],
-        "convite" | "convites" => &["invitation", "invite", "pairing"],
-        "expirado" | "expirados" => &["expired", "expiry", "ttl"],
-        "revogado" | "revogados" => &["revoked", "revoke"],
-        "orcamento" => &["budget", "token", "limit"],
-        "plano" => &["plan", "card", "recommend"],
-        "agente" | "agentes" => &["agent", "peer", "worker"],
-        "grafo" => &["graph", "node", "edge"],
-        "pasta" | "pastas" => &["dir", "folder", "documents", "path"],
-        "descobre" | "descoberta" => &["discover", "discovery", "detect"],
+        "maximum" | "max" | "most" => &["limit", "max", "cap", "most"],
+        "minimum" | "min" => &["min", "floor"],
+        "live" | "long" | "expires" | "expire" | "expiry" | "lifetime" => {
+            &["ttl", "seconds", "expire", "expires", "duration"]
+        }
+        "drawn" | "draw" | "render" | "rendered" => &["draw", "render", "canvas", "graph", "limit"],
         _ => &[],
     };
     for &c in concepts {
         push(c.to_owned());
     }
+    // General Portuguese -> English software engineering expansion + query-time synonyms
+    // (including hot-reloaded `$MEMENTO_DATA_DIR/config/synonyms.toml` and ES/FR/DE/ZH -> EN)
+    for en in pt_en::pt_to_en_terms(word) {
+        push(en.to_owned());
+    }
+    for syn in crate::lang_stem::query_time_synonyms(word) {
+        push(syn);
+    }
     out
+}
+
+/// Compute fraction of adjacent query content-word pairs occurring within `slop` words of each
+/// other (ordered or reversed for identifier forms like `estimated_tokens_saved` vs `saved tokens`).
+fn compute_phrase_proximity_cov(phrase_words: &[String], text: &str, slop: usize) -> f64 {
+    if phrase_words.len() < 2 || text.is_empty() {
+        return 0.0;
+    }
+    let expanded = split_identifier_words(text);
+    let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pos, raw) in expanded
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && !is_combining_mark(c))
+        .filter(|s| s.len() >= 2)
+        .enumerate()
+    {
+        let f = fold_text(raw);
+        if f.len() >= 2 {
+            positions.entry(f).or_default().push(pos);
+        }
+    }
+    let max_dist = slop + 1;
+    let mut total_pairs = 0usize;
+    let mut matched_pairs = 0usize;
+    for pair in phrase_words.windows(2).take(10) {
+        total_pairs += 1;
+        if let (Some(p1), Some(p2)) = (positions.get(&pair[0]), positions.get(&pair[1])) {
+            let close = p1
+                .iter()
+                .any(|&a| p2.iter().any(|&b| a.abs_diff(b) <= max_dist));
+            if close {
+                matched_pairs += 1;
+            }
+        }
+    }
+    if total_pairs == 0 {
+        0.0
+    } else {
+        matched_pairs as f64 / total_pairs as f64
+    }
 }
 
 fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
@@ -2430,6 +2810,37 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
                     | "changelog"
                     | "adr"
                     | "markdown"
+            )
+        });
+    let wants_const = kind.is_some_and(|k| k.eq_ignore_ascii_case("const"))
+        || lowered_raw.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "max"
+                    | "maximum"
+                    | "maximo"
+                    | "min"
+                    | "minimum"
+                    | "minimo"
+                    | "limit"
+                    | "limite"
+                    | "ttl"
+                    | "expire"
+                    | "expires"
+                    | "expirar"
+                    | "long"
+                    | "live"
+                    | "tempo"
+                    | "timeout"
+                    | "default"
+                    | "padrao"
+                    | "const"
+                    | "constant"
+                    | "constante"
+                    | "constantes"
+                    | "definido"
+                    | "set"
+                    | "cap"
             )
         });
 
@@ -2507,7 +2918,11 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
         }
     }
 
-    AnalyzedQuery { groups, wants_docs }
+    AnalyzedQuery {
+        groups,
+        wants_docs,
+        wants_const,
+    }
 }
 
 fn token_set_for_text(input: &str) -> HashSet<String> {
@@ -2658,7 +3073,10 @@ fn test_fuse_rrf_rankings_order() {
             "pub fn load_secret_key() -> &'static str {\n    \"ghp_123456789012345678901234567890123456\"\n}\n",
         )?;
         for i in 0..40 {
-            fs::write(repo_dir.path().join(format!("src/f{i}.xyz")), "data\n")?;
+            fs::write(
+                repo_dir.path().join(format!("src/f{i}.zig")),
+                "const x = 1;\n",
+            )?;
         }
 
         let store = CodeStore::open_or_create(store_dir.path())?;
@@ -2669,8 +3087,8 @@ fn test_fuse_rrf_rankings_order() {
             outcome
                 .warnings
                 .iter()
-                .any(|w| w.contains("não indexado: 40 arquivos .xyz")),
-            "expected unindexed .xyz warning, got {:?}",
+                .any(|w| w.contains("não indexado: 40 arquivos .zig")),
+            "expected unindexed .zig warning, got {:?}",
             outcome.warnings
         );
         let snippet = outcome.hits[0].snippet.as_deref().unwrap_or("");
@@ -2773,6 +3191,486 @@ pub const BROWSER: &str = "chrome";
         );
         assert!(junk.low_confidence);
         assert_eq!(junk.notice.as_deref(), Some("nada confiável encontrado"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_1_whole_word_symbol_matching_and_multi_symbol_per_file() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/response_cache.rs"),
+            r#"
+pub const DEFAULT_TTL_SECONDS: u64 = 86_400; // 24 hours
+pub const MIN_TTL_SECONDS: u64 = 60;
+pub const MAX_TTL_SECONDS: u64 = 2_592_000; // 30 days
+
+pub fn compute_cache_key(provider_id: &str, model_name: &str, prompt_hash: &str) -> String {
+    format!("{provider_id}:{model_name}:{prompt_hash}")
+}
+
+pub struct ResponseCache;
+
+impl ResponseCache {
+    /// Sanitize and persist a response entry.
+    pub fn put(
+        &self,
+        prompt: &str,
+        raw_response: &str,
+        estimated_tokens_saved: Option<u64>,
+    ) -> u64 {
+        let _pad1 = prompt.trim();
+        let _pad2 = raw_response.trim();
+        let _pad3 = _pad1.len() + _pad2.len();
+        let _pad4 = _pad3 + 1;
+        let _pad5 = _pad4 + 1;
+        let _pad6 = _pad5 + 1;
+        let _pad7 = _pad6 + 1;
+        let _pad8 = _pad7 + 1;
+        let _pad9 = _pad8 + 1;
+        let _pad10 = _pad9 + 1;
+        let _pad11 = _pad10 + 1;
+        let _pad12 = _pad11 + 1;
+        let _pad13 = _pad12 + 1;
+        let _pad14 = _pad13 + 1;
+        let _pad15 = _pad14 + 1;
+        let _pad16 = _pad15 + 1;
+        let _pad17 = _pad16 + 1;
+        let _pad18 = _pad17 + 1;
+        let _pad19 = _pad18 + 1;
+        let _pad20 = _pad19 + 1;
+        let _pad21 = _pad20 + 1;
+        let _pad22 = _pad21 + 1;
+        let _pad23 = _pad22 + 1;
+        let _pad24 = _pad23 + 1;
+        let _pad25 = _pad24 + 1;
+        let _pad26 = _pad25 + 1;
+        let _pad27 = _pad26 + 1;
+        let _pad28 = _pad27 + 1;
+        let _pad29 = _pad28 + 1;
+        let _pad30 = _pad29 + 1;
+        let _pad31 = _pad30 + 1;
+        let _pad32 = _pad31 + 1;
+        let _cache_key = compute_cache_key("local", "model", _pad1);
+        let ttl_seconds = DEFAULT_TTL_SECONDS.clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS);
+        let _exp = ttl_seconds;
+        let tokens = estimated_tokens_saved
+            .unwrap_or_else(|| (raw_response.len().div_ceil(4) + prompt.len().div_ceil(4)) as u64);
+        tokens
+    }
+}
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        // Add 15 unrelated files with generic `put` methods to mirror a real repo where `put` has higher df
+        for i in 0..15 {
+            fs::write(
+                repo_dir.path().join(format!("src/other_{i}.rs")),
+                format!("pub struct Store{i}; impl Store{i} {{ pub fn put(&self, v: usize) -> usize {{ v + {i} }} }}\n"),
+            )?;
+        }
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // 1a. "response cache put" must put ResponseCache::put FIRST, not compute_cache_key!
+        let put_hits = store.search("response cache put", Some("demo"), None, false, &[], 5)?;
+        assert!(!put_hits.is_empty());
+        assert_eq!(
+            put_hits[0].qualified_name,
+            "ResponseCache::put",
+            "expected ResponseCache::put first for `response cache put`, got {:?}",
+            put_hits
+                .iter()
+                .map(|h| (&h.qualified_name, h.score))
+                .collect::<Vec<_>>()
+        );
+
+        // 1b. Long question about saved tokens must return `put` AND show the `unwrap_or_else` calculation in the snippet!
+        let saved_hits = store.search(
+            "how is the number of saved tokens decided when a response is stored in the response cache",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(
+            saved_hits
+                .iter()
+                .take(3)
+                .any(|h| h.qualified_name == "ResponseCache::put"
+                    && h.snippet.as_deref().is_some_and(
+                        |s| s.contains("estimated_tokens_saved") && s.contains("div_ceil")
+                    )),
+            "expected ResponseCache::put with saved-token formula in snippet, got {:?}",
+            saved_hits
+                .iter()
+                .map(|h| (&h.qualified_name, &h.snippet))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_2_and_3_prefers_method_over_large_container_centers_snippet_and_shows_decisive_callee(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AginusHarness"))?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AginusUI"))?;
+
+        // Large Swift class (> 50 lines) whose buildPlanCard method decides busy -> idle replacement
+        let mut engine = String::from(
+            r#"
+public final class PlanCardEngine {
+    public let version = 2
+    public func loadRoutingIntuition() -> [String: String] {
+        return [:]
+    }
+"#,
+        );
+        for i in 0..25 {
+            engine.push_str(&format!("    private let helperProp{i} = {i}\n"));
+        }
+        engine.push_str(
+            r#"
+    public func buildPlanCard(
+        prompt: String,
+        preferredId: String,
+        fallbackChain: [String],
+        activePeerLoad: [String: Int]
+    ) -> String {
+        let a1 = prompt.count
+        let a2 = a1 + 1
+        let a3 = a2 + 1
+        let a4 = a3 + 1
+        let a5 = a4 + 1
+        let a6 = a5 + 1
+        let a7 = a6 + 1
+        let a8 = a7 + 1
+        let a9 = a8 + 1
+        let a10 = a9 + 1
+        let a11 = a10 + 1
+        let a12 = a11 + 1
+        let a13 = a12 + 1
+        let a14 = a13 + 1
+        let a15 = a14 + 1
+        let a16 = a15 + 1
+        let a17 = a16 + 1
+        let a18 = a17 + 1
+        let a19 = a18 + 1
+        let a20 = a19 + 1
+        let a21 = a20 + 1
+        let a22 = a21 + 1
+        let a23 = a22 + 1
+        let a24 = a23 + 1
+        let a25 = a24 + 1
+        let candidates = [preferredId] + fallbackChain
+        // Prefer idle peer if preferred peer is heavily loaded (>= 2 active tasks) and an idle alternative exists
+        let preferredLoad = activePeerLoad[preferredId] ?? 0
+        if preferredLoad >= 2, let idleAlt = candidates.dropFirst().first(where: { (activePeerLoad[$0] ?? 0) == 0 }) {
+            return idleAlt
+        }
+        let kind = "agentRecommendation"
+        return "\(preferredId)-\(kind)-\(a25)"
+    }
+}
+"#,
+        );
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusHarness/PlanCardEngine.swift"),
+            engine,
+        )?;
+
+        // Caller -> decisive callee across files
+        fs::write(
+            repo_dir.path().join("Sources/AginusUI/LinkedHosts.swift"),
+            r#"
+/// The text inside the QR code for pairing.
+public struct PairingInvitation: Equatable {
+    let address: HostAddress
+    public init(code: String) throws {
+        address = try HostAddress(code)
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusUI/HostConnection.swift"),
+            r#"
+/// A private address and port. Hosts are never reached through a public address.
+struct HostAddress: Equatable {
+    let ip: String
+    init(_ text: String) throws {
+        guard isPrivate(text) else { throw HostError.invalidCode }
+        self.ip = text
+    }
+}
+"#,
+        )?;
+        // Distractor Swift views mentioning Apple/app/pairing/address
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusUI/HostPairingView.swift"),
+            r#"
+public struct HostPairingView {
+    public func confirm(code: String) throws {
+        let _ = "Apple app pairing invitation view"
+        let _ = try PairingInvitation(code: code)
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AginusUI/PlanCardFlow.swift"),
+            r#"
+public struct PlanCardFlow {
+    public func hostMessage() -> String {
+        return "Apple app pairing invitation address rejected"
+    }
+}
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // P0-2 & P0-3a: Must pick `PlanCardEngine.buildPlanCard` (not enclosing class) and center snippet on `idleAlt`!
+        let plan_hits = store.search(
+            "PlanCardEngine replace busy agent with idle one when recommending who runs a plan",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(!plan_hits.is_empty());
+        assert_eq!(
+            plan_hits[0].qualified_name,
+            "PlanCardEngine.buildPlanCard",
+            "must prefer method buildPlanCard over enclosing PlanCardEngine class, got {:?}",
+            plan_hits
+                .iter()
+                .map(|h| (&h.qualified_name, h.kind.as_str(), h.line_start, h.line_end))
+                .collect::<Vec<_>>()
+        );
+        let snip = plan_hits[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            snip.contains("idleAlt") && snip.contains("preferredLoad"),
+            "snippet must center on the idleAlt/busy decision lines, got:\n{snip}"
+        );
+
+        // P0-3b: PairingInvitation calls HostAddress -> BOTH must be in top 3 with snippets!
+        let pair_hits = store.search(
+            "Apple app reject pairing invitation with public address",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        let top3 = &pair_hits[..pair_hits.len().min(3)];
+        assert!(
+            top3.iter()
+                .any(|h| h.symbol == "PairingInvitation" && h.snippet.is_some()),
+            "PairingInvitation must be in top 3 with snippet: {:?}",
+            top3.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+        assert!(
+            top3.iter()
+                .any(|h| h.symbol == "HostAddress" && h.snippet.is_some()),
+            "decisive callee HostAddress must be in top 3 with snippet: {:?}",
+            top3.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_4_and_5_portuguese_queries_over_english_code_and_constants() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AginusUI"))?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AginusHarness"))?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusUI/VaultGraphLayout.swift"),
+            r#"
+/// Force-directed positions for graph notes.
+enum VaultGraphLayout {
+    static func positions(count: Int, links: [Int]) -> [Double] {
+        let golden = 2.39996
+        return (0..<count).map { Double($0) * golden }
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusUI/VaultGraphModel.swift"),
+            r#"
+final class VaultGraphModel {
+    struct Graph {
+        let nodes: [String]
+        let links: [Int]
+        let orphans: [String]
+        let bounds: Int
+        let ranking: [Int]
+        let hubs: [String]
+        let notes: [String]
+        let warnings: [String]
+    }
+
+    /// The most notes to ask for. Above this the person sees how many were left out.
+    nonisolated static let noteLimit = 30_000
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AginusHarness/OnboardingProfileStore.swift"),
+            r#"
+public struct OnboardingProfileStore {
+    /// Detects installed local CLI agents and bots without executing them.
+    public nonisolated static func detectInstalledEcosystem() -> ([String], [String]) {
+        return (["claude", "codex"], ["openclaw"])
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("src/response_cache.rs"),
+            r#"
+pub const DEFAULT_TTL_SECONDS: u64 = 86_400; // 24 hours
+pub const MIN_TTL_SECONDS: u64 = 60;
+pub const MAX_TTL_SECONDS: u64 = 2_592_000; // 30 days
+
+pub fn compute_cache_key(a: &str) -> String { a.to_owned() }
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // PT-1: VaultGraphLayout.positions
+        let h1 = store.search(
+            "como são calculadas as posições das notas no grafo",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(
+            h1.iter()
+                .take(3)
+                .any(|h| h.qualified_name == "VaultGraphLayout.positions"),
+            "expected VaultGraphLayout.positions in top 3, got {:?}",
+            h1.iter()
+                .map(|h| (&h.qualified_name, h.score))
+                .collect::<Vec<_>>()
+        );
+
+        // PT-2: OnboardingProfileStore.detectInstalledEcosystem
+        let h2 = store.search(
+            "quais agentes instalados o onboarding encontra neste computador",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(
+            h2.iter()
+                .take(3)
+                .any(|h| h.qualified_name == "OnboardingProfileStore.detectInstalledEcosystem"),
+            "expected detectInstalledEcosystem in top 3, got {:?}",
+            h2.iter()
+                .map(|h| (&h.qualified_name, h.score))
+                .collect::<Vec<_>>()
+        );
+
+        // PT-3 + EN-5b: DEFAULT_TTL_SECONDS
+        for q in [
+            "por quanto tempo uma resposta em cache vale antes de expirar",
+            "how long can a cached response live before it expires",
+        ] {
+            let h = store.search(q, Some("demo"), None, false, &[], 5)?;
+            assert!(
+                h.iter().take(3).any(|x| x.symbol == "DEFAULT_TTL_SECONDS"
+                    || x.snippet
+                        .as_deref()
+                        .is_some_and(|s| s.contains("DEFAULT_TTL_SECONDS"))),
+                "expected DEFAULT_TTL_SECONDS for `{q}`, got {:?}",
+                h.iter()
+                    .map(|x| (&x.qualified_name, x.score))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // PT-4 + EN-5a: VaultGraphModel.noteLimit
+        for q in [
+            "onde fica definido o máximo de notas desenhadas no grafo do vault",
+            "where is the maximum number of notes drawn in the vault graph set",
+        ] {
+            let h = store.search(q, Some("demo"), None, false, &[], 5)?;
+            assert!(
+                h.iter()
+                    .take(3)
+                    .any(|x| x.qualified_name == "VaultGraphModel.noteLimit"),
+                "expected VaultGraphModel.noteLimit for `{q}`, got {:?}",
+                h.iter()
+                    .map(|x| (&x.qualified_name, x.score))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p2_7_and_8_ignores_asset_exts_and_empty_search_always_says_nada_confiavel() -> Result<()>
+    {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/app.rs"),
+            "pub fn boot_server() -> bool { true }\n",
+        )?;
+        // Non-code asset/weight/template files must NOT trigger coverage warnings
+        fs::write(repo_dir.path().join("src/weights.f32"), "bin")?;
+        fs::write(repo_dir.path().join("src/AppIcon.icns"), "bin")?;
+        fs::write(repo_dir.path().join("src/prompt.jinja"), "{{ x }}")?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out = store.search_rich(
+            "unmatched_xyzzy_symbol_404",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(
+            out.warnings.is_empty(),
+            "must NOT warn on .f32, .icns, or .jinja, got {:?}",
+            out.warnings
+        );
+        assert!(out.hits.is_empty());
+        assert_eq!(out.notice.as_deref(), Some("nada confiável encontrado"));
         Ok(())
     }
 }

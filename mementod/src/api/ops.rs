@@ -161,6 +161,10 @@ pub struct DiagnoseRequest {
     pub repo: Option<String>,
     #[serde(default = "default_diagnose_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 fn default_diagnose_limit() -> usize {
@@ -241,8 +245,18 @@ pub async fn diagnose_post(
         .map(|s| s.file_path.clone())
         .collect();
     let ops_tel = Arc::clone(&layer.ops);
+    let sess_id = req.session_id.clone();
+    let client_name = req.client.clone();
     tokio::task::spawn_blocking(move || {
-        ops_tel.record_telemetry("diagnose", None, tokens_sent, cited, took_ms, false);
+        ops_tel.record_telemetry(
+            "diagnose",
+            sess_id.as_deref(),
+            client_name.as_deref(),
+            tokens_sent,
+            cited,
+            took_ms,
+            false,
+        );
     });
 
     Ok(Json(resp))
@@ -352,6 +366,8 @@ pub struct PreflightRequest {
     pub verbose: bool,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 fn default_preflight_budget() -> usize {
@@ -581,10 +597,12 @@ pub async fn preflight_post(
     let tokens_sent = resp.estimated_tokens;
     let ops_for_tel = Arc::clone(&layer.ops);
     let sess_id = req.session_id.clone();
+    let client_name = req.client.clone();
     tokio::task::spawn_blocking(move || {
         ops_for_tel.record_telemetry(
             "preflight",
             sess_id.as_deref(),
+            client_name.as_deref(),
             tokens_sent,
             cited_paths,
             took_ms,
@@ -895,6 +913,9 @@ fn pack_preflight(
         && recent_sessions.is_empty()
         && vault_notes.is_empty()
     {
+        if !prompt.contains("nada confiável encontrado") {
+            prompt.push_str("\nnada confiável encontrado\n");
+        }
         Some("nada confiável encontrado".to_owned())
     } else {
         code_notice
@@ -1070,6 +1091,8 @@ pub struct CodeSearchRequest {
     pub limit: usize,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 fn default_code_limit() -> usize {
@@ -1130,10 +1153,12 @@ pub async fn code_search_post(
     let low_conf = resp.low_confidence;
     let ops_tel = Arc::clone(&layer.ops);
     let sess_id = req.session_id.clone();
+    let client_name = req.client.clone();
     tokio::task::spawn_blocking(move || {
         ops_tel.record_telemetry(
             "search_code",
             sess_id.as_deref(),
+            client_name.as_deref(),
             tokens_sent,
             cited,
             took_ms,
@@ -1148,6 +1173,10 @@ pub struct CodeGraphRequest {
     pub symbol: String,
     #[serde(default)]
     pub repo: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 pub async fn code_graph_post(
@@ -1175,8 +1204,18 @@ pub async fn code_graph_post(
         .collect();
     cited.extend(res.callers.iter().take(6).map(|c| c.file_path.clone()));
     let ops_tel = Arc::clone(&layer.ops);
+    let sess_id = req.session_id.clone();
+    let client_name = req.client.clone();
     tokio::task::spawn_blocking(move || {
-        ops_tel.record_telemetry("code_graph", None, tokens_sent, cited, took_ms, false);
+        ops_tel.record_telemetry(
+            "code_graph",
+            sess_id.as_deref(),
+            client_name.as_deref(),
+            tokens_sent,
+            cited,
+            took_ms,
+            false,
+        );
     });
     Ok(Json(res))
 }
@@ -1396,6 +1435,34 @@ mod tests {
         assert!(
             v.get("pitfalls").is_none(),
             "compact default preflight must omit structured lists"
+        );
+    }
+
+    #[test]
+    fn tdd_p2_8_empty_preflight_prompt_block_says_nada_confiavel() {
+        let packed = pack_preflight(
+            "nonexistent_xyzzy_feature".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec!["índice desatualizado: aginus".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            2.1,
+        );
+        assert_eq!(packed.notice.as_deref(), Some("nada confiável encontrado"));
+        assert!(
+            packed.prompt_block.contains("nada confiável encontrado"),
+            "empty preflight prompt_block must explicitly say 'nada confiável encontrado', got:\n{}",
+            packed.prompt_block
         );
     }
 }

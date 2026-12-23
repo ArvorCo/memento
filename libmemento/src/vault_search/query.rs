@@ -19,6 +19,7 @@ const STOPWORDS: &[&str] = &[
 
 #[derive(Clone, Debug)]
 pub(super) struct TermItem {
+    pub(super) raw: String,
     pub(super) folded: String,
     pub(super) phrase: bool,
 }
@@ -184,7 +185,11 @@ impl Terms {
             };
             terms.extend(words.into_iter().map(|text| {
                 let folded = fold_lowercase(&text);
-                TermItem { folded, phrase }
+                TermItem {
+                    raw: text,
+                    folded,
+                    phrase,
+                }
             }));
         }
         Self(terms)

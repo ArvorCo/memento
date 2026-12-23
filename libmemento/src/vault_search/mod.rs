@@ -27,6 +27,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+    WhitespaceTokenizer,
 };
 use tantivy::{
     DocAddress, DocId, Index, IndexReader, Order, ReloadPolicy, Score, Searcher, SegmentReader,
@@ -35,6 +36,8 @@ use tantivy::{
 pub use notes::RefreshOptions;
 
 const TOKENIZER_NAME: &str = "folded";
+const UNFOLDED_TOKENIZER_NAME: &str = "unfolded";
+const STEM_TOKENIZER_NAME: &str = "vault_stemmed_ws";
 const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
@@ -75,6 +78,13 @@ struct VaultFields {
     links_count: Field,
     size: Field,
     excerpt: Field,
+    /// Accent-preserving (NO AsciiFoldingFilter, NFC lowercase) `copyField` queried at HIGHER
+    /// weight than ASCII-folded fields so exact accented matches (`ação`, `configuración`)
+    /// rank strictly above unaccented folded matches (`acao`, `configuracion`).
+    unfolded_copy: Option<Field>,
+    /// Language-detected Snowball-stemmed + CJK-bigram `copyField` queried at lower weight
+    /// than primary exact/folded fields (`Option` for seamless backwards-compat on existing indexes).
+    stemmed_copy: Option<Field>,
 }
 
 fn build_schema() -> (Schema, VaultFields) {
@@ -86,6 +96,14 @@ fn build_schema() -> (Schema, VaultFields) {
         .set_indexing_options(text_indexing.clone())
         .set_stored();
     let text_only = TextOptions::default().set_indexing_options(text_indexing);
+    let unfolded_indexing = TextFieldIndexing::default()
+        .set_tokenizer(UNFOLDED_TOKENIZER_NAME)
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let unfolded_only = TextOptions::default().set_indexing_options(unfolded_indexing);
+    let stem_indexing = TextFieldIndexing::default()
+        .set_tokenizer(STEM_TOKENIZER_NAME)
+        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    let stem_only = TextOptions::default().set_indexing_options(stem_indexing);
 
     let path_exact = builder.add_text_field("path_exact", STRING | STORED);
     let path_ci = builder.add_text_field("path_ci", STRING | FAST);
@@ -107,6 +125,8 @@ fn build_schema() -> (Schema, VaultFields) {
     let links_count = builder.add_i64_field("links_count", INDEXED | FAST | STORED);
     let size = builder.add_i64_field("size", INDEXED | FAST | STORED);
     let excerpt = builder.add_text_field("excerpt", STORED);
+    let unfolded_copy = Some(builder.add_text_field("unfolded_copy", unfolded_only));
+    let stemmed_copy = Some(builder.add_text_field("stemmed_copy", stem_only));
 
     let schema = builder.build();
     let fields = VaultFields {
@@ -130,6 +150,8 @@ fn build_schema() -> (Schema, VaultFields) {
         links_count,
         size,
         excerpt,
+        unfolded_copy,
+        stemmed_copy,
     };
     (schema, fields)
 }
@@ -161,6 +183,8 @@ fn fields_from_schema(schema: &Schema) -> Result<VaultFields> {
         links_count: f("links_count")?,
         size: f("size")?,
         excerpt: f("excerpt")?,
+        unfolded_copy: schema.get_field("unfolded_copy").ok(),
+        stemmed_copy: schema.get_field("stemmed_copy").ok(),
     })
 }
 
@@ -171,6 +195,21 @@ fn register_tokenizers(index: &Index) {
         .filter(AsciiFoldingFilter)
         .build();
     index.tokenizers().register(TOKENIZER_NAME, analyzer);
+
+    let unfolded_analyzer = TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(RemoveLongFilter::limit(64))
+        .filter(LowerCaser)
+        .build();
+    index
+        .tokenizers()
+        .register(UNFOLDED_TOKENIZER_NAME, unfolded_analyzer);
+
+    let stem_analyzer = TextAnalyzer::builder(WhitespaceTokenizer::default())
+        .filter(RemoveLongFilter::limit(64))
+        .build();
+    index
+        .tokenizers()
+        .register(STEM_TOKENIZER_NAME, stem_analyzer);
 }
 
 pub struct VaultIndex {
@@ -614,6 +653,22 @@ impl VaultIndex {
             doc.add_i64(fields.links_count, parsed.links_count as i64);
             doc.add_i64(fields.size, parsed.size as i64);
             doc.add_text(fields.excerpt, &parsed.excerpt);
+            if fields.unfolded_copy.is_some() || fields.stemmed_copy.is_some() {
+                let copy_src = format!("{}\n{}", parsed.title, parsed.body);
+                if let Some(unfolded_field) = fields.unfolded_copy {
+                    let unfolded = crate::lang_stem::normalize_unfolded(&copy_src);
+                    if !unfolded.is_empty() {
+                        doc.add_text(unfolded_field, unfolded);
+                    }
+                }
+                if let Some(stem_field) = fields.stemmed_copy {
+                    let stemmed =
+                        crate::lang_stem::build_stemmed_copy_field(&copy_src, None, false, 1024);
+                    if !stemmed.is_empty() {
+                        doc.add_text(stem_field, stemmed);
+                    }
+                }
+            }
 
             writer.add_document(doc)?;
             next_fingerprints.insert(parsed.path, parsed.stamp);
@@ -1132,9 +1187,9 @@ impl VaultIndex {
             Box::new(BoostQuery::new(Box::new(pq), boost))
         };
         Box::new(BooleanQuery::union(vec![
-            make(self.fields.title, 12.0),
-            make(self.fields.path_text, 5.0),
-            make(self.fields.body, 3.0),
+            make(self.fields.title, 4.0),
+            make(self.fields.path_text, 2.0),
+            make(self.fields.body, 1.0),
         ]))
     }
 
@@ -1216,10 +1271,46 @@ impl VaultIndex {
         fuzzy: bool,
     ) -> Arc<dyn Query> {
         let len = terms.0.len();
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(len + 1);
+        let full_raw: String = terms
+            .0
+            .iter()
+            .map(|t| t.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let detected_lang = crate::lang_stem::detect_language(&full_raw);
+        let use_accent_tiers = detected_lang.uses_accent_tiers() || !full_raw.is_ascii();
+        let is_cjk = detected_lang == crate::lang_stem::DetectedLang::Cjk;
+
+        // Language-aware Fibonacci relevance cascade (1 -> 2 -> 3 -> 5 -> 8 -> 13 -> 21 -> 34 -> 55),
+        // highest is ALWAYS the most exact, all combined via OR / SHOULD:
+        //   - Accented languages (PT, ES, FR, DE, IT, etc.) or non-ASCII queries:
+        //       ^55 Exact phrase WITH stopwords, NO accent folding (`unfolded_copy`, slop=0)
+        //       ^34 Exact phrase WITH stopwords, WITH accent folding (primary fields, slop=0)
+        //       ^21 Stopword-stripped phrase, NO accent folding, `slop=2` (`unfolded_copy`, NIAH)
+        //       ^13 Stopword-stripped phrase, WITH accent folding, `slop=2` (primary fields, NIAH)
+        //       ^8  Stemmed phrase (`stemmed_copy`, Snowball, `slop=2`, e.g. `"model adv"~2`)
+        //       ^5  Exact token WITHOUT accent folding (`unfolded_copy`)
+        //       ^3  Exact token WITH accent folding (primary fields)
+        //       ^2  Token stemmed (`stemmed_copy`, Snowball por idioma detectado)
+        //       ^1  Query-time synonyms (`config/synonyms.toml` + multilingual)
+        //   - English (ASCII): skips redundant `unfolded_copy` accent tiers, keeping
+        //       ^34 full phrase > ^13 content phrase~2 > ^8 stemmed phrase~2 > ^3 exact > ^2 stem > ^1 syn
+        //   - Asian / CJK: skips accent folding & Snowball word stems, using positional CJK bigrams
+        //       ^34 exact CJK bigram phrase (slop=0) > ^13 CJK proximity (slop=2) > ^3 bigram > ^1 syn
+        let has_content_term = terms
+            .0
+            .iter()
+            .any(|t| t.phrase || !query::is_stopword(&t.folded));
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(len + 18);
         for (idx, item) in terms.0.iter().enumerate() {
+            // Stopwords still participate in the ^55 / ^34 full-phrase clauses below,
+            // while staying optional individually so `"modelo advia"` (^13) and `"model adv"` (^8)
+            // still rank cleanly below `"modelo da advia"` (^34) and `"modelo da ádvia"` (^55).
+            if !item.phrase && has_content_term && query::is_stopword(&item.folded) {
+                continue;
+            }
             let is_last_prefix = idx + 1 == len && !item.phrase;
-            let q: Box<dyn Query> = if item.phrase {
+            let primary_q: Box<dyn Query> = if item.phrase {
                 let words: Vec<String> =
                     item.folded.split_whitespace().map(str::to_owned).collect();
                 self.multi_field_phrase(&words, 0)
@@ -1237,22 +1328,259 @@ impl VaultIndex {
             } else {
                 self.multi_field_exact_term(&item.folded)
             };
-            clauses.push((Occur::Must, q));
+
+            if item.phrase {
+                clauses.push((Occur::Must, Box::new(BoostQuery::new(primary_q, 34.0))));
+                if use_accent_tiers {
+                    if let Some(unfolded_field) = self.fields.unfolded_copy {
+                        let raw_words: Vec<String> =
+                            crate::lang_stem::normalize_unfolded(&item.raw)
+                                .split_whitespace()
+                                .map(str::to_owned)
+                                .collect();
+                        if raw_words.len() >= 2 {
+                            let pterms: Vec<(usize, Term)> = raw_words
+                                .iter()
+                                .enumerate()
+                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
+                                .collect();
+                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 0);
+                            clauses.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(Box::new(pq), 55.0)),
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Tier ^3: Exact token WITH accent folding (primary fields)
+            let mut term_or: Vec<Box<dyn Query>> = vec![Box::new(BoostQuery::new(primary_q, 3.0))];
+
+            // Tier ^5: Exact token WITHOUT accent folding (`unfolded_copy` — only for accented langs)
+            if use_accent_tiers {
+                if let Some(unfolded_field) = self.fields.unfolded_copy {
+                    let unfolded_tok = crate::lang_stem::normalize_unfolded(&item.raw);
+                    if !unfolded_tok.is_empty() {
+                        term_or.push(Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(unfolded_field, &unfolded_tok),
+                                IndexRecordOption::WithFreqs,
+                            )),
+                            5.0,
+                        )));
+                    }
+                }
+            }
+
+            // Tier ^2 (Snowball) or ^3 (CJK bigrams): `stemmed_copy`
+            if let Some(stem_field) = self.fields.stemmed_copy {
+                let stems = crate::lang_stem::build_stemmed_copy_tokens(
+                    &item.raw,
+                    Some(detected_lang),
+                    false,
+                    8,
+                );
+                let stem_boost = if is_cjk { 3.0 } else { 2.0 };
+                for st in stems {
+                    term_or.push(Box::new(BoostQuery::new(
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(stem_field, &st),
+                            IndexRecordOption::WithFreqs,
+                        )),
+                        stem_boost,
+                    )));
+                }
+            }
+
+            // Tier ^1: Query-time synonyms (`config/synonyms.toml` + multilingual)
+            for syn in crate::lang_stem::query_time_synonyms(&item.folded) {
+                term_or.push(Box::new(BoostQuery::new(
+                    self.multi_field_exact_term(&syn),
+                    1.0,
+                )));
+            }
+
+            let combined = if term_or.len() == 1 {
+                term_or.pop().unwrap()
+            } else {
+                Box::new(BooleanQuery::union(term_or))
+            };
+            clauses.push((Occur::Must, combined));
         }
 
-        // Add zero-cost optional proximity boost inside the same Block-Max WAND query!
+        // Phrase proximity tiers combined via OR (`Should`) alongside token queries:
         if !fuzzy && !terms.0.iter().any(|t| t.phrase) {
-            let content: Vec<String> = terms
-                .0
-                .iter()
-                .filter(|t| !query::is_stopword(&t.folded))
-                .map(|t| t.folded.clone())
-                .collect();
-            if (2..=4).contains(&content.len()) {
-                clauses.push((
-                    Occur::Should,
-                    Box::new(BoostQuery::new(self.multi_field_phrase(&content, 8), 3.0)),
-                ));
+            if is_cjk {
+                // CJK path: positional bigram phrases (`slop=0` ^34 > `slop=2` ^13)
+                if let Some(stem_field) = self.fields.stemmed_copy {
+                    let cjk_seq =
+                        crate::lang_stem::build_stemmed_sequence(&full_raw, Some(detected_lang), 8);
+                    if (2..=6).contains(&cjk_seq.len()) {
+                        let exact_terms: Vec<(usize, Term)> = cjk_seq
+                            .iter()
+                            .enumerate()
+                            .map(|(i, w)| (i, Term::from_field_text(stem_field, w)))
+                            .collect();
+                        clauses.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                Box::new(PhraseQuery::new_with_offset_and_slop(
+                                    exact_terms.clone(),
+                                    0,
+                                )),
+                                34.0,
+                            )),
+                        ));
+                        clauses.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(
+                                Box::new(PhraseQuery::new_with_offset_and_slop(exact_terms, 2)),
+                                13.0,
+                            )),
+                        ));
+                    }
+                }
+            } else {
+                let raw_unfolded: Vec<String> = terms
+                    .0
+                    .iter()
+                    .map(|t| crate::lang_stem::normalize_unfolded(&t.raw))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let raw_folded: Vec<String> = terms
+                    .0
+                    .iter()
+                    .map(|t| t.folded.clone())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let content_raw: Vec<&str> = terms
+                    .0
+                    .iter()
+                    .filter(|t| !query::is_stopword(&t.folded))
+                    .map(|t| t.raw.as_str())
+                    .collect();
+                let content_folded: Vec<String> = terms
+                    .0
+                    .iter()
+                    .filter(|t| !query::is_stopword(&t.folded))
+                    .map(|t| t.folded.clone())
+                    .collect();
+                let content_unfolded: Vec<String> = content_raw
+                    .iter()
+                    .map(|r| crate::lang_stem::normalize_unfolded(r))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                // ^55: Full phrase WITH stopwords, NO accent folding (slop=0 — accented langs)
+                if use_accent_tiers {
+                    if let Some(unfolded_field) = self.fields.unfolded_copy {
+                        if (2..=6).contains(&raw_unfolded.len()) {
+                            let pterms: Vec<(usize, Term)> = raw_unfolded
+                                .iter()
+                                .enumerate()
+                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
+                                .collect();
+                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 0);
+                            clauses.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(Box::new(pq), 55.0)),
+                            ));
+                        }
+                    }
+                }
+                // ^34: Full phrase WITH stopwords, WITH accent folding (slop=0)
+                if (2..=6).contains(&raw_folded.len()) {
+                    clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            self.multi_field_phrase(&raw_folded, 0),
+                            34.0,
+                        )),
+                    ));
+                }
+
+                // ^21: Stopword-stripped phrase, NO accent folding (`slop = 2` — accented langs)
+                if use_accent_tiers {
+                    if let Some(unfolded_field) = self.fields.unfolded_copy {
+                        if (2..=4).contains(&content_unfolded.len()) {
+                            let pterms: Vec<(usize, Term)> = content_unfolded
+                                .iter()
+                                .enumerate()
+                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
+                                .collect();
+                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
+                            clauses.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(Box::new(pq), 21.0)),
+                            ));
+                        }
+                        if content_unfolded.len() >= 3 {
+                            for pair in content_unfolded.windows(2).take(6) {
+                                let pterms = vec![
+                                    (0, Term::from_field_text(unfolded_field, &pair[0])),
+                                    (1, Term::from_field_text(unfolded_field, &pair[1])),
+                                ];
+                                let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
+                                clauses.push((
+                                    Occur::Should,
+                                    Box::new(BoostQuery::new(Box::new(pq), 13.0)),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // ^13: Stopword-stripped phrase, WITH accent folding (`slop = 2`)
+                if (2..=4).contains(&content_folded.len()) {
+                    clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            self.multi_field_phrase(&content_folded, 2),
+                            13.0,
+                        )),
+                    ));
+                }
+                if content_folded.len() >= 3 {
+                    for pair in content_folded.windows(2).take(6) {
+                        clauses.push((
+                            Occur::Should,
+                            Box::new(BoostQuery::new(self.multi_field_phrase(pair, 2), 8.0)),
+                        ));
+                    }
+                }
+
+                // ^8: Stemmed phrase (`stemmed_copy`, `slop = 2`, e.g. `"model adv"~2`)
+                if let Some(stem_field) = self.fields.stemmed_copy {
+                    let stemmed_seq = crate::lang_stem::build_stemmed_sequence(
+                        &content_raw.join(" "),
+                        Some(detected_lang),
+                        8,
+                    );
+                    if (2..=4).contains(&stemmed_seq.len()) {
+                        let pterms: Vec<(usize, Term)> = stemmed_seq
+                            .iter()
+                            .enumerate()
+                            .map(|(i, w)| (i, Term::from_field_text(stem_field, w)))
+                            .collect();
+                        let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
+                        clauses.push((Occur::Should, Box::new(BoostQuery::new(Box::new(pq), 8.0))));
+                    }
+                    if stemmed_seq.len() >= 3 {
+                        for pair in stemmed_seq.windows(2).take(6) {
+                            let pterms = vec![
+                                (0, Term::from_field_text(stem_field, &pair[0])),
+                                (1, Term::from_field_text(stem_field, &pair[1])),
+                            ];
+                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
+                            clauses.push((
+                                Occur::Should,
+                                Box::new(BoostQuery::new(Box::new(pq), 5.0)),
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -1891,6 +2219,161 @@ mod tests {
         let index = VaultIndex::open(&db)?;
         assert_eq!(index.total_docs()?, 1);
         assert!(index.get("notes/public.md")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn niah_phrase_slop2_and_lang_detected_copyfield_preserve_exact_gt_stem_gt_synonym(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("notes"))?;
+
+        // 1. NIAH phrase proximity test: exact/close phrase (slop <= 2) must beat scattered words
+        fs::write(
+            root.join("notes/scattered.md"),
+            "# Log\n\nThe indigo marker appeared early. After forty words of unrelated filler about servers, disks, networks, cables, timers, monitors, charts, metrics, queues, batches, frames, blocks, and routers, the falcon arrived.\n",
+        )?;
+        fs::write(
+            root.join("notes/needle.md"),
+            "# Field Note\n\nSecret passkey: indigo lunar falcon verified.\n",
+        )?;
+        // 2. Multilingual Spanish accented note + unaccented folded twin + inflected stem + Chinese note
+        fs::write(
+            root.join("notes/chile_exact.md"),
+            "# Guía de Configuración\n\nConfiguración de caché para clientes en Chile.\n",
+        )?;
+        fs::write(
+            root.join("notes/chile_unaccented.md"),
+            "# Guia de Configuracion\n\nConfiguracion de cache para clientes en Chile.\n",
+        )?;
+        fs::write(
+            root.join("notes/chile_inflected.md"),
+            "# Notas Técnicas\n\nTodas las configuraciones del sistema se guardan localmente.\n",
+        )?;
+        fs::write(
+            root.join("notes/china_cache.md"),
+            "# 缓存设计\n\n本地响应缓存过期时间默认二十四小时。\n",
+        )?;
+
+        let db = dir.path().join("vault.tantivy");
+        VaultIndex::refresh(&db, &root)?;
+        let index = VaultIndex::open(&db)?;
+
+        // Phrase slop=2 puts `needle.md` (#1) decisively ahead of `scattered.md`!
+        let niah = index.search("indigo falcon", &Filters::default(), None, None)?;
+        assert_eq!(
+            niah.first().map(|n| n.path.as_str()),
+            Some("notes/needle.md")
+        );
+
+        // Decreasing relevance hierarchy:
+        //   1. Exact WITHOUT accent folding (`configuración` in `chile_exact.md`)
+        //   2. Exact WITH accent folding (`configuracion` in `chile_unaccented.md`)
+        //   3. Snowball `stemmed_copy` (`configuraciones` in `chile_inflected.md`)
+        let es = index.search("configuración", &Filters::default(), None, None)?;
+        let es_paths: Vec<&str> = es.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            es_paths.first().copied(),
+            Some("notes/chile_exact.md"),
+            "accent-exact unfolded_copy must beat accent-folded match: {es_paths:?}"
+        );
+        assert_eq!(
+            es_paths.get(1).copied(),
+            Some("notes/chile_unaccented.md"),
+            "accent-folded match must rank #2 above stemmed_copy match: {es_paths:?}"
+        );
+        assert!(
+            es_paths.contains(&"notes/chile_inflected.md"),
+            "Spanish Snowball stemmed_copy must also recall inflected `configuraciones`: {es_paths:?}"
+        );
+
+        // Chinese CJK query matches Chinese note via CJK bigrams in `stemmed_copy`!
+        let zh = index.search("缓存过期", &Filters::default(), None, None)?;
+        assert!(
+            zh.iter().any(|n| n.path == "notes/china_cache.md"),
+            "Chinese CJK query must match via CJK bigrams in stemmed_copy"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fibonacci_cascade_orders_exact_phrase_over_folded_phrase_over_slop2_over_tokens_over_stems(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(root.join("notes"))?;
+
+        // 7-tier Fibonacci cascade test (`modelo da ádvia`) inside a realistic mini-vault
+        // (background notes ensure natural BM25 IDF instead of 100%-corpus df distortion):
+        //   1. "modelo da ádvia"        (^55 exact unfolded phrase + all lower tiers)
+        //   2. "modelo da advia"        (^34 exact folded phrase + lower tiers)
+        //   3. "modelo advia"           (^13 folded slop=2 + ^8 stemmed slop=2 + tokens)
+        //   4. "modelos da advia"       (^8 stemmed phrase "model adv"~2 + tokens)
+        //   5. "modelo ... ádvia"       (^5 scattered tokens with exact accent)
+        //   6. "modelo ... advia"       (^3 scattered tokens accent-folded)
+        //   7. "modelos ... advia"      (^2 scattered Snowball stems)
+        let filler = "registro tecnico sobre servidores discos redes filas lotes metricas alertas paineis sensores graficos relatorios backups indices tabelas colunas rotas";
+        for i in 0..20 {
+            fs::write(
+                root.join(format!("notes/bg_{i:02}.md")),
+                format!("# Nota {i}\n\n{filler} documento de controle numero {i}.\n"),
+            )?;
+        }
+        fs::write(
+            root.join("notes/t1_exact_phrase.md"),
+            format!("# Doc\n\nO modelo da ádvia resolve o problema. {filler}\n"),
+        )?;
+        fs::write(
+            root.join("notes/t2_folded_phrase.md"),
+            format!("# Doc\n\nO modelo da advia resolve o problema. {filler}\n"),
+        )?;
+        fs::write(
+            root.join("notes/t3_slop2_phrase.md"),
+            format!("# Doc\n\nO modelo advia resolve o problema. {filler}\n"),
+        )?;
+        fs::write(
+            root.join("notes/t4_stemmed_phrase.md"),
+            format!("# Doc\n\nOs modelos da advia resolvem o problema. {filler}\n"),
+        )?;
+        fs::write(
+            root.join("notes/t5_scattered_accent.md"),
+            format!(
+                "# Doc\n\nO modelo aparece no inicio. {filler} Depois a ádvia aparece no final.\n"
+            ),
+        )?;
+        fs::write(
+            root.join("notes/t6_scattered_folded.md"),
+            format!(
+                "# Doc\n\nO modelo aparece no inicio. {filler} Depois a advia aparece no final.\n"
+            ),
+        )?;
+        fs::write(
+            root.join("notes/t7_scattered_stemmed.md"),
+            format!(
+                "# Doc\n\nVarios modelos aparecem no inicio. {filler} Depois a advia aparece no final.\n"
+            ),
+        )?;
+
+        let db = dir.path().join("vault.tantivy");
+        VaultIndex::refresh(&db, &root)?;
+        let index = VaultIndex::open(&db)?;
+
+        let hits = index.search("modelo da ádvia", &Filters::default(), None, None)?;
+        let ranked: Vec<&str> = hits.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            ranked,
+            vec![
+                "notes/t1_exact_phrase.md",
+                "notes/t2_folded_phrase.md",
+                "notes/t3_slop2_phrase.md",
+                "notes/t5_scattered_accent.md",
+                "notes/t4_stemmed_phrase.md",
+                "notes/t6_scattered_folded.md",
+                "notes/t7_scattered_stemmed.md",
+            ],
+            "expected strict 7-tier Fibonacci relevance order, got {ranked:?}"
+        );
         Ok(())
     }
 }

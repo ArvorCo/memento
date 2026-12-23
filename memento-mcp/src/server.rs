@@ -1,5 +1,10 @@
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use rmcp::model::{InitializeRequestParams, InitializeResult};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde_json::Value;
 
 use crate::client::DaemonClient;
@@ -43,6 +48,8 @@ const MINIMAL_TOOLS: &[&str] = &[
 pub struct MementoMcp {
     client: DaemonClient,
     tool_router: ToolRouter<Self>,
+    process_session_id: String,
+    client_label: Arc<RwLock<Option<String>>>,
 }
 
 impl MementoMcp {
@@ -63,16 +70,80 @@ impl MementoMcp {
                 router.remove_route(&name);
             }
         }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let process_session_id = format!("mcp-{}-{:x}", std::process::id(), ts);
         Self {
             client: DaemonClient::from_environment(),
             tool_router: router,
+            process_session_id,
+            client_label: Arc::new(RwLock::new(None)),
         }
     }
 
-    fn session_id() -> Option<String> {
-        std::env::var("MEMENTO_SESSION_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+    /// Resolve a real per-conversation session ID (env override from host runtime, or
+    /// unique per-MCP-process ID so every call in one conversation correlates cleanly).
+    pub fn resolve_session_id(&self) -> String {
+        for var in [
+            "MEMENTO_SESSION_ID",
+            "CLAUDE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "T3_THREAD_ID",
+            "OPENCLAW_SESSION_ID",
+            "AGINUS_SESSION_ID",
+        ] {
+            if let Ok(v) = std::env::var(var) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+        if let Some(cl) = self.resolve_client() {
+            let clean: String = cl
+                .chars()
+                .take(24)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            return format!("{}-{}", clean.trim_matches('-'), self.process_session_id);
+        }
+        self.process_session_id.clone()
+    }
+
+    /// Resolve the connected MCP client identity (from MCP `initialize.client_info`,
+    /// or `MEMENTO_CLIENT` / host runtime env vars).
+    pub fn resolve_client(&self) -> Option<String> {
+        if let Ok(guard) = self.client_label.read() {
+            if let Some(label) = guard.as_ref() {
+                return Some(label.clone());
+            }
+        }
+        if let Ok(v) = std::env::var("MEMENTO_CLIENT") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        for (var, name) in [
+            ("CLAUDE_SESSION_ID", "claude-code"),
+            ("CODEX_THREAD_ID", "codex"),
+            ("T3_THREAD_ID", "t3-code"),
+            ("OPENCLAW_SESSION_ID", "openclaw"),
+            ("AGINUS_SESSION_ID", "aginus"),
+        ] {
+            if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
+                return Some(name.to_owned());
+            }
+        }
+        Some("memento-mcp".to_owned())
     }
 }
 
@@ -260,7 +331,8 @@ impl MementoMcp {
                     "include_code": request.include_code.unwrap_or(true),
                     "include_vault": request.include_vault.unwrap_or(true),
                     "verbose": verbose,
-                    "session_id": Self::session_id(),
+                    "session_id": self.resolve_session_id(),
+                    "client": self.resolve_client(),
                 }),
             )
             .await
@@ -299,6 +371,8 @@ impl MementoMcp {
                     "error": request.error,
                     "repo": request.repo,
                     "limit": request.limit.unwrap_or(5).clamp(1, 20),
+                    "session_id": self.resolve_session_id(),
+                    "client": self.resolve_client(),
                 }),
             )
             .await
@@ -395,7 +469,8 @@ impl MementoMcp {
                     "kind": request.kind,
                     "include_tests": request.include_tests.unwrap_or(false),
                     "limit": request.limit.unwrap_or(6).clamp(1, 20),
-                    "session_id": Self::session_id(),
+                    "session_id": self.resolve_session_id(),
+                    "client": self.resolve_client(),
                 }),
             )
             .await
@@ -428,6 +503,8 @@ impl MementoMcp {
                 &serde_json::json!({
                     "symbol": request.symbol,
                     "repo": request.repo,
+                    "session_id": self.resolve_session_id(),
+                    "client": self.resolve_client(),
                 }),
             )
             .await
@@ -565,9 +642,30 @@ impl MementoMcp {
 #[tool_handler(
     router = self.tool_router,
     name = "memento-mcp",
-    instructions = "Use memento_preflight when resuming work, checking decisions/known errors, or answering codebase questions without a filename. Use memento_search_code for conceptual code questions when you do not know the file or exact symbol. For a known exact identifier or filename, direct text search (rg/grep) is faster. Save verified fixes, commands, decisions, and handoffs with memento_remember."
+    instructions = "For conceptual questions, resuming work, decisions, or known errors, call memento_preflight or memento_search_code before any other tool. Open files only for what is still missing. For a known exact identifier or filename, direct text search (rg/grep) is faster. Save verified fixes, commands, decisions, and handoffs with memento_remember."
 )]
-impl ServerHandler for MementoMcp {}
+impl ServerHandler for MementoMcp {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        let name = request.client_info.name.trim();
+        let ver = request.client_info.version.trim();
+        if !name.is_empty() {
+            let label = if ver.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}/{ver}")
+            };
+            if let Ok(mut guard) = self.client_label.write() {
+                *guard = Some(label);
+            }
+        }
+        context.peer.set_peer_info(request.clone());
+        Ok(self.get_info())
+    }
+}
 
 fn format_compact_code_search(val: &Value) -> String {
     let mut out = String::new();
@@ -799,6 +897,25 @@ mod tests {
                 || instructions.contains("rg")
                 || instructions.contains("text search"),
             "instructions must clarify when direct text search suffices for known identifiers"
+        );
+    }
+
+    #[test]
+    fn tdd_p1_6_and_p2_9_instructions_and_non_default_session_tracking() {
+        let server = MementoMcp::with_profile(McpProfile::Minimal);
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        assert!(
+            instructions.contains("Open files only for what is still missing."),
+            "instructions must include 'Open files only for what is still missing.': {instructions}"
+        );
+        assert!(
+            instructions.to_lowercase().contains("before any other tool"),
+            "instructions must mention calling preflight/search_code before any other tool for conceptual questions: {instructions}"
+        );
+        let sid = server.resolve_session_id();
+        assert!(
+            !sid.is_empty() && sid != "default",
+            "MCP server must emit a real per-session ID, never 'default', got `{sid}`"
         );
     }
 }

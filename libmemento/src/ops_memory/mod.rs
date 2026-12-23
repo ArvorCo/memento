@@ -199,6 +199,8 @@ pub struct TelemetryEvent {
     pub timestamp: i64,
     pub tool: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     pub tokens_sent: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths_cited: Vec<String>,
@@ -224,6 +226,8 @@ pub struct TelemetrySummary {
     pub unique_paths_cited: usize,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub by_tool: HashMap<String, ToolTelemetryStats>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub by_client: HashMap<String, ToolTelemetryStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<TelemetryEvent>,
 }
@@ -761,10 +765,12 @@ impl OpsStore {
     }
 
     /// Append a local, privacy-safe tool invocation event (NO query/question text is ever logged).
+    #[allow(clippy::too_many_arguments)]
     pub fn record_telemetry(
         &self,
         tool: &str,
         session_id: Option<&str>,
+        client: Option<&str>,
         tokens_sent: usize,
         paths_cited: Vec<String>,
         took_ms: f64,
@@ -782,14 +788,19 @@ impl OpsStore {
                 }
             }
         }
+        let clean_client = client
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let event = TelemetryEvent {
             timestamp: now_unix(),
             tool: tool.to_owned(),
             session_id: session_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("default")
+                .unwrap_or("unknown")
                 .to_owned(),
+            client: clean_client,
             tokens_sent,
             paths_cited: dedup_paths,
             took_ms: (took_ms * 100.0).round() / 100.0,
@@ -819,6 +830,7 @@ impl OpsStore {
         let mut total_took_ms = 0.0f64;
         let mut unique_paths: HashSet<String> = HashSet::new();
         let mut by_tool_acc: HashMap<String, (usize, usize, f64)> = HashMap::new();
+        let mut by_client_acc: HashMap<String, (usize, usize, f64)> = HashMap::new();
 
         for ev in &events {
             total_tokens_sent += ev.tokens_sent;
@@ -830,22 +842,31 @@ impl OpsStore {
             e.0 += 1;
             e.1 += ev.tokens_sent;
             e.2 += ev.took_ms;
+            if let Some(cl) = &ev.client {
+                let ce = by_client_acc.entry(cl.clone()).or_default();
+                ce.0 += 1;
+                ce.1 += ev.tokens_sent;
+                ce.2 += ev.took_ms;
+            }
         }
 
-        let by_tool = by_tool_acc
-            .into_iter()
-            .map(|(tool, (calls, toks, ms))| {
-                (
-                    tool,
-                    ToolTelemetryStats {
-                        calls,
-                        total_tokens_sent: toks,
-                        avg_tokens_sent: toks / calls.max(1),
-                        avg_took_ms: ((ms / calls.max(1) as f64) * 100.0).round() / 100.0,
-                    },
-                )
-            })
-            .collect();
+        let to_stats = |acc: HashMap<String, (usize, usize, f64)>| {
+            acc.into_iter()
+                .map(|(k, (calls, toks, ms))| {
+                    (
+                        k,
+                        ToolTelemetryStats {
+                            calls,
+                            total_tokens_sent: toks,
+                            avg_tokens_sent: toks / calls.max(1),
+                            avg_took_ms: ((ms / calls.max(1) as f64) * 100.0).round() / 100.0,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let by_tool = to_stats(by_tool_acc);
+        let by_client = to_stats(by_client_acc);
 
         let recent_start = events.len().saturating_sub(20);
         let recent = events.drain(recent_start..).collect();
@@ -857,6 +878,7 @@ impl OpsStore {
             avg_took_ms: ((total_took_ms / total_calls.max(1) as f64) * 100.0).round() / 100.0,
             unique_paths_cited: unique_paths.len(),
             by_tool,
+            by_client,
             recent,
         }
     }
@@ -1154,6 +1176,7 @@ mod tests {
         store.record_telemetry(
             "preflight",
             Some("sess-1"),
+            Some("claude-code"),
             640,
             vec![
                 "src/response_cache.rs".to_owned(),
@@ -1165,6 +1188,7 @@ mod tests {
         store.record_telemetry(
             "search_code",
             Some("sess-1"),
+            Some("claude-code"),
             420,
             vec!["src/response_cache.rs".to_owned()],
             6.2,
@@ -1178,6 +1202,11 @@ mod tests {
         assert_eq!(stats.telemetry.unique_paths_cited, 2);
         assert_eq!(stats.telemetry.by_tool["preflight"].calls, 1);
         assert_eq!(stats.telemetry.by_tool["search_code"].calls, 1);
+        assert_eq!(stats.telemetry.by_client["claude-code"].calls, 2);
+        assert_eq!(
+            stats.telemetry.recent[0].client.as_deref(),
+            Some("claude-code")
+        );
 
         let raw_log = fs::read_to_string(dir.path().join("telemetry.jsonl"))?;
         assert!(!raw_log.contains("\"query\""));

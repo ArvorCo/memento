@@ -266,7 +266,48 @@ fn normalize_kind(raw: &str) -> Result<&'static str> {
     }
 }
 
+fn resolve_cli_session_and_client() -> (String, String) {
+    let client = std::env::var("MEMENTO_CLIENT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            for (var, name) in [
+                ("CLAUDE_SESSION_ID", "claude-code-cli"),
+                ("CODEX_THREAD_ID", "codex-cli"),
+                ("T3_THREAD_ID", "t3-code-cli"),
+                ("OPENCLAW_SESSION_ID", "openclaw-cli"),
+                ("AGINUS_SESSION_ID", "aginus-cli"),
+            ] {
+                if std::env::var(var).is_ok_and(|v| !v.trim().is_empty()) {
+                    return Some(name.to_owned());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| "memento-cli".to_owned());
+
+    for var in [
+        "MEMENTO_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "T3_THREAD_ID",
+        "OPENCLAW_SESSION_ID",
+        "AGINUS_SESSION_ID",
+        "TERM_SESSION_ID",
+        "TMUX_PANE",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return (t.to_owned(), client);
+            }
+        }
+    }
+    (format!("cli-pid{}", std::process::id()), client)
+}
+
 pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
+    let (session_id, client) = resolve_cli_session_and_client();
     let payload = json!({
         "task": args.task,
         "repo": args.repo,
@@ -274,6 +315,8 @@ pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
         "include_code": !args.no_code,
         "include_vault": !args.no_vault,
         "verbose": args.verbose,
+        "session_id": session_id,
+        "client": client,
     });
     let raw = client::post("/ops/preflight", &payload.to_string()).await?;
     if args.json {
@@ -298,10 +341,13 @@ pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
 }
 
 pub async fn run_diagnose(args: DiagnoseArgs) -> Result<()> {
+    let (session_id, client) = resolve_cli_session_and_client();
     let payload = json!({
         "error": args.error,
         "repo": args.repo,
         "limit": args.limit,
+        "session_id": session_id,
+        "client": client,
     });
     let raw = client::post("/ops/diagnose", &payload.to_string()).await?;
     if args.json {
@@ -679,12 +725,15 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             limit,
             json: as_json,
         } => {
+            let (session_id, client) = resolve_cli_session_and_client();
             let payload = json!({
                 "query": query,
                 "repo": repo,
                 "kind": kind,
                 "include_tests": include_tests,
                 "limit": limit,
+                "session_id": session_id,
+                "client": client,
             });
             let raw = client::post("/code/search", &payload.to_string()).await?;
             if as_json {
@@ -700,11 +749,11 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             }
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() {
-                if let Some(notice) = val.get("notice").and_then(Value::as_str) {
-                    println!("{notice} ({took:.2} ms)");
-                } else {
-                    println!("No matching code symbols ({took:.2} ms)");
-                }
+                let notice = val
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .unwrap_or("nada confiável encontrado");
+                println!("{notice} ({took:.2} ms)");
                 return Ok(());
             }
             println!("Code Symbols ({}, {:.2} ms):", hits.len(), took);
@@ -755,9 +804,12 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             repo,
             json: as_json,
         } => {
+            let (session_id, client) = resolve_cli_session_and_client();
             let payload = json!({
                 "symbol": symbol,
                 "repo": repo,
+                "session_id": session_id,
+                "client": client,
             });
             let raw = client::post("/code/graph", &payload.to_string()).await?;
             if as_json {
