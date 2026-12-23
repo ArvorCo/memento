@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -268,12 +269,25 @@ default_category = "outros"
 OPTIONAL_IMPORTS = """
 
 [[document_import.sources]]
+name = "vault-documents"
+enabled = true
+source = "__VAULT_ROOT__"
+destination = "converted/vault_docs"
+manifest = "documents-vault.json"
+include_extensions = [".pdf", ".doc", ".docx", ".odt", ".rtf", ".pptx", ".xlsx", ".html", ".csv", ".eml", ".mbox", ".ics", ".vcf", ".srt", ".vtt"]
+exclude_dirs = [".git", ".obsidian", ".trash", "converted", "node_modules", ".venv", "venv"]
+preserve_raw = false
+delete_removed = true
+tags = ["vault", "documents", "converted"]
+max_file_bytes = 104857600
+
+[[document_import.sources]]
 name = "personal-documents"
 enabled = false
-source = "__HOME__/Documents"
+source = "__DOCUMENTS__"
 destination = "converted/documents"
 manifest = "documents-personal.json"
-include_extensions = [".pdf", ".doc", ".docx", ".odt", ".rtf", ".pptx", ".xlsx", ".html", ".csv", ".json", ".ipynb"]
+include_extensions = [".pdf", ".doc", ".docx", ".odt", ".rtf", ".pptx", ".xlsx", ".html", ".csv", ".json", ".ipynb", ".eml", ".mbox", ".ics", ".vcf", ".srt", ".vtt"]
 exclude_dirs = [".git", ".obsidian", "node_modules", ".venv", "venv"]
 preserve_raw = false
 delete_removed = true
@@ -296,6 +310,63 @@ updated_at_column = "updated_at"
 tags = ["database", "notes"]
 delete_removed = true
 """
+
+
+def parse_xdg_user_dir(content: str, home: Path, key: str) -> Path | None:
+    prefix = f"{key}="
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or not line.startswith(prefix):
+            continue
+        value = line[len(prefix) :].strip().strip('"').strip("'")
+        if not value:
+            continue
+        if value == "$HOME":
+            return home
+        if value.startswith("$HOME/"):
+            return home / value[len("$HOME/") :]
+        return Path(value)
+    return None
+
+
+def detect_documents_dir(preset_name: str, home: Path | None = None) -> str:
+    """Resolve localized/redirected Documents dir on the active OS, or portable placeholder cross-OS."""
+    home_token = "${USERPROFILE}" if preset_name == "windows" else "${HOME}"
+    if home is None and preset_name != detect_preset_name():
+        return f"{home_token}/Documents"
+
+    base = home or Path.home()
+    if preset_name == "linux":
+        xdg_file = base / ".config" / "user-dirs.dirs"
+        if xdg_file.is_file():
+            resolved = parse_xdg_user_dir(
+                xdg_file.read_text(encoding="utf-8", errors="replace"),
+                base,
+                "XDG_DOCUMENTS_DIR",
+            )
+            if resolved and resolved.exists():
+                return str(resolved)
+        for name in ("Documents", "Documentos", "Dokumente", "Documenti"):
+            candidate = base / name
+            if candidate.exists():
+                return f"{home_token}/{name}" if home is None else str(candidate)
+        return f"{home_token}/Documents"
+
+    if preset_name == "windows":
+        for env_key in ("OneDriveCommercial", "OneDriveConsumer", "OneDrive"):
+            od = os.environ.get(env_key)
+            if od:
+                for sub in ("Documents", "Documentos"):
+                    candidate = Path(od) / sub
+                    if candidate.exists():
+                        return str(candidate).replace("\\", "/")
+        for rel in ("OneDrive/Documents", "OneDrive/Documentos", "Documents", "Documentos"):
+            candidate = base / rel
+            if candidate.exists():
+                return f"{home_token}/{rel}" if home is None else str(candidate).replace("\\", "/")
+        return f"{home_token}/Documents"
+
+    return f"{home_token}/Documents"
 
 
 def detect_preset_name() -> str:
@@ -325,12 +396,22 @@ def render_preset(
     state_dir: str | None = None,
 ) -> str:
     template = PRESET_TEMPLATES[preset_name]
-    rendered = template.format(
-        vault_root=_toml_string_content(vault_root or default_vault_root(preset_name)),
-        state_dir=_toml_string_content(state_dir or default_state_dir(preset_name)),
-    )
+    resolved_vault = _toml_string_content(vault_root or default_vault_root(preset_name))
+    resolved_state = _toml_string_content(state_dir or default_state_dir(preset_name))
     home = "${USERPROFILE}" if preset_name == "windows" else "${HOME}"
-    return rendered + OPTIONAL_IMPORTS.replace("__HOME__", home)
+    documents_dir = _toml_string_content(detect_documents_dir(preset_name))
+
+    rendered = template.format(
+        vault_root=resolved_vault,
+        state_dir=resolved_state,
+    )
+    rendered = rendered.replace(f'source = "{home}/Documents"', f'source = "{documents_dir}"', 1)
+    optional = (
+        OPTIONAL_IMPORTS.replace("__HOME__", home)
+        .replace("__DOCUMENTS__", documents_dir)
+        .replace("__VAULT_ROOT__", resolved_vault)
+    )
+    return rendered + optional
 
 
 def _toml_string_content(value: str) -> str:

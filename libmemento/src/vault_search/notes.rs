@@ -170,13 +170,12 @@ fn is_private_component(lower: &str) -> bool {
     if PRIVATE_NAMES.contains(&lower) || PRIVATE_NAMES.contains(&stem) {
         return true;
     }
-    stem.split(|ch: char| matches!(ch, '-' | '_' | '.' | ' '))
-        .any(|part| {
-            matches!(
-                part,
-                "private" | "privado" | "noindex" | "secrets" | "credentials" | "confidential"
-            )
-        })
+    stem.split(['-', '_', '.', ' ']).any(|part| {
+        matches!(
+            part,
+            "private" | "privado" | "noindex" | "secrets" | "credentials" | "confidential"
+        )
+    })
 }
 
 fn has_private_frontmatter(frontmatter: &str) -> bool {
@@ -203,7 +202,7 @@ fn has_private_frontmatter(frontmatter: &str) -> bool {
                         return true;
                     }
                 }
-                "tags" => {
+                "tags"
                     if val
                         .split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '-'))
                         .any(|t| {
@@ -211,10 +210,9 @@ fn has_private_frontmatter(frontmatter: &str) -> bool {
                                 t,
                                 "noindex" | "private" | "confidential" | "privado" | "restricted"
                             )
-                        })
-                    {
-                        return true;
-                    }
+                        }) =>
+                {
+                    return true;
                 }
                 _ => {}
             }

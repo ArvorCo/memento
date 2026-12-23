@@ -1103,7 +1103,7 @@ impl SessionStore {
                     .then_with(|| b.timestamp.cmp(&a.timestamp))
             });
         } else {
-            hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+            hits.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
         }
         hits.truncate(limit);
         Ok(hits)
@@ -1113,8 +1113,10 @@ impl SessionStore {
 fn create_fresh_index(index_dir: &Path) -> Result<(Index, SessionFields)> {
     fs::create_dir_all(index_dir)?;
     let (schema, fields) = build_schema();
-    let mut settings = IndexSettings::default();
-    settings.docstore_compression = Compressor::Zstd(ZstdCompressor::default());
+    let settings = IndexSettings {
+        docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+        ..Default::default()
+    };
     let index = Index::builder()
         .schema(schema)
         .settings(settings)
@@ -1141,7 +1143,7 @@ fn session_to_doc(rec: &SessionRecord, source_key: &str, f: SessionFields) -> Ta
     doc.add_text(f.title_text, &rec.title);
     doc.add_text(f.body_text, &rec.transcript);
     if !rec.files_touched.is_empty() {
-        doc.add_text(f.files_text, &rec.files_touched.join(" "));
+        doc.add_text(f.files_text, rec.files_touched.join(" "));
     }
 
     // Store compact record (without duplicating giant transcript in stored summary payload)

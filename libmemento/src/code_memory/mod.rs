@@ -455,7 +455,8 @@ impl CodeStore {
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let prev_map: HashMap<String, (HashMap<String, String>, HashMap<String, usize>)> = {
+        type PrevRepoMap = HashMap<String, (HashMap<String, String>, HashMap<String, usize>)>;
+        let prev_map: PrevRepoMap = {
             let guard = self
                 .inner
                 .lock()
@@ -576,34 +577,27 @@ impl CodeStore {
             }
         } else {
             let chunk_size = work_items.len().div_ceil(worker_count);
-            let batches: Vec<Vec<(usize, String, String, Vec<CodeSymbolRecord>)>> =
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in work_items.chunks(chunk_size) {
-                        let names = &repo_names;
-                        handles.push(scope.spawn(move || {
-                            let mut local = Vec::with_capacity(chunk.len());
-                            for (repo_idx, pf) in chunk {
-                                if let Ok(source) = fs::read_to_string(&pf.abs) {
-                                    if let Ok(syms) =
-                                        extract_file_symbols(pf.lang, &pf.rel, &source)
-                                    {
-                                        let recs =
-                                            to_records(&names[*repo_idx], &pf.rel, pf.lang, syms);
-                                        local.push((
-                                            *repo_idx,
-                                            pf.rel.clone(),
-                                            pf.stamp.clone(),
-                                            recs,
-                                        ));
-                                    }
+            type ParsedBatch = Vec<(usize, String, String, Vec<CodeSymbolRecord>)>;
+            let batches: Vec<ParsedBatch> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in work_items.chunks(chunk_size) {
+                    let names = &repo_names;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (repo_idx, pf) in chunk {
+                            if let Ok(source) = fs::read_to_string(&pf.abs) {
+                                if let Ok(syms) = extract_file_symbols(pf.lang, &pf.rel, &source) {
+                                    let recs =
+                                        to_records(&names[*repo_idx], &pf.rel, pf.lang, syms);
+                                    local.push((*repo_idx, pf.rel.clone(), pf.stamp.clone(), recs));
                                 }
                             }
-                            local
-                        }));
-                    }
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
             for batch in batches {
                 for (repo_idx, rel, stamp, recs) in batch {
                     parsed_per_repo[repo_idx].push((rel, stamp, recs));
@@ -958,8 +952,10 @@ impl CodeStore {
 fn create_fresh_index(index_dir: &Path) -> Result<(Index, CodeFields)> {
     fs::create_dir_all(index_dir)?;
     let (schema, fields) = build_schema();
-    let mut settings = IndexSettings::default();
-    settings.docstore_compression = Compressor::Zstd(ZstdCompressor::default());
+    let settings = IndexSettings {
+        docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+        ..Default::default()
+    };
     let index = Index::builder()
         .schema(schema)
         .settings(settings)
@@ -1192,7 +1188,7 @@ fn symbol_to_doc(rec: &CodeSymbolRecord, file_key: &str, f: CodeFields) -> Tanti
         doc.add_text(f.calls_text, split_identifier_words(&rec.calls.join(" ")));
     }
     if !rec.imports.is_empty() {
-        doc.add_text(f.imports_text, &rec.imports.join(" "));
+        doc.add_text(f.imports_text, rec.imports.join(" "));
     }
     doc
 }

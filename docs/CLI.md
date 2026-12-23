@@ -531,3 +531,27 @@ caller or verify an explicit adapter before switching it. Never redirect the
 legacy port. Switch one caller at a time via a configurable executable and
 keep `/usr/local/bin/vs` usable for immediate rollback. Revert the caller on a
 freshness, parser, required-source or latency regression.
+
+### `memento graph`, `orphans`, `hygiene`, and `capabilities` (v0.4.0+)
+
+Conforms to `contracts/orchestrator/v2/vault-graph.schema.json`.
+
+```bash
+memento graph --vault <PATH> --json
+memento graph --vault <PATH> --max-nodes 5000 --json
+memento graph --vault <PATH> --no-hygiene --json
+memento graph --vault <PATH> --no-cache --json
+memento graph --code <REPO_PATH> --max-nodes 120 --json
+memento graph --vault <PATH> --projects <WORKSPACE> --view all --json
+memento orphans --vault <PATH> --json
+memento hygiene --vault <PATH> --json
+memento capabilities --json
+memento onboard --discover --json
+```
+
+- Degrees, `orphanNodeIds`, and `hygieneSuggestions` are always computed over the entire vault (no silent 5,000-note cut).
+- When `--max-nodes <N>` truncates the output, the JSON snapshot adds optional fields `truncated: true`, `totalNodes`, and `totalEdges`.
+- Notes with invalid UTF-8 are read with lossy replacement and reported in optional `warnings` instead of being silently dropped.
+- Uses an external incremental per-file cache (`~/.memento/cache/vault_graph/`) and never writes inside the vault directory.
+- Supports Obsidian frontmatter `title`, multiline YAML `tags:` and `aliases:`, relative Markdown links `[x](nota.md)` (with `%20` decoding), and ignores links inside fenced or inline code.
+

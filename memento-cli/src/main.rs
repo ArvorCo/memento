@@ -57,6 +57,12 @@ enum Commands {
         /// Write configuration without launching a foreground-independent daemon
         #[arg(long)]
         configure_only: bool,
+        /// Discover OS folders, cloud drives, and sources without creating directories or writing configs
+        #[arg(long)]
+        discover: bool,
+        /// Emit machine-readable JSON (ideal for Aginus onboarding & permission prompts)
+        #[arg(long)]
+        json: bool,
     },
     /// Validate config, feeder paths, and runtime health
     Doctor,
@@ -146,9 +152,15 @@ enum Commands {
         /// Graph view: vault (notes/wikilinks/hygiene), code (repo modules+docs), or all (vault + project hubs)
         #[arg(long, value_enum)]
         view: Option<GraphView>,
-        /// Maximum nodes for `--view code` repo graph (default 120)
-        #[arg(long, default_value_t = 120)]
-        max_nodes: usize,
+        /// Maximum nodes to emit in the snapshot (vault default: unlimited; code default: 120)
+        #[arg(long)]
+        max_nodes: Option<usize>,
+        /// Skip hygiene suggestion calculation for faster graph generation
+        #[arg(long)]
+        no_hygiene: bool,
+        /// Bypass the incremental per-file cache and parse all notes fresh
+        #[arg(long)]
+        no_cache: bool,
         /// Emit strict JSON conforming to vault-graph.schema.json
         #[arg(long)]
         json: bool,
@@ -158,6 +170,9 @@ enum Commands {
         /// Path to the Markdown vault root directory
         #[arg(long)]
         vault: std::path::PathBuf,
+        /// Bypass the incremental per-file cache
+        #[arg(long)]
+        no_cache: bool,
         /// Emit JSON array of orphan node IDs
         #[arg(long)]
         json: bool,
@@ -167,7 +182,16 @@ enum Commands {
         /// Path to the Markdown vault root directory
         #[arg(long)]
         vault: std::path::PathBuf,
+        /// Bypass the incremental per-file cache
+        #[arg(long)]
+        no_cache: bool,
         /// Emit JSON array of hygiene suggestions
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report CLI version, supported commands, options, and graph schema capabilities
+    Capabilities {
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -186,6 +210,8 @@ async fn main() -> Result<()> {
             schedule,
             force,
             configure_only,
+            discover,
+            json,
         } => {
             commands::init::run(
                 &preset,
@@ -194,6 +220,8 @@ async fn main() -> Result<()> {
                 &schedule,
                 force,
                 configure_only,
+                discover,
+                json,
             )
             .await
         }
@@ -208,6 +236,8 @@ async fn main() -> Result<()> {
             projects,
             view,
             max_nodes,
+            no_hygiene,
+            no_cache,
             json,
         } => {
             let resolved_view = view.unwrap_or_else(|| {
@@ -247,54 +277,160 @@ async fn main() -> Result<()> {
                 )
             };
 
+            let vault_opts = libmemento::vault_graph::VaultGraphOptions {
+                max_nodes,
+                include_hygiene: !no_hygiene,
+                use_cache: !no_cache,
+                cache_dir: None,
+            };
+
             let snap = match resolved_view {
-                GraphView::Vault => libmemento::vault_graph::build_vault_graph(&resolve_vault()?)?,
+                GraphView::Vault => libmemento::vault_graph::build_vault_graph_with_options(
+                    &resolve_vault()?,
+                    &vault_opts,
+                )?,
                 GraphView::Code => {
                     let target = code.or(vault).ok_or_else(|| {
                         anyhow::anyhow!("--code <REPO_PATH> is required for --view code")
                     })?;
-                    libmemento::vault_graph::build_code_graph(&target, max_nodes)?
+                    libmemento::vault_graph::build_code_graph(&target, max_nodes.unwrap_or(120))?
                 }
-                GraphView::All => libmemento::vault_graph::build_unified_graph(
+                GraphView::All => libmemento::vault_graph::build_unified_graph_with_options(
                     &resolve_vault()?,
                     &resolve_projects()?,
+                    &vault_opts,
                 )?,
             };
 
             if json {
-                println!("{}", serde_json::to_string(&snap)?);
+                use std::io::{BufWriter, Write};
+                let stdout = std::io::stdout();
+                let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+                serde_json::to_writer(&mut writer, &snap)?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
             } else {
+                let trunc_note = if snap.truncated == Some(true) {
+                    format!(
+                        " (truncated from {} nodes, {} edges)",
+                        snap.total_nodes.unwrap_or(snap.nodes.len() as u64),
+                        snap.total_edges.unwrap_or(snap.edges.len() as u64)
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Memento Graph ({:?} · {}) · {} nodes · {} edges · {} orphans · {} hygiene",
+                    "Memento Graph ({:?} · {}) · {} nodes · {} edges · {} orphans · {} hygiene{}",
                     resolved_view,
                     snap.vault_root,
                     snap.nodes.len(),
                     snap.edges.len(),
                     snap.orphan_node_ids.len(),
-                    snap.hygiene_suggestions.len()
+                    snap.hygiene_suggestions.len(),
+                    trunc_note,
                 );
             }
             Ok(())
         }
-        Commands::Orphans { vault, json } => {
-            let snap = libmemento::vault_graph::build_vault_graph(&vault)?;
+        Commands::Orphans {
+            vault,
+            no_cache,
+            json,
+        } => {
+            let orphans = libmemento::vault_graph::list_vault_orphans(&vault, !no_cache)?;
             if json {
-                println!("{}", serde_json::to_string(&snap.orphan_node_ids)?);
+                println!("{}", serde_json::to_string(&orphans)?);
             } else {
-                for id in &snap.orphan_node_ids {
+                for id in &orphans {
                     println!("{id}");
                 }
             }
             Ok(())
         }
-        Commands::Hygiene { vault, json } => {
-            let snap = libmemento::vault_graph::build_vault_graph(&vault)?;
+        Commands::Hygiene {
+            vault,
+            no_cache,
+            json,
+        } => {
+            let snap = libmemento::vault_graph::build_vault_graph_with_options(
+                &vault,
+                &libmemento::vault_graph::VaultGraphOptions {
+                    max_nodes: None,
+                    include_hygiene: true,
+                    use_cache: !no_cache,
+                    cache_dir: None,
+                },
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&snap.hygiene_suggestions)?);
             } else {
                 for s in &snap.hygiene_suggestions {
                     println!("- [{}] {} — {}", s.action, s.node_id, s.summary);
                 }
+            }
+            Ok(())
+        }
+        Commands::Capabilities { json } => {
+            let payload = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "schemaVersion": libmemento::vault_graph::SCHEMA_VERSION,
+                "schemaId": libmemento::vault_graph::SCHEMA_ID,
+                "commands": {
+                    "graph": {
+                        "options": [
+                            "--vault", "--code", "--projects", "--view",
+                            "--max-nodes", "--no-hygiene", "--no-cache", "--json"
+                        ],
+                        "views": ["vault", "code", "all"]
+                    },
+                    "orphans": {
+                        "options": ["--vault", "--no-cache", "--json"]
+                    },
+                    "hygiene": {
+                        "options": ["--vault", "--no-cache", "--json"]
+                    },
+                    "search": {
+                        "options": ["--vault", "--path", "--limit", "--json"]
+                    },
+                    "onboard": {
+                        "options": [
+                            "--preset", "--vault-root", "--projects-root",
+                            "--discover", "--configure-only", "--force", "--json"
+                        ]
+                    },
+                    "sessions": {
+                        "subcommands": ["index", "search", "stats"]
+                    },
+                    "code": {
+                        "subcommands": ["index", "search", "graph", "stats"]
+                    },
+                    "capabilities": {
+                        "options": ["--json"]
+                    }
+                },
+                "features": {
+                    "unboundedVaultGraph": true,
+                    "truncationMetadata": true,
+                    "stableUniqueNodeIds": true,
+                    "incrementalCache": true,
+                    "parallelVaultScan": true,
+                    "invertedIndexHygiene": true,
+                    "lossyUtf8WithWarnings": true,
+                    "obsidianCodeBlockExclusion": true,
+                    "obsidianFrontmatterAliases": true,
+                    "obsidianFrontmatterTitleAndMultilineTags": true,
+                    "markdownRelativeLinks": true
+                }
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "memento {} (vault-graph schema v{})",
+                    env!("CARGO_PKG_VERSION"),
+                    libmemento::vault_graph::SCHEMA_VERSION
+                );
+                println!("Run `memento capabilities --json` for full machine-readable contract.");
             }
             Ok(())
         }
@@ -326,8 +462,9 @@ async fn main() -> Result<()> {
                 | Commands::Search(_)
                 | Commands::Graph { .. }
                 | Commands::Orphans { .. }
-                | Commands::Hygiene { .. } => unreachable!(),
-                Commands::Init { .. } => unreachable!(),
+                | Commands::Hygiene { .. }
+                | Commands::Capabilities { .. }
+                | Commands::Init { .. } => unreachable!(),
             }
         }
     }

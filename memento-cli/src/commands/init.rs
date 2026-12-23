@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use colored::Colorize;
+use serde::Serialize;
 
 use crate::client;
 
@@ -73,9 +74,24 @@ impl VaultSyncRunnerPlan {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CloudDrive {
+    provider: String,
+    path: PathBuf,
+    exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PermissionHint {
+    kind: String,
+    path: PathBuf,
+    reason: String,
+}
+
 #[derive(Debug, Clone)]
 struct InitPlan {
     preset: Preset,
+    home_dir: PathBuf,
     data_dir: PathBuf,
     config_dir: PathBuf,
     vault_root: PathBuf,
@@ -85,11 +101,17 @@ struct InitPlan {
     schedule_interval: String,
     documents_root: Option<PathBuf>,
     desktop_root: Option<PathBuf>,
+    downloads_root: PathBuf,
     workspace_root: PathBuf,
+    cloud_drives: Vec<CloudDrive>,
     vault_sync_runner: VaultSyncRunnerPlan,
     codex: SourceToggle,
     droid: SourceToggle,
     claude: SourceToggle,
+    t3: SourceToggle,
+    hermes: SourceToggle,
+    openclaw: SourceToggle,
+    aginus: SourceToggle,
     chatgpt: SourceToggle,
     whatsapp: SourceToggle,
     icloud_root: Option<PathBuf>,
@@ -102,6 +124,7 @@ enum WriteOutcome {
     Reused,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     preset: &str,
     vault_root: Option<&str>,
@@ -109,10 +132,24 @@ pub async fn run(
     schedule: &str,
     force: bool,
     configure_only: bool,
+    discover: bool,
+    json: bool,
 ) -> Result<()> {
     let requested_preset = Preset::parse(preset)?;
     let plan = build_plan(requested_preset, vault_root, projects_root, schedule)?;
     super::doctor::parse_interval(schedule)?;
+
+    if discover {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&build_report(&plan, "discover", None, None))?
+            );
+        } else {
+            print_discovery_human(&plan);
+        }
+        return Ok(());
+    }
 
     fs::create_dir_all(&plan.config_dir)?;
     fs::create_dir_all(&plan.vault_root)?;
@@ -130,6 +167,22 @@ pub async fn run(
         force,
     )?;
 
+    if json {
+        if !configure_only {
+            let _ = client::ensure_daemon_running(std::time::Duration::from_secs(30)).await;
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&build_report(
+                &plan,
+                "configured",
+                Some(daemon_outcome),
+                Some(feeder_outcome),
+            ))?
+        );
+        return Ok(());
+    }
+
     println!("{}", "Memento Onboarding".bold().cyan());
     println!("{}", "-".repeat(52));
     println!(
@@ -137,6 +190,13 @@ pub async fn run(
         "Preset:".dimmed(),
         plan.preset.as_str().bold()
     );
+    if let Some(docs) = &plan.documents_root {
+        println!(
+            "  {:<18} {}",
+            "Documents Dir:".dimmed(),
+            docs.display().to_string().bold()
+        );
+    }
     println!(
         "  {:<18} {}",
         "Vault Root:".dimmed(),
@@ -169,18 +229,22 @@ pub async fn run(
     print_source("Codex", &plan.codex);
     print_source("Claude", &plan.claude);
     print_source("Droid", &plan.droid);
+    print_source("T3 Code", &plan.t3);
+    print_source("Hermes", &plan.hermes);
+    print_source("OpenClaw", &plan.openclaw);
+    print_source("Aginus", &plan.aginus);
     print_source("ChatGPT", &plan.chatgpt);
     print_source("WhatsApp", &plan.whatsapp);
-    if let Some(path) = &plan.icloud_root {
+    for drive in &plan.cloud_drives {
         println!(
             "  {:<12} {}  {}",
-            "iCloud:".dimmed(),
-            if path.exists() {
+            format!("{}:", drive.provider).dimmed(),
+            if drive.exists {
                 "available".green().bold()
             } else {
                 "disabled".yellow().bold()
             },
-            path.display()
+            drive.path.display()
         );
     }
 
@@ -233,29 +297,21 @@ fn build_plan(
     let sync_state_dir = data_dir.join("sync");
     let daemon_config_path = config_dir.join("daemon.toml");
     let vault_sync_config_path = config_dir.join("vault_sync.toml");
-    let documents_root = preferred_existing(
-        &home,
-        match preset {
-            Preset::Mac => &["Documents"][..],
-            Preset::Linux => &["Documents"][..],
-            Preset::Windows => &["Documents"][..],
-            Preset::Auto => &["Documents"][..],
-        },
-    );
-    let desktop_root = preferred_existing(
-        &home,
-        match preset {
-            Preset::Mac | Preset::Windows => &["Desktop"][..],
-            Preset::Linux | Preset::Auto => &[][..],
-        },
-    );
+    let documents_root = resolve_documents_root(&home, preset);
+    let desktop_root = resolve_desktop_root(&home, preset);
+    let downloads_root = resolve_downloads_root(&home, preset);
     let workspace_root = projects_root
         .map(crate::config::expand_user_path)
         .unwrap_or_else(|| default_workspace_root(&home, preset));
-    let downloads_root = home.join("Downloads");
+    let cloud_drives = detect_cloud_drives(&home, preset);
+    let icloud_root = cloud_drives
+        .iter()
+        .find(|d| d.provider == "icloud")
+        .map(|d| d.path.clone());
 
     Ok(InitPlan {
         preset,
+        home_dir: home.clone(),
         data_dir,
         config_dir,
         vault_root,
@@ -265,19 +321,433 @@ fn build_plan(
         schedule_interval: schedule.to_string(),
         documents_root,
         desktop_root,
+        downloads_root: downloads_root.clone(),
         workspace_root,
+        cloud_drives,
         vault_sync_runner: resolve_vault_sync_runner(),
         codex: detect_source(home.join(".codex").join("sessions")),
         droid: detect_source(home.join(".factory").join("sessions")),
         claude: detect_source(home.join(".claude").join("projects")),
+        t3: detect_source(home.join(".t3").join("userdata").join("statev2.sqlite")),
+        hermes: detect_source(home.join(".hermes").join("state.db")),
+        openclaw: detect_source(home.join(".openclaw").join("agents")),
+        aginus: detect_aginus_source(&home),
         chatgpt: detect_source(downloads_root.join("chatgpt-export")),
         whatsapp: detect_whatsapp_source(downloads_root),
-        icloud_root: if preset == Preset::Mac {
-            Some(home.join("Library/Mobile Documents/com~apple~CloudDocs"))
-        } else {
-            None
-        },
+        icloud_root,
     })
+}
+
+/// Resolve the user's real OS Documents folder across macOS, Windows (including OneDrive
+/// Known Folder redirection), and Linux (including localized XDG dirs like `~/Documentos`).
+fn resolve_documents_root(home: &Path, preset: Preset) -> Option<PathBuf> {
+    if preset == Preset::detect() {
+        if let Some(native) = dirs::document_dir() {
+            if native.exists() {
+                return Some(native);
+            }
+        }
+    }
+    resolve_documents_root_for_home(home, preset)
+}
+
+fn resolve_documents_root_for_home(home: &Path, preset: Preset) -> Option<PathBuf> {
+    match preset {
+        Preset::Linux => {
+            if let Some(xdg) = read_xdg_user_dir(home, "XDG_DOCUMENTS_DIR") {
+                if xdg.exists() {
+                    return Some(xdg);
+                }
+            }
+            preferred_existing(home, &["Documents", "Documentos", "Dokumente", "Documenti"])
+        }
+        Preset::Windows => {
+            for env_key in ["OneDriveCommercial", "OneDriveConsumer", "OneDrive"] {
+                if let Some(od) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                    let od_root = PathBuf::from(od);
+                    for sub in ["Documents", "Documentos"] {
+                        let candidate = od_root.join(sub);
+                        if candidate.exists() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            preferred_existing(
+                home,
+                &[
+                    "OneDrive/Documents",
+                    "OneDrive/Documentos",
+                    "Documents",
+                    "Documentos",
+                ],
+            )
+        }
+        Preset::Mac | Preset::Auto => preferred_existing(home, &["Documents", "Documentos"]),
+    }
+}
+
+fn resolve_desktop_root(home: &Path, preset: Preset) -> Option<PathBuf> {
+    if preset == Preset::detect() {
+        if let Some(native) = dirs::desktop_dir() {
+            if native.exists() {
+                return Some(native);
+            }
+        }
+    }
+    resolve_desktop_root_for_home(home, preset)
+}
+
+fn resolve_desktop_root_for_home(home: &Path, preset: Preset) -> Option<PathBuf> {
+    match preset {
+        Preset::Linux => {
+            if let Some(xdg) = read_xdg_user_dir(home, "XDG_DESKTOP_DIR") {
+                if xdg.exists() {
+                    return Some(xdg);
+                }
+            }
+            preferred_existing(
+                home,
+                &[
+                    "Desktop",
+                    "Área de Trabalho",
+                    "Escritorio",
+                    "Schreibtisch",
+                    "Bureau",
+                ],
+            )
+        }
+        Preset::Windows => {
+            for env_key in ["OneDriveCommercial", "OneDriveConsumer", "OneDrive"] {
+                if let Some(od) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+                    let od_root = PathBuf::from(od);
+                    for sub in ["Desktop", "Área de Trabalho", "Escritorio"] {
+                        let candidate = od_root.join(sub);
+                        if candidate.exists() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            preferred_existing(
+                home,
+                &[
+                    "OneDrive/Desktop",
+                    "OneDrive/Área de Trabalho",
+                    "Desktop",
+                    "Área de Trabalho",
+                ],
+            )
+        }
+        Preset::Mac | Preset::Auto => preferred_existing(home, &["Desktop"]),
+    }
+}
+
+fn resolve_downloads_root(home: &Path, preset: Preset) -> PathBuf {
+    if preset == Preset::detect() {
+        if let Some(native) = dirs::download_dir() {
+            if native.exists() {
+                return native;
+            }
+        }
+    }
+    if preset == Preset::Linux {
+        if let Some(xdg) = read_xdg_user_dir(home, "XDG_DOWNLOAD_DIR") {
+            if xdg.exists() {
+                return xdg;
+            }
+        }
+    }
+    preferred_existing(home, &["Downloads", "Descargas", "Téléchargements"])
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// Parse `~/.config/user-dirs.dirs` for an XDG user directory entry such as
+/// `XDG_DOCUMENTS_DIR="$HOME/Documentos"`.
+fn read_xdg_user_dir(home: &Path, key: &str) -> Option<PathBuf> {
+    let config_file = home.join(".config").join("user-dirs.dirs");
+    let content = fs::read_to_string(config_file).ok()?;
+    parse_xdg_user_dir(&content, home, key)
+}
+
+fn parse_xdg_user_dir(content: &str, home: &Path, key: &str) -> Option<PathBuf> {
+    let prefix = format!("{key}=");
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let value = rest.trim().trim_matches('"').trim_matches('\'');
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(rel) = value.strip_prefix("$HOME/") {
+            return Some(home.join(rel));
+        }
+        if value == "$HOME" {
+            return Some(home.to_path_buf());
+        }
+        return Some(PathBuf::from(value));
+    }
+    None
+}
+
+fn detect_cloud_drives(home: &Path, preset: Preset) -> Vec<CloudDrive> {
+    let mut drives = Vec::new();
+    match preset {
+        Preset::Mac => {
+            let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+            drives.push(CloudDrive {
+                provider: "icloud".to_string(),
+                exists: icloud.exists(),
+                path: icloud,
+            });
+            let cloud_storage = home.join("Library/CloudStorage");
+            if let Ok(entries) = fs::read_dir(&cloud_storage) {
+                let mut found: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                found.sort();
+                for path in found {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let provider = if name.starts_with("onedrive") {
+                        "onedrive"
+                    } else if name.starts_with("googledrive") {
+                        "google_drive"
+                    } else if name.starts_with("dropbox") {
+                        "dropbox"
+                    } else {
+                        continue;
+                    };
+                    drives.push(CloudDrive {
+                        provider: provider.to_string(),
+                        exists: true,
+                        path,
+                    });
+                }
+            }
+        }
+        Preset::Windows => {
+            let onedrive = ["OneDriveCommercial", "OneDriveConsumer", "OneDrive"]
+                .into_iter()
+                .find_map(|k| {
+                    std::env::var_os(k)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| home.join("OneDrive"));
+            drives.push(CloudDrive {
+                provider: "onedrive".to_string(),
+                exists: onedrive.exists(),
+                path: onedrive,
+            });
+            for (provider, rel) in [("google_drive", "Google Drive"), ("dropbox", "Dropbox")] {
+                let p = home.join(rel);
+                if p.exists() {
+                    drives.push(CloudDrive {
+                        provider: provider.to_string(),
+                        exists: true,
+                        path: p,
+                    });
+                }
+            }
+        }
+        Preset::Linux | Preset::Auto => {
+            for (provider, rel) in [("nextcloud", "Nextcloud"), ("dropbox", "Dropbox")] {
+                let p = home.join(rel);
+                if p.exists() {
+                    drives.push(CloudDrive {
+                        provider: provider.to_string(),
+                        exists: true,
+                        path: p,
+                    });
+                }
+            }
+        }
+    }
+    drives
+}
+
+fn detect_aginus_source(home: &Path) -> SourceToggle {
+    let primary = home.join("Aginus");
+    if primary.exists() {
+        return SourceToggle {
+            path: primary,
+            enabled_by_default: true,
+        };
+    }
+    let alt = home.join(".agnus").join("bots");
+    SourceToggle {
+        enabled_by_default: alt.exists(),
+        path: if alt.exists() { alt } else { primary },
+    }
+}
+
+fn build_permission_hints(plan: &InitPlan) -> Vec<PermissionHint> {
+    let mut hints = Vec::new();
+    if let Some(docs) = &plan.documents_root {
+        hints.push(PermissionHint {
+            kind: "folder".to_string(),
+            path: docs.clone(),
+            reason: "Index and convert personal documents (PDF, DOCX, XLSX, Markdown, email)"
+                .to_string(),
+        });
+    }
+    if let Some(desktop) = &plan.desktop_root {
+        hints.push(PermissionHint {
+            kind: "folder".to_string(),
+            path: desktop.clone(),
+            reason: "Optional desktop notes and documents sync".to_string(),
+        });
+    }
+    hints.push(PermissionHint {
+        kind: "folder".to_string(),
+        path: plan.vault_root.clone(),
+        reason: "Primary Markdown memory vault".to_string(),
+    });
+    hints.push(PermissionHint {
+        kind: "folder".to_string(),
+        path: plan.workspace_root.clone(),
+        reason: "Code projects workspace for structural AST & docs indexing".to_string(),
+    });
+    for drive in &plan.cloud_drives {
+        if drive.exists {
+            hints.push(PermissionHint {
+                kind: "cloud".to_string(),
+                path: drive.path.clone(),
+                reason: format!("Optional {} cloud documents sync", drive.provider),
+            });
+        }
+    }
+    hints
+}
+
+fn outcome_str(outcome: WriteOutcome) -> &'static str {
+    match outcome {
+        WriteOutcome::Created => "created",
+        WriteOutcome::Updated => "updated",
+        WriteOutcome::Reused => "reused",
+    }
+}
+
+fn build_report(
+    plan: &InitPlan,
+    mode: &str,
+    daemon_outcome: Option<WriteOutcome>,
+    feeder_outcome: Option<WriteOutcome>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "preset": plan.preset.as_str(),
+        "mode": mode,
+        "os_folders": {
+            "home": plan.home_dir,
+            "documents": plan.documents_root,
+            "desktop": plan.desktop_root,
+            "downloads": plan.downloads_root,
+        },
+        "cloud_drives": plan.cloud_drives,
+        "defaults": {
+            "data_dir": plan.data_dir,
+            "vault_root": plan.vault_root,
+            "projects_root": plan.workspace_root,
+            "daemon_config": plan.daemon_config_path,
+            "vault_sync_config": plan.vault_sync_config_path,
+            "daemon_config_status": daemon_outcome.map(outcome_str),
+            "vault_sync_config_status": feeder_outcome.map(outcome_str),
+        },
+        "sources": {
+            "codex": { "path": plan.codex.path, "detected": plan.codex.enabled_by_default },
+            "claude": { "path": plan.claude.path, "detected": plan.claude.enabled_by_default },
+            "droid": { "path": plan.droid.path, "detected": plan.droid.enabled_by_default },
+            "t3": { "path": plan.t3.path, "detected": plan.t3.enabled_by_default },
+            "hermes": { "path": plan.hermes.path, "detected": plan.hermes.enabled_by_default },
+            "openclaw": { "path": plan.openclaw.path, "detected": plan.openclaw.enabled_by_default },
+            "aginus": { "path": plan.aginus.path, "detected": plan.aginus.enabled_by_default },
+            "chatgpt": { "path": plan.chatgpt.path, "detected": plan.chatgpt.enabled_by_default },
+            "whatsapp": { "path": plan.whatsapp.path, "detected": plan.whatsapp.enabled_by_default },
+        },
+        "permissions_needed": build_permission_hints(plan),
+    })
+}
+
+fn print_discovery_human(plan: &InitPlan) {
+    println!(
+        "{}",
+        "Memento Environment Discovery (dry-run)".bold().cyan()
+    );
+    println!("{}", "-".repeat(52));
+    println!(
+        "  {:<18} {}",
+        "Preset:".dimmed(),
+        plan.preset.as_str().bold()
+    );
+    println!(
+        "  {:<18} {}",
+        "Documents:".dimmed(),
+        plan.documents_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(not found)".to_string())
+    );
+    println!(
+        "  {:<18} {}",
+        "Desktop:".dimmed(),
+        plan.desktop_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(not found)".to_string())
+    );
+    println!(
+        "  {:<18} {}",
+        "Downloads:".dimmed(),
+        plan.downloads_root.display()
+    );
+    println!(
+        "  {:<18} {}",
+        "Vault Default:".dimmed(),
+        plan.vault_root.display()
+    );
+    println!(
+        "  {:<18} {}",
+        "Projects Default:".dimmed(),
+        plan.workspace_root.display()
+    );
+    if !plan.cloud_drives.is_empty() {
+        println!("{}", "-".repeat(52));
+        println!("{}", "Cloud Drives".bold().yellow());
+        for d in &plan.cloud_drives {
+            println!(
+                "  {:<14} {}  {}",
+                format!("{}:", d.provider).dimmed(),
+                if d.exists {
+                    "found".green().bold()
+                } else {
+                    "absent".dimmed()
+                },
+                d.path.display()
+            );
+        }
+    }
+    println!("{}", "-".repeat(52));
+    println!("{}", "Detected Sources".bold().yellow());
+    print_source("Codex", &plan.codex);
+    print_source("Claude", &plan.claude);
+    print_source("Droid", &plan.droid);
+    print_source("T3 Code", &plan.t3);
+    print_source("Hermes", &plan.hermes);
+    print_source("OpenClaw", &plan.openclaw);
+    print_source("Aginus", &plan.aginus);
+    print_source("ChatGPT", &plan.chatgpt);
+    print_source("WhatsApp", &plan.whatsapp);
 }
 
 fn default_vault_root(home: &Path, preset: Preset) -> PathBuf {
@@ -455,6 +925,29 @@ fn render_vault_sync_config(plan: &InitPlan) -> String {
     writeln!(out, "exclude_dirs = [\".git\", \".obsidian\", \".trash\"]").unwrap();
     writeln!(out).unwrap();
 
+    // Auto-convert PDFs, DOCX, XLSX, emails, calendars, and transcripts dropped inside the vault
+    writeln!(out, "[[document_import.sources]]").unwrap();
+    writeln!(out, "name = \"vault-documents\"").unwrap();
+    writeln!(out, "enabled = true").unwrap();
+    writeln!(out, "source = \"{}\"", toml_path(&plan.vault_root)).unwrap();
+    writeln!(out, "destination = \"converted/vault_docs\"").unwrap();
+    writeln!(out, "manifest = \"documents-vault.json\"").unwrap();
+    writeln!(
+        out,
+        "include_extensions = [\".pdf\", \".doc\", \".docx\", \".odt\", \".rtf\", \".pptx\", \".xlsx\", \".html\", \".csv\", \".eml\", \".mbox\", \".ics\", \".vcf\", \".srt\", \".vtt\"]"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "exclude_dirs = [\".git\", \".obsidian\", \".trash\", \"converted\", \"node_modules\", \".venv\", \"venv\"]"
+    )
+    .unwrap();
+    writeln!(out, "preserve_raw = false").unwrap();
+    writeln!(out, "delete_removed = true").unwrap();
+    writeln!(out, "tags = [\"vault\", \"documents\", \"converted\"]").unwrap();
+    writeln!(out, "max_file_bytes = 104857600").unwrap();
+    writeln!(out).unwrap();
+
     if let Some(path) = &plan.documents_root {
         writeln!(out, "[[document_import.sources]]").unwrap();
         writeln!(out, "name = \"personal-documents\"").unwrap();
@@ -464,7 +957,7 @@ fn render_vault_sync_config(plan: &InitPlan) -> String {
         writeln!(out, "manifest = \"documents-personal.json\"").unwrap();
         writeln!(
             out,
-            "include_extensions = [\".pdf\", \".doc\", \".docx\", \".odt\", \".rtf\", \".pptx\", \".xlsx\", \".html\", \".csv\", \".json\", \".ipynb\"]"
+            "include_extensions = [\".pdf\", \".doc\", \".docx\", \".odt\", \".rtf\", \".pptx\", \".xlsx\", \".html\", \".csv\", \".json\", \".ipynb\", \".eml\", \".mbox\", \".ics\", \".vcf\", \".srt\", \".vtt\"]"
         )
         .unwrap();
         writeln!(
@@ -773,6 +1266,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let plan = InitPlan {
             preset: Preset::Linux,
+            home_dir: tmp.path().to_path_buf(),
             data_dir: tmp.path().join(".memento"),
             config_dir: tmp.path().join(".memento/config"),
             vault_root: tmp.path().join("vault"),
@@ -782,7 +1276,9 @@ mod tests {
             schedule_interval: "8h".to_string(),
             documents_root: Some(tmp.path().join("Documents")),
             desktop_root: None,
+            downloads_root: tmp.path().join("Downloads"),
             workspace_root: tmp.path().join("Projects"),
+            cloud_drives: Vec::new(),
             vault_sync_runner: VaultSyncRunnerPlan {
                 command: vec!["uv".to_string()],
                 working_dir: Some(tmp.path().to_path_buf()),
@@ -790,6 +1286,10 @@ mod tests {
             codex: detect_source(tmp.path().join(".codex/sessions")),
             droid: detect_source(tmp.path().join(".factory/sessions")),
             claude: detect_source(tmp.path().join(".claude/projects")),
+            t3: detect_source(tmp.path().join(".t3/userdata/statev2.sqlite")),
+            hermes: detect_source(tmp.path().join(".hermes/state.db")),
+            openclaw: detect_source(tmp.path().join(".openclaw/agents")),
+            aginus: detect_source(tmp.path().join("Aginus")),
             chatgpt: detect_source(tmp.path().join("Downloads/chatgpt-export")),
             whatsapp: detect_source(tmp.path().join("Downloads")),
             icloud_root: None,
@@ -802,6 +1302,55 @@ mod tests {
         assert!(rendered.contains("default_interval = \"8h\""));
         assert!(rendered.contains("run_on_start = true"));
         assert!(rendered.contains("command = \"run-all\""));
+    }
+
+    #[test]
+    fn parses_localized_linux_xdg_and_windows_onedrive_documents_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(home.join("Documentos")).unwrap();
+        fs::create_dir_all(home.join("Área de Trabalho")).unwrap();
+        fs::write(
+            home.join(".config/user-dirs.dirs"),
+            "# localized PT-BR\nXDG_DOCUMENTS_DIR=\"$HOME/Documentos\"\nXDG_DESKTOP_DIR=\"$HOME/Área de Trabalho\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_documents_root_for_home(home, Preset::Linux),
+            Some(home.join("Documentos"))
+        );
+        assert_eq!(
+            resolve_desktop_root_for_home(home, Preset::Linux),
+            Some(home.join("Área de Trabalho"))
+        );
+
+        let win_tmp = tempfile::tempdir().unwrap();
+        let win_home = win_tmp.path();
+        fs::create_dir_all(win_home.join("OneDrive/Documentos")).unwrap();
+        assert_eq!(
+            resolve_documents_root_for_home(win_home, Preset::Windows),
+            Some(win_home.join("OneDrive/Documentos"))
+        );
+    }
+
+    #[test]
+    fn discovery_report_includes_os_folders_and_permission_hints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = build_plan(
+            Preset::Mac,
+            Some(tmp.path().join("vault").to_str().unwrap()),
+            Some(tmp.path().join("projects").to_str().unwrap()),
+            "5m",
+        )
+        .unwrap();
+        let report = build_report(&plan, "discover", None, None);
+        assert_eq!(report["mode"], "discover");
+        assert!(report["os_folders"]["home"].is_string());
+        assert!(report["permissions_needed"].as_array().unwrap().len() >= 2);
+        assert!(report["sources"]["t3"].is_object());
+        assert!(report["sources"]["hermes"].is_object());
     }
 
     #[test]

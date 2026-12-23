@@ -35,6 +35,31 @@ class VaultSyncCliTests(unittest.TestCase):
             text = output.read_text(encoding="utf-8")
             self.assertIn('source = "${HOME}/Projects"', text)
             self.assertIn("[session_import.chatgpt]", text)
+            self.assertIn('name = "vault-documents"', text)
+            self.assertIn('".eml"', text)
+
+    def test_detect_documents_dir_handles_xdg_and_windows_onedrive(self) -> None:
+        from tools.vault_sync.presets import detect_documents_dir
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            linux_home = Path(tempdir) / "linux_home"
+            (linux_home / ".config").mkdir(parents=True)
+            (linux_home / "Documentos").mkdir(parents=True)
+            (linux_home / ".config" / "user-dirs.dirs").write_text(
+                'XDG_DOCUMENTS_DIR="$HOME/Documentos"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_documents_dir("linux", home=linux_home),
+                str(linux_home / "Documentos"),
+            )
+
+            win_home = Path(tempdir) / "win_home"
+            (win_home / "OneDrive" / "Documentos").mkdir(parents=True)
+            self.assertEqual(
+                detect_documents_dir("windows", home=win_home),
+                str(win_home / "OneDrive" / "Documentos").replace("\\", "/"),
+            )
 
     def test_run_all_executes_markdown_sync_and_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:

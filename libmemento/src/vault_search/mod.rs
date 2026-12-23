@@ -1483,84 +1483,82 @@ impl VaultIndex {
 
         // Fast bounded Block-Max WAND / columnar fast-field paged execution!
         let fetch_n = offset.saturating_add(page_limit);
-        let (total, scored_addrs, fc_opt): (
-            usize,
-            Vec<(Option<f64>, DocAddress)>,
-            Option<FacetCounts>,
-        ) = if let Some(Sort(field, descending)) = sort {
-            let field_name = match field {
-                SortField::Mtime => "mtime",
-                SortField::LinksCount => "links_count",
-                SortField::Size => "size",
+        type SearchBatchResult = (usize, Vec<(Option<f64>, DocAddress)>, Option<FacetCounts>);
+        let (total, scored_addrs, fc_opt): SearchBatchResult =
+            if let Some(Sort(field, descending)) = sort {
+                let field_name = match field {
+                    SortField::Mtime => "mtime",
+                    SortField::LinksCount => "links_count",
+                    SortField::Size => "size",
+                };
+                let order = if descending { Order::Desc } else { Order::Asc };
+                // Over-fetch slightly around page boundary so ties sort identically by path.
+                let window = fetch_n.saturating_add(64);
+                let collector =
+                    TopDocs::with_limit(window).order_by_fast_field::<i64>(field_name, order);
+                if include_facets {
+                    let (count, (rows, fc)) = searcher
+                        .search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                    (
+                        count,
+                        rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                        Some(fc),
+                    )
+                } else {
+                    let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                    (
+                        count,
+                        rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                        None,
+                    )
+                }
+            } else if text_query.is_none() {
+                // Blank browse with no explicit sort -> deterministic path ascending via string fast field!
+                let collector = TopDocs::with_limit(page_limit)
+                    .and_offset(offset)
+                    .order_by_string_fast_field("path_ci", Order::Asc);
+                if include_facets {
+                    let (count, (rows, fc)) = searcher
+                        .search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                    (
+                        count,
+                        rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                        Some(fc),
+                    )
+                } else {
+                    let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                    (
+                        count,
+                        rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
+                        None,
+                    )
+                }
+            } else {
+                // Relevance-ranked search via Block-Max WAND!
+                let collector = TopDocs::with_limit(page_limit)
+                    .and_offset(offset)
+                    .order_by_score();
+                if include_facets {
+                    let (count, (rows, fc)) = searcher
+                        .search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
+                    (
+                        count,
+                        rows.into_iter()
+                            .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
+                            .collect(),
+                        Some(fc),
+                    )
+                } else {
+                    let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
+                    (
+                        count,
+                        rows.into_iter()
+                            .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
+                            .collect(),
+                        None,
+                    )
+                }
             };
-            let order = if descending { Order::Desc } else { Order::Asc };
-            // Over-fetch slightly around page boundary so ties sort identically by path.
-            let window = fetch_n.saturating_add(64);
-            let collector =
-                TopDocs::with_limit(window).order_by_fast_field::<i64>(field_name, order);
-            if include_facets {
-                let (count, (rows, fc)) =
-                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
-                (
-                    count,
-                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
-                    Some(fc),
-                )
-            } else {
-                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
-                (
-                    count,
-                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
-                    None,
-                )
-            }
-        } else if text_query.is_none() {
-            // Blank browse with no explicit sort -> deterministic path ascending via string fast field!
-            let collector = TopDocs::with_limit(page_limit)
-                .and_offset(offset)
-                .order_by_string_fast_field("path_ci", Order::Asc);
-            if include_facets {
-                let (count, (rows, fc)) =
-                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
-                (
-                    count,
-                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
-                    Some(fc),
-                )
-            } else {
-                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
-                (
-                    count,
-                    rows.into_iter().map(|(_, addr)| (None, addr)).collect(),
-                    None,
-                )
-            }
-        } else {
-            // Relevance-ranked search via Block-Max WAND!
-            let collector = TopDocs::with_limit(page_limit)
-                .and_offset(offset)
-                .order_by_score();
-            if include_facets {
-                let (count, (rows, fc)) =
-                    searcher.search(combined.as_ref(), &(Count, (collector, facet_collector)))?;
-                (
-                    count,
-                    rows.into_iter()
-                        .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
-                        .collect(),
-                    Some(fc),
-                )
-            } else {
-                let (count, rows) = searcher.search(combined.as_ref(), &(Count, collector))?;
-                (
-                    count,
-                    rows.into_iter()
-                        .map(|(s, addr)| (Some(normalize_bm25_score(s)), addr))
-                        .collect(),
-                    None,
-                )
-            }
-        };
 
         let mut notes = Vec::with_capacity(scored_addrs.len());
         for (score, addr) in scored_addrs {
