@@ -224,14 +224,28 @@ pub async fn diagnose_post(
         .map_err(internal_err)?;
 
     let related_symbols = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
-
-    Ok(Json(DiagnoseResponse {
+    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let resp = DiagnoseResponse {
         normalized_signature,
         extracted_codes,
         matches,
         related_symbols,
-        took_ms: started.elapsed().as_secs_f64() * 1000.0,
-    }))
+        took_ms,
+    };
+    let tokens_sent = serde_json::to_string(&resp)
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0);
+    let cited: Vec<String> = resp
+        .related_symbols
+        .iter()
+        .map(|s| s.file_path.clone())
+        .collect();
+    let ops_tel = Arc::clone(&layer.ops);
+    tokio::task::spawn_blocking(move || {
+        ops_tel.record_telemetry("diagnose", None, tokens_sent, cited, took_ms, false);
+    });
+
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +346,12 @@ pub struct PreflightRequest {
     pub include_code: bool,
     #[serde(default = "default_true")]
     pub include_vault: bool,
+    /// When false (default), omit structured arrays and return only the compact `prompt_block`
+    /// strictly within `token_budget`. Set true to include structured arrays too.
+    #[serde(default)]
+    pub verbose: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 fn default_preflight_budget() -> usize {
@@ -351,20 +371,34 @@ pub struct PreflightVaultNote {
 
 #[derive(Debug, Serialize)]
 pub struct PreflightResponse {
-    pub task: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub budget_tokens: usize,
     pub estimated_tokens: usize,
     pub took_ms: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub semantic_terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<OpsHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pitfalls: Vec<OpsHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_symbols: Vec<CodeHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<OpsHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<OpsHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_and_prefs: Vec<OpsHit>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_sessions: Vec<SessionHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_notes: Vec<PreflightVaultNote>,
     pub prompt_block: String,
 }
@@ -382,6 +416,7 @@ pub async fn preflight_post(
         return Err(bad_req("task cannot be empty"));
     }
     let budget_tokens = req.token_budget.clamp(300, 8_000);
+    let verbose = req.verbose;
 
     // 1. Sub-millisecond eigenvector neighbor expansion
     let semantic_pairs = mgr.semantic_expansion_terms(&task, 12).await;
@@ -391,7 +426,7 @@ pub async fn preflight_post(
         .map(|(t, _)| t.clone())
         .collect();
 
-    // 2. Parallel retrieval across OpsStore, CodeStore, and optional Vault
+    // 2. Parallel retrieval across OpsStore, CodeStore, SessionStore, and optional Vault
     let ops_for_search = Arc::clone(&layer.ops);
     let ops_for_pinned = Arc::clone(&layer.ops);
     let code_store = Arc::clone(&layer.code);
@@ -417,7 +452,7 @@ pub async fn preflight_post(
                 repo: repo_search,
                 include_global: true,
                 include_superseded: false,
-                limit: 18,
+                limit: 12,
             },
             &sem_ops,
         )
@@ -425,18 +460,25 @@ pub async fn preflight_post(
 
     let pinned_fut = tokio::task::spawn_blocking(move || -> Result<Vec<OpsRecord>> {
         let mut pinned = Vec::new();
-        // Always surface the most recent active handoff and repo/global prefs & env facts
         pinned.extend(ops_for_pinned.list(Some(OpsKind::Handoff), repo_pinned.as_deref(), 2)?);
-        pinned.extend(ops_for_pinned.list(Some(OpsKind::Preference), repo_pinned.as_deref(), 2)?);
-        pinned.extend(ops_for_pinned.list(Some(OpsKind::EnvFact), repo_pinned.as_deref(), 2)?);
+        pinned.extend(ops_for_pinned.list(Some(OpsKind::Preference), repo_pinned.as_deref(), 1)?);
+        pinned.extend(ops_for_pinned.list(Some(OpsKind::EnvFact), repo_pinned.as_deref(), 1)?);
         Ok(pinned)
     });
 
     let code_fut = tokio::task::spawn_blocking(move || {
         if !include_code {
-            return Ok(Vec::new());
+            return Ok(libmemento::code_memory::CodeSearchOutcome::default());
         }
-        code_store.search(&task_code, repo_code.as_deref(), None, false, &sem_code, 8)
+        code_store.search_rich(
+            &task_code,
+            repo_code.as_deref(),
+            None,
+            false,
+            &sem_code,
+            6,
+            3,
+        )
     });
 
     let sess_fut = tokio::task::spawn_blocking(move || {
@@ -444,7 +486,7 @@ pub async fn preflight_post(
             &SessionSearchRequest {
                 query: task_sess,
                 repo: repo_sess,
-                limit: 3,
+                limit: 2,
                 ..Default::default()
             },
             &sem_sess,
@@ -458,13 +500,13 @@ pub async fn preflight_post(
         let Some(Extension(h)) = hybrid else {
             return Vec::new();
         };
-        match h.search(task.clone(), semantic_pairs, 4).await {
+        match h.search(task.clone(), semantic_pairs, 3).await {
             Ok(rows) => rows
                 .into_iter()
                 .map(|r| PreflightVaultNote {
                     source_path: r.source_path,
                     score: r.score,
-                    excerpt: compact_line(&r.content, 260),
+                    excerpt: compact_line(&r.content, 200),
                 })
                 .collect(),
             Err(_) => Vec::new(),
@@ -478,10 +520,9 @@ pub async fn preflight_post(
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
     let pinned_records = pinned_res.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let code_candidates = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let code_outcome = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
     let session_candidates = sess_res.ok().and_then(|r| r.ok()).unwrap_or_default();
 
-    // Merge pinned records without duplicating already-retrieved ops hits
     let mut seen_ids: HashSet<String> = all_ops.iter().map(|h| h.record.id.clone()).collect();
     for rec in pinned_records {
         if seen_ids.insert(rec.id.clone()) {
@@ -509,21 +550,47 @@ pub async fn preflight_post(
         }
     }
 
+    let mut cited_paths: Vec<String> = code_outcome
+        .hits
+        .iter()
+        .map(|h| h.file_path.clone())
+        .collect();
+    cited_paths.extend(vault_candidates.iter().map(|v| v.source_path.clone()));
+
+    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
     let resp = pack_preflight(
         task,
         req.repo,
         budget_tokens,
+        verbose,
         semantic_terms,
         handoff_cands,
         pitfall_cands,
-        code_candidates,
+        code_outcome.hits,
+        code_outcome.warnings,
+        code_outcome.notice,
         command_cands,
         decision_cands,
         env_pref_cands,
         session_candidates,
         vault_candidates,
-        started.elapsed().as_secs_f64() * 1000.0,
+        took_ms,
     );
+
+    let low_conf = resp.notice.is_some();
+    let tokens_sent = resp.estimated_tokens;
+    let ops_for_tel = Arc::clone(&layer.ops);
+    let sess_id = req.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        ops_for_tel.record_telemetry(
+            "preflight",
+            sess_id.as_deref(),
+            tokens_sent,
+            cited_paths,
+            took_ms,
+            low_conf,
+        );
+    });
 
     Ok(Json(resp))
 }
@@ -533,10 +600,13 @@ fn pack_preflight(
     task: String,
     repo: Option<String>,
     budget_tokens: usize,
+    verbose: bool,
     semantic_terms: Vec<String>,
     handoff_cands: Vec<OpsHit>,
     pitfall_cands: Vec<OpsHit>,
     code_candidates: Vec<CodeHit>,
+    warnings: Vec<String>,
+    code_notice: Option<String>,
     command_cands: Vec<OpsHit>,
     decision_cands: Vec<OpsHit>,
     env_pref_cands: Vec<OpsHit>,
@@ -544,13 +614,21 @@ fn pack_preflight(
     vault_candidates: Vec<PreflightVaultNote>,
     took_ms: f64,
 ) -> PreflightResponse {
-    let mut used_tokens = 24usize; // header overhead
+    // Reserve wrapper JSON overhead so the ENTIRE serialized response fits within `budget_tokens`.
+    let json_overhead = if verbose { 140 } else { 48 };
+    let prompt_budget = budget_tokens.saturating_sub(json_overhead).max(160);
+
     let mut prompt = String::new();
     prompt.push_str(&format!(
-        "## Memento Preflight (repo: {}, budget: {} tok)\n",
+        "## Memento Preflight ({}, <= {} tok)\n",
         repo.as_deref().unwrap_or("all"),
         budget_tokens
     ));
+    for w in &warnings {
+        prompt.push_str(&format!("> Aviso: {w}\n"));
+    }
+
+    let mut used_tokens = estimate_tokens(&prompt);
 
     let mut handoffs = Vec::new();
     let mut pitfalls = Vec::new();
@@ -561,17 +639,21 @@ fn pack_preflight(
     let mut recent_sessions = Vec::new();
     let mut vault_notes = Vec::new();
 
-    // Helper: try adding a formatted line while respecting strict token_budget
-    let mut try_push = |section_buf: &mut String, line: &str| -> bool {
-        let tok = estimate_tokens(line);
-        if used_tokens + tok > budget_tokens {
+    fn try_push(
+        used_tokens: &mut usize,
+        prompt_budget: usize,
+        section_buf: &mut String,
+        line: &str,
+    ) -> bool {
+        let tok = estimate_tokens(line) + 1;
+        if *used_tokens + tok > prompt_budget {
             return false;
         }
-        used_tokens += tok;
+        *used_tokens += tok;
         section_buf.push_str(line);
         section_buf.push('\n');
         true
-    };
+    }
 
     // Priority 1: Active Handoffs
     let mut sec = String::new();
@@ -580,92 +662,123 @@ fn pack_preflight(
             "- [handoff:{}] {}: {}",
             hit.record.repo,
             hit.record.title,
-            compact_line(&hit.record.content, 240)
+            compact_line(&hit.record.content, 200)
         );
-        if try_push(&mut sec, &line) {
+        if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
             handoffs.push(hit);
         }
     }
     if !sec.is_empty() {
         prompt.push_str("\n### Active Handoffs\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
     // Priority 2: Known Pitfalls / Error Fixes
     let mut sec = String::new();
-    for hit in pitfall_cands.into_iter().take(4) {
+    for hit in pitfall_cands.into_iter().take(3) {
         let cmd_suffix = hit
             .record
             .command
             .as_deref()
-            .map(|c| format!(" | fix_cmd: `{}`", compact_line(c, 120)))
+            .map(|c| format!(" | fix: `{}`", compact_line(c, 100)))
             .unwrap_or_default();
         let line = format!(
             "- [error_fix:{}] {}: {}{}",
             hit.record.repo,
             hit.record.title,
-            compact_line(&hit.record.content, 220),
+            compact_line(&hit.record.content, 180),
             cmd_suffix
         );
-        if try_push(&mut sec, &line) {
+        if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
             pitfalls.push(hit);
         }
     }
     if !sec.is_empty() {
-        prompt.push_str("\n### Known Pitfalls & Fixes\n");
+        prompt.push_str("\n### Known Pitfalls\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
-    // Priority 3: Structural Code Symbols (exact line spans + signatures + tests)
+    // Priority 3: Relevant Code (top 1–3 include real masked code snippets up to ~40 lines;
+    // rank 4+ are 1-liners: `path:Lstart-Lend symbol`)
     let mut sec = String::new();
-    for hit in code_candidates.into_iter().take(6) {
-        let tests_suffix = if hit.related_tests.is_empty() {
-            String::new()
-        } else {
-            format!(" | tests: {}", hit.related_tests.join(", "))
-        };
-        let callers_suffix = if hit.callers.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " | callers: {}",
-                hit.callers
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        let line = format!(
-            "- [code:{}:{}] {} ({}:L{}-L{}) `{}`{}{}",
-            hit.repo,
-            hit.kind,
-            hit.qualified_name,
-            hit.file_path,
-            hit.line_start,
-            hit.line_end,
-            compact_line(&hit.signature, 160),
-            callers_suffix,
-            tests_suffix
-        );
-        if try_push(&mut sec, &line) {
-            code_symbols.push(hit);
+    if code_candidates.is_empty() {
+        if let Some(n) = &code_notice {
+            let _ = try_push(
+                &mut used_tokens,
+                prompt_budget,
+                &mut sec,
+                &format!("- [code] {n}"),
+            );
+        }
+    } else {
+        // Reserve fair per-snippet cap so up to 3 snippets fit comfortably inside the budget
+        let remaining_for_code = prompt_budget.saturating_sub(used_tokens);
+        let per_snippet_char_cap = ((remaining_for_code * 4) / 3).clamp(400, 1_400);
+
+        for (rank, mut hit) in code_candidates.into_iter().take(6).enumerate() {
+            if rank < 3 {
+                let mut header = format!(
+                    "- {}:L{}-L{} `{}` ({})",
+                    hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
+                );
+                if !hit.related_tests.is_empty() {
+                    header.push_str(&format!(
+                        " | tests: {}",
+                        hit.related_tests
+                            .iter()
+                            .take(2)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                let block = if let Some(snip) = &hit.snippet {
+                    let bounded = truncate_snippet_chars(snip, per_snippet_char_cap);
+                    format!("{header}\n```{}\n{bounded}\n```", hit.lang)
+                } else {
+                    format!("{header} — `{}`", compact_line(&hit.signature, 120))
+                };
+                if try_push(&mut used_tokens, prompt_budget, &mut sec, &block) {
+                    code_symbols.push(hit);
+                } else {
+                    // Fallback to compact 1-liner if full snippet didn't fit
+                    hit.snippet = None;
+                    let short = format!(
+                        "- {}:L{}-L{} {} ({})",
+                        hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
+                    );
+                    if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
+                        code_symbols.push(hit);
+                    }
+                }
+            } else {
+                hit.snippet = None;
+                let short = format!(
+                    "- {}:L{}-L{} {} ({})",
+                    hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
+                );
+                if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
+                    code_symbols.push(hit);
+                }
+            }
         }
     }
     if !sec.is_empty() {
-        prompt.push_str("\n### Relevant Code Symbols\n");
+        prompt.push_str("\n### Relevant Code\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
     // Priority 4: Verified Commands & Tool Recipes
     let mut sec = String::new();
-    for hit in command_cands.into_iter().take(4) {
+    for hit in command_cands.into_iter().take(3) {
         let cmd = hit
             .record
             .command
             .as_deref()
-            .map(|c| format!("`{}` — ", compact_line(c, 160)))
+            .map(|c| format!("`{}` — ", compact_line(c, 120)))
             .unwrap_or_default();
         let line = format!(
             "- [{}:{}] {}: {}{}",
@@ -673,20 +786,21 @@ fn pack_preflight(
             hit.record.repo,
             hit.record.title,
             cmd,
-            compact_line(&hit.record.content, 180)
+            compact_line(&hit.record.content, 140)
         );
-        if try_push(&mut sec, &line) {
+        if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
             commands.push(hit);
         }
     }
     if !sec.is_empty() {
-        prompt.push_str("\n### Verified Commands & Recipes\n");
+        prompt.push_str("\n### Verified Commands\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
     // Priority 5: Architectural Decisions
     let mut sec = String::new();
-    for hit in decision_cands.into_iter().take(3) {
+    for hit in decision_cands.into_iter().take(2) {
         let dec_id = hit
             .record
             .decision_id
@@ -698,34 +812,36 @@ fn pack_preflight(
             hit.record.repo,
             dec_id,
             hit.record.title,
-            compact_line(&hit.record.content, 200)
+            compact_line(&hit.record.content, 160)
         );
-        if try_push(&mut sec, &line) {
+        if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
             decisions.push(hit);
         }
     }
     if !sec.is_empty() {
         prompt.push_str("\n### Decisions\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
     // Priority 6: Environment Facts & Preferences
     let mut sec = String::new();
-    for hit in env_pref_cands.into_iter().take(4) {
+    for hit in env_pref_cands.into_iter().take(2) {
         let line = format!(
             "- [{}:{}] {}: {}",
             hit.record.kind,
             hit.record.repo,
             hit.record.title,
-            compact_line(&hit.record.content, 180)
+            compact_line(&hit.record.content, 140)
         );
-        if try_push(&mut sec, &line) {
+        if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
             env_and_prefs.push(hit);
         }
     }
     if !sec.is_empty() {
         prompt.push_str("\n### Environment & Preferences\n");
         prompt.push_str(&sec);
+        used_tokens = estimate_tokens(&prompt);
     }
 
     // Priority 6.5: Relevant Past Agent & Bot Sessions
@@ -736,58 +852,138 @@ fn pack_preflight(
                 "- [session:{}:{}] {} ({}): {}",
                 sess.agent,
                 sess.repo,
-                compact_line(&sess.title, 100),
+                compact_line(&sess.title, 80),
                 sess.timestamp_iso.get(..10).unwrap_or(&sess.timestamp_iso),
-                compact_line(&sess.summary, 180)
+                compact_line(&sess.summary, 140)
             );
-            if try_push(&mut sec, &line) {
+            if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
                 recent_sessions.push(sess);
             }
         }
         if !sec.is_empty() {
-            prompt.push_str("\n### Relevant Agent Sessions\n");
+            prompt.push_str("\n### Recent Sessions\n");
             prompt.push_str(&sec);
+            used_tokens = estimate_tokens(&prompt);
         }
     }
 
     // Priority 7: Vault Notes (only if remaining budget allows)
     {
         let mut sec = String::new();
-        for note in vault_candidates.into_iter().take(3) {
+        for note in vault_candidates.into_iter().take(2) {
             let line = format!(
                 "- [vault] {}: {}",
                 note.source_path,
-                compact_line(&note.excerpt, 200)
+                compact_line(&note.excerpt, 160)
             );
-            if try_push(&mut sec, &line) {
+            if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
                 vault_notes.push(note);
             }
         }
         if !sec.is_empty() {
-            prompt.push_str("\n### Related Vault Notes\n");
+            prompt.push_str("\n### Vault Notes\n");
             prompt.push_str(&sec);
         }
     }
 
-    let estimated_tokens = estimate_tokens(&prompt);
+    let overall_notice = if handoffs.is_empty()
+        && pitfalls.is_empty()
+        && code_symbols.is_empty()
+        && commands.is_empty()
+        && decisions.is_empty()
+        && env_and_prefs.is_empty()
+        && recent_sessions.is_empty()
+        && vault_notes.is_empty()
+    {
+        Some("nada confiável encontrado".to_owned())
+    } else {
+        code_notice
+    };
 
-    PreflightResponse {
-        task,
-        repo,
-        budget_tokens,
-        estimated_tokens,
-        took_ms,
-        semantic_terms,
-        handoffs,
-        pitfalls,
-        code_symbols,
-        commands,
-        decisions,
-        env_and_prefs,
-        recent_sessions,
-        vault_notes,
-        prompt_block: prompt,
+    let mut resp = if verbose {
+        PreflightResponse {
+            task: Some(task),
+            repo,
+            budget_tokens,
+            estimated_tokens: 0,
+            took_ms,
+            warnings,
+            notice: overall_notice,
+            semantic_terms,
+            handoffs,
+            pitfalls,
+            code_symbols,
+            commands,
+            decisions,
+            env_and_prefs,
+            recent_sessions,
+            vault_notes,
+            prompt_block: prompt,
+        }
+    } else {
+        // Compact default: omit all duplicate structured lists; enforce strict budget on whole JSON!
+        PreflightResponse {
+            task: None,
+            repo,
+            budget_tokens,
+            estimated_tokens: 0,
+            took_ms,
+            warnings,
+            notice: overall_notice,
+            semantic_terms: Vec::new(),
+            handoffs: Vec::new(),
+            pitfalls: Vec::new(),
+            code_symbols: Vec::new(),
+            commands: Vec::new(),
+            decisions: Vec::new(),
+            env_and_prefs: Vec::new(),
+            recent_sessions: Vec::new(),
+            vault_notes: Vec::new(),
+            prompt_block: prompt,
+        }
+    };
+
+    // Final hard clamp on the ENTIRE serialized JSON response for non-verbose mode
+    if !verbose {
+        let mut serialized = serde_json::to_string(&resp).unwrap_or_default();
+        let mut total_tok = estimate_tokens(&serialized);
+        if total_tok > budget_tokens {
+            let excess_chars = (total_tok - budget_tokens) * 4 + 32;
+            let keep_chars = resp
+                .prompt_block
+                .chars()
+                .count()
+                .saturating_sub(excess_chars);
+            resp.prompt_block = resp.prompt_block.chars().take(keep_chars).collect();
+            if !resp.prompt_block.ends_with('\n') {
+                resp.prompt_block.push_str("\n…\n");
+            }
+            serialized = serde_json::to_string(&resp).unwrap_or_default();
+            total_tok = estimate_tokens(&serialized);
+        }
+        resp.estimated_tokens = total_tok;
+    } else {
+        let serialized = serde_json::to_string(&resp).unwrap_or_default();
+        resp.estimated_tokens = estimate_tokens(&serialized);
     }
+
+    resp
+}
+
+fn truncate_snippet_chars(snippet: &str, max_chars: usize) -> String {
+    if snippet.chars().count() <= max_chars {
+        return snippet.to_owned();
+    }
+    let mut out = String::new();
+    for line in snippet.lines() {
+        if out.chars().count() + line.chars().count() + 1 > max_chars.saturating_sub(6) {
+            out.push_str("  ...\n");
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
 }
 
 fn estimate_tokens(text: &str) -> usize {
@@ -872,15 +1068,23 @@ pub struct CodeSearchRequest {
     pub include_tests: bool,
     #[serde(default = "default_code_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 fn default_code_limit() -> usize {
-    10
+    6
 }
 
 #[derive(Debug, Serialize)]
 pub struct CodeSearchResponse {
     pub hits: Vec<CodeHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_confidence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub took_ms: f64,
 }
 
@@ -894,25 +1098,49 @@ pub async fn code_search_post(
     if req.query.trim().is_empty() {
         return Err(bad_req("query cannot be empty"));
     }
-    let semantic_terms = mgr.semantic_expansion_terms(&req.query, 8).await;
+    let semantic_terms = mgr.semantic_expansion_terms(&req.query, 6).await;
     let code = Arc::clone(&layer.code);
-    let hits = tokio::task::spawn_blocking(move || {
-        code.search(
+    let outcome = tokio::task::spawn_blocking(move || {
+        code.search_rich(
             &req.query,
             req.repo.as_deref(),
             req.kind.as_deref(),
             req.include_tests,
             &semantic_terms,
             req.limit,
+            3,
         )
     })
     .await
     .map_err(|e| internal_err(e.into()))?
     .map_err(internal_err)?;
-    Ok(Json(CodeSearchResponse {
-        hits,
-        took_ms: started.elapsed().as_secs_f64() * 1000.0,
-    }))
+
+    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let resp = CodeSearchResponse {
+        hits: outcome.hits,
+        warnings: outcome.warnings,
+        low_confidence: outcome.low_confidence,
+        notice: outcome.notice,
+        took_ms,
+    };
+    let tokens_sent = serde_json::to_string(&resp)
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0);
+    let cited: Vec<String> = resp.hits.iter().map(|h| h.file_path.clone()).collect();
+    let low_conf = resp.low_confidence;
+    let ops_tel = Arc::clone(&layer.ops);
+    let sess_id = req.session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        ops_tel.record_telemetry(
+            "search_code",
+            sess_id.as_deref(),
+            tokens_sent,
+            cited,
+            took_ms,
+            low_conf,
+        );
+    });
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]
@@ -926,16 +1154,31 @@ pub async fn code_graph_post(
     layer: Option<Extension<OpsLayer>>,
     Json(req): Json<CodeGraphRequest>,
 ) -> Result<Json<CodeGraphResult>, (StatusCode, String)> {
+    let started = Instant::now();
     let layer = require_layer(layer)?;
     if req.symbol.trim().is_empty() {
         return Err(bad_req("symbol cannot be empty"));
     }
     let code = Arc::clone(&layer.code);
-    tokio::task::spawn_blocking(move || code.graph(&req.symbol, req.repo.as_deref()))
+    let res = tokio::task::spawn_blocking(move || code.graph(&req.symbol, req.repo.as_deref()))
         .await
         .map_err(|e| internal_err(e.into()))?
-        .map(Json)
-        .map_err(internal_err)
+        .map_err(internal_err)?;
+    let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let tokens_sent = serde_json::to_string(&res)
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0);
+    let mut cited: Vec<String> = res
+        .definitions
+        .iter()
+        .map(|d| d.file_path.clone())
+        .collect();
+    cited.extend(res.callers.iter().take(6).map(|c| c.file_path.clone()));
+    let ops_tel = Arc::clone(&layer.ops);
+    tokio::task::spawn_blocking(move || {
+        ops_tel.record_telemetry("code_graph", None, tokens_sent, cited, took_ms, false);
+    });
+    Ok(Json(res))
 }
 
 pub async fn code_repos_get(
@@ -1062,6 +1305,7 @@ mod tests {
             "fix tantivy build".to_owned(),
             Some("memento".to_owned()),
             320,
+            true,
             vec!["tantivy".to_owned()],
             vec![sample_hit(
                 OpsKind::Handoff,
@@ -1070,6 +1314,8 @@ mod tests {
             )],
             pitfalls,
             Vec::new(),
+            Vec::new(),
+            None,
             vec![sample_hit(
                 OpsKind::Command,
                 "Run tests",
@@ -1082,14 +1328,74 @@ mod tests {
             1.5,
         );
 
-        assert!(
-            packed.estimated_tokens <= 340,
-            "packer exceeded budget: {}",
-            packed.estimated_tokens
-        );
         assert_eq!(packed.handoffs.len(), 1);
         assert!(!packed.pitfalls.is_empty());
         assert!(packed.prompt_block.contains("Active Handoffs"));
         assert!(packed.prompt_block.contains("Known Pitfalls"));
+    }
+
+    #[test]
+    fn p1_4_preflight_budget_applies_to_entire_serialized_json_and_omits_lists_by_default() {
+        let pitfalls: Vec<OpsHit> = (0..4)
+            .map(|i| {
+                sample_hit(
+                    OpsKind::ErrorFix,
+                    &format!("Pitfall {i}"),
+                    &"detailed fix explanation ".repeat(25),
+                )
+            })
+            .collect();
+        let commands: Vec<OpsHit> = (0..4)
+            .map(|i| {
+                sample_hit(
+                    OpsKind::Command,
+                    &format!("Command {i}"),
+                    &"verified command steps ".repeat(20),
+                )
+            })
+            .collect();
+        let notes: Vec<PreflightVaultNote> = (0..3)
+            .map(|i| PreflightVaultNote {
+                source_path: format!("notes/n{i}.md"),
+                score: 0.8,
+                excerpt: "vault note text ".repeat(30),
+            })
+            .collect();
+
+        let packed = pack_preflight(
+            "fix preflight token budget".to_owned(),
+            Some("memento".to_owned()),
+            800,
+            false,
+            vec!["tantivy".to_owned()],
+            vec![sample_hit(
+                OpsKind::Handoff,
+                "Current WIP",
+                "Finish preflight",
+            )],
+            pitfalls,
+            Vec::new(),
+            Vec::new(),
+            None,
+            commands,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            notes,
+            1.5,
+        );
+
+        let serialized = serde_json::to_string(&packed).unwrap();
+        let actual_tokens = serialized.chars().count().div_ceil(4);
+        assert!(
+            actual_tokens <= 800,
+            "entire serialized preflight JSON must stay within token_budget (800), got {actual_tokens} tokens ({} chars)",
+            serialized.len()
+        );
+        let v: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert!(
+            v.get("pitfalls").is_none(),
+            "compact default preflight must omit structured lists"
+        );
     }
 }

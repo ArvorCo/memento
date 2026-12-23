@@ -7,6 +7,8 @@ use std::path::Path;
 use anyhow::Result;
 use tree_sitter::{Language, Node, Parser};
 
+use super::extra_langs::{compact_body_digest, extract_extra_language};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeLang {
     Rust,
@@ -14,6 +16,22 @@ pub enum CodeLang {
     Tsx,
     JavaScript,
     Python,
+    Swift,
+    Kotlin,
+    Go,
+    Java,
+    C,
+    Cpp,
+    Ruby,
+    CSharp,
+    Php,
+    Scala,
+    Haskell,
+    R,
+    Julia,
+    Lean,
+    Sql,
+    Shell,
     Markdown,
 }
 
@@ -26,6 +44,22 @@ impl CodeLang {
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "py" => Some(Self::Python),
+            "swift" => Some(Self::Swift),
+            "kt" | "kts" => Some(Self::Kotlin),
+            "go" => Some(Self::Go),
+            "java" => Some(Self::Java),
+            "c" | "h" => Some(Self::C),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
+            "rb" => Some(Self::Ruby),
+            "cs" => Some(Self::CSharp),
+            "php" => Some(Self::Php),
+            "scala" | "sc" => Some(Self::Scala),
+            "hs" | "lhs" => Some(Self::Haskell),
+            "r" | "rmd" => Some(Self::R),
+            "jl" => Some(Self::Julia),
+            "lean" => Some(Self::Lean),
+            "sql" => Some(Self::Sql),
+            "sh" | "bash" | "zsh" => Some(Self::Shell),
             "md" | "mdx" => Some(Self::Markdown),
             _ => None,
         }
@@ -38,6 +72,22 @@ impl CodeLang {
             Self::Tsx => "tsx",
             Self::JavaScript => "javascript",
             Self::Python => "python",
+            Self::Swift => "swift",
+            Self::Kotlin => "kotlin",
+            Self::Go => "go",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Ruby => "ruby",
+            Self::CSharp => "csharp",
+            Self::Php => "php",
+            Self::Scala => "scala",
+            Self::Haskell => "haskell",
+            Self::R => "r",
+            Self::Julia => "julia",
+            Self::Lean => "lean",
+            Self::Sql => "sql",
+            Self::Shell => "shell",
             Self::Markdown => "markdown",
         }
     }
@@ -49,7 +99,7 @@ impl CodeLang {
             Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
             Self::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
             Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
-            Self::Markdown => None,
+            _ => None,
         }
     }
 }
@@ -61,6 +111,7 @@ pub struct ExtractedSymbol {
     pub kind: String,
     pub signature: String,
     pub doc: String,
+    pub body: String,
     pub line_start: usize,
     pub line_end: usize,
     pub is_test: bool,
@@ -68,7 +119,7 @@ pub struct ExtractedSymbol {
     pub imports: Vec<String>,
 }
 
-const NOISE_CALLEES: &[&str] = &[
+pub(crate) const NOISE_CALLEES: &[&str] = &[
     "clone",
     "unwrap",
     "expect",
@@ -137,7 +188,7 @@ pub fn extract_file_symbols(
         return Ok(extract_markdown_sections(rel_path, source));
     }
     let Some(language) = lang.language() else {
-        return Ok(Vec::new());
+        return Ok(extract_extra_language(lang, rel_path, source));
     };
     let mut parser = Parser::new();
     parser.set_language(&language)?;
@@ -151,12 +202,36 @@ pub fn extract_file_symbols(
 
     let mut out = Vec::new();
     match lang {
-        CodeLang::Rust => extract_rust(root, bytes, None, file_is_test, &imports, &mut out),
+        CodeLang::Rust => {
+            extract_rust(root, bytes, None, file_is_test, &imports, &mut out);
+            let mod_doc: String = source
+                .lines()
+                .take(40)
+                .filter_map(|l| l.trim().strip_prefix("//!").map(str::trim))
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(360)
+                .collect();
+            if !mod_doc.is_empty() {
+                if let Some(first) = out.iter_mut().find(|s| !s.is_test) {
+                    if first.doc.is_empty() {
+                        first.doc = mod_doc;
+                    } else if !first.doc.contains(&mod_doc) {
+                        first.doc = format!("{} — {}", first.doc, mod_doc)
+                            .chars()
+                            .take(420)
+                            .collect();
+                    }
+                }
+            }
+        }
         CodeLang::TypeScript | CodeLang::Tsx | CodeLang::JavaScript => {
             extract_js_ts(root, bytes, None, file_is_test, &imports, &mut out)
         }
         CodeLang::Python => extract_python(root, bytes, None, file_is_test, &imports, &mut out),
-        CodeLang::Markdown => unreachable!(),
+        _ => unreachable!(),
     }
     Ok(out)
 }
@@ -209,7 +284,8 @@ fn extract_markdown_sections(rel_path: &str, source: &str) -> Vec<ExtractedSymbo
             qualified_name: file_stem.clone(),
             kind: "doc".to_owned(),
             signature: format!("# {file_stem}"),
-            doc: summary,
+            doc: summary.clone(),
+            body: compact_body_digest(source, 1200),
             line_start: 1,
             line_end: lines.len(),
             is_test: false,
@@ -238,6 +314,7 @@ fn extract_markdown_sections(rel_path: &str, source: &str) -> Vec<ExtractedSymbo
             kind: "doc".to_owned(),
             signature: format!("{hashes} {heading}").chars().take(240).collect(),
             doc: summary,
+            body: compact_body_digest(&slice.join("\n"), 1200),
             line_start: start_idx + 1,
             line_end: end_idx + 1,
             is_test: false,
@@ -414,7 +491,7 @@ fn collect_imports(lang: CodeLang, root: Node<'_>, bytes: &[u8]) -> Vec<String> 
             CodeLang::Python => {
                 matches!(child.kind(), "import_statement" | "import_from_statement")
             }
-            CodeLang::Markdown => false,
+            _ => false,
         };
         if keep {
             let line = node_text(child, bytes)
@@ -569,6 +646,7 @@ fn extract_rust(
                         kind: kind.to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 8000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test,
@@ -577,7 +655,8 @@ fn extract_rust(
                     });
                 }
             }
-            "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" => {
+            "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item"
+            | "static_item" | "macro_definition" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let symbol = node_text(name_node, bytes).to_owned();
                     let kind = match child.kind() {
@@ -585,6 +664,7 @@ fn extract_rust(
                         "enum_item" => "enum",
                         "trait_item" => "trait",
                         "type_item" => "type",
+                        "macro_definition" => "macro",
                         _ => "const",
                     };
                     out.push(ExtractedSymbol {
@@ -593,6 +673,7 @@ fn extract_rust(
                         kind: kind.to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 4000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test: in_test_scope,
@@ -649,6 +730,7 @@ fn extract_js_ts(
                         kind: if is_test { "test" } else { "fn" }.to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 6000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test,
@@ -666,6 +748,7 @@ fn extract_js_ts(
                         kind: "class".to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 3200),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test: in_test_scope,
@@ -691,6 +774,7 @@ fn extract_js_ts(
                         kind: kind.to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 2400),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test: in_test_scope,
@@ -712,6 +796,7 @@ fn extract_js_ts(
                         kind: "method".to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
+                        body: compact_body_digest(node_text(child, bytes), 6000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test: in_test_scope,
@@ -730,25 +815,44 @@ fn extract_js_ts(
                         let Some(value_node) = decl.child_by_field_name("value") else {
                             continue;
                         };
+                        let symbol = node_text(name_node, bytes).to_owned();
+                        if !symbol.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
                         if matches!(
                             value_node.kind(),
                             "arrow_function" | "function_expression" | "function"
                         ) {
-                            let symbol = node_text(name_node, bytes).to_owned();
-                            if symbol.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                                out.push(ExtractedSymbol {
-                                    symbol: symbol.clone(),
-                                    qualified_name: symbol,
-                                    kind: "fn".to_owned(),
-                                    signature: compact_signature(child, bytes),
-                                    doc: leading_doc_comment(child, bytes),
-                                    line_start: child.start_position().row + 1,
-                                    line_end: child.end_position().row + 1,
-                                    is_test: in_test_scope,
-                                    calls: collect_calls(value_node, bytes),
-                                    imports: imports.to_vec(),
-                                });
-                            }
+                            out.push(ExtractedSymbol {
+                                symbol: symbol.clone(),
+                                qualified_name: symbol,
+                                kind: "fn".to_owned(),
+                                signature: compact_signature(child, bytes),
+                                doc: leading_doc_comment(child, bytes),
+                                body: compact_body_digest(node_text(child, bytes), 2000),
+                                line_start: child.start_position().row + 1,
+                                line_end: child.end_position().row + 1,
+                                is_test: in_test_scope,
+                                calls: collect_calls(value_node, bytes),
+                                imports: imports.to_vec(),
+                            });
+                        } else if parent_class.is_none()
+                            && symbol.len() >= 3
+                            && node_text(child, bytes).trim_start().starts_with("const ")
+                        {
+                            out.push(ExtractedSymbol {
+                                symbol: symbol.clone(),
+                                qualified_name: symbol,
+                                kind: "const".to_owned(),
+                                signature: compact_signature(child, bytes),
+                                doc: leading_doc_comment(child, bytes),
+                                body: compact_body_digest(node_text(child, bytes), 800),
+                                line_start: child.start_position().row + 1,
+                                line_end: child.end_position().row + 1,
+                                is_test: in_test_scope,
+                                calls: Vec::new(),
+                                imports: imports.to_vec(),
+                            });
                         }
                     }
                 }
@@ -826,6 +930,7 @@ fn extract_python(
                         kind: kind.to_owned(),
                         signature: compact_python_signature(actual, bytes),
                         doc,
+                        body: compact_body_digest(node_text(actual, bytes), 6000),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test,
@@ -844,6 +949,7 @@ fn extract_python(
                         kind: "class".to_owned(),
                         signature: compact_python_signature(actual, bytes),
                         doc,
+                        body: compact_body_digest(node_text(actual, bytes), 1800),
                         line_start: child.start_position().row + 1,
                         line_end: child.end_position().row + 1,
                         is_test: in_test_scope,
@@ -967,6 +1073,240 @@ Combines `OpsStore` and `CodeStore` within a strict token budget.
         );
         assert!(md_syms[1].calls.contains(&"OpsStore".to_owned()));
         assert!(md_syms[1].calls.contains(&"CodeStore".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn p0_1_extracts_swift_and_kotlin_symbols_callers_and_tests() -> Result<()> {
+        // Swift must be recognized
+        let swift_lang = CodeLang::from_path(Path::new("Sources/AginusUI/HostConnection.swift"));
+        assert!(swift_lang.is_some(), "Swift files must be indexed");
+
+        let swift_src = r#"
+import Foundation
+import Network
+
+/// A private address and port. Hosts are never reached through a public address.
+public struct HostAddress: Equatable, Sendable {
+    public let host: String
+    public let port: UInt16
+
+    public init(host: String, port: UInt16) throws {
+        if isPublicAddress(host) {
+            throw HostError.publicAddressRejected
+        }
+        self.host = host
+        self.port = port
+    }
+}
+
+public actor SecretScrubber {
+    public func scrub(_ text: String) -> String {
+        return redactSecretTokens(text)
+    }
+}
+
+final class HostAddressTests: XCTestCase {
+    func testRejectsPublicAddress() throws {
+        _ = try HostAddress(host: "8.8.8.8", port: 443)
+    }
+}
+
+@Test func swiftTestingChecksScrubber() async {
+    let s = SecretScrubber()
+    _ = await s.scrub("hello")
+}
+"#;
+        let swift_syms = extract_file_symbols(
+            swift_lang.unwrap(),
+            "Sources/AginusUI/HostConnection.swift",
+            swift_src,
+        )?;
+        assert!(swift_syms
+            .iter()
+            .any(|s| s.symbol == "HostAddress" && s.kind == "struct"));
+        assert!(swift_syms
+            .iter()
+            .any(|s| s.symbol == "SecretScrubber" && s.kind == "actor"));
+        assert!(swift_syms
+            .iter()
+            .any(|s| s.symbol == "testRejectsPublicAddress" && s.is_test));
+        assert!(swift_syms
+            .iter()
+            .any(|s| s.symbol == "swiftTestingChecksScrubber" && s.is_test));
+
+        // Kotlin must be recognized
+        let kt_lang = CodeLang::from_path(Path::new("app/src/main/OrchestratorV2Contracts.kt"));
+        assert!(kt_lang.is_some(), "Kotlin files must be indexed");
+
+        let kt_src = r#"
+package co.arvor.aginus.contracts
+
+data class VaultGraphSnapshot(val schemaVersion: Int, val vaultRoot: String)
+
+object GraphBridge {
+    fun parseSnapshot(raw: String): VaultGraphSnapshot {
+        return decodeJsonSnapshot(raw)
+    }
+}
+
+class GraphBridgeTest {
+    @Test
+    fun parsesValidSnapshot() {
+        GraphBridge.parseSnapshot("{}")
+    }
+}
+"#;
+        let kt_syms = extract_file_symbols(
+            kt_lang.unwrap(),
+            "app/src/main/OrchestratorV2Contracts.kt",
+            kt_src,
+        )?;
+        assert!(kt_syms.iter().any(|s| s.symbol == "VaultGraphSnapshot"));
+        assert!(kt_syms
+            .iter()
+            .any(|s| s.qualified_name == "GraphBridge.parseSnapshot"));
+        assert!(kt_syms
+            .iter()
+            .any(|s| s.symbol == "parsesValidSnapshot" && s.is_test));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_go_java_cpp_ruby_and_sql_symbols() -> Result<()> {
+        let go_syms = extract_file_symbols(
+            CodeLang::Go,
+            "pkg/cache/cache_test.go",
+            "package cache\ntype Store struct { count int }\nfunc (s *Store) Put(k string) { persistKey(k) }\nfunc TestPut(t *testing.T) { s.Put(\"a\") }\n",
+        )?;
+        assert!(go_syms
+            .iter()
+            .any(|s| s.symbol == "Store" && s.kind == "struct"));
+        assert!(go_syms.iter().any(|s| s.qualified_name == "Store.Put"));
+        assert!(go_syms.iter().any(|s| s.symbol == "TestPut" && s.is_test));
+
+        let java_syms = extract_file_symbols(
+            CodeLang::Java,
+            "src/SecretFilter.java",
+            "public class SecretFilter {\n    public String redactToken(String s) { return maskKey(s); }\n}\n",
+        )?;
+        assert!(java_syms.iter().any(|s| s.symbol == "SecretFilter"));
+        assert!(java_syms
+            .iter()
+            .any(|s| s.qualified_name == "SecretFilter.redactToken"));
+
+        let cpp_syms = extract_file_symbols(
+            CodeLang::Cpp,
+            "src/kernel.cpp",
+            "#define MAX_TOKENS 4096\nstruct RingBuffer { int cap; };\nint flush_ring(RingBuffer* b) { return write_all(b); }\n",
+        )?;
+        assert!(cpp_syms.iter().any(|s| s.symbol == "MAX_TOKENS"));
+        assert!(cpp_syms.iter().any(|s| s.symbol == "RingBuffer"));
+        assert!(cpp_syms.iter().any(|s| s.symbol == "flush_ring"));
+
+        let rb_syms = extract_file_symbols(
+            CodeLang::Ruby,
+            "lib/mailer.rb",
+            "class Mailer\n  def deliver_now(msg)\n    send_smtp(msg)\n  end\nend\n",
+        )?;
+        assert!(rb_syms.iter().any(|s| s.symbol == "Mailer"));
+        assert!(rb_syms
+            .iter()
+            .any(|s| s.qualified_name == "Mailer.deliver_now"));
+
+        let sql_syms = extract_file_symbols(
+            CodeLang::Sql,
+            "db/schema.sql",
+            "CREATE TABLE IF NOT EXISTS response_cache (\n  id TEXT PRIMARY KEY,\n  estimated_tokens_saved INTEGER NOT NULL\n);\n",
+        )?;
+        assert!(sql_syms
+            .iter()
+            .any(|s| s.symbol == "response_cache" && s.body.contains("estimated_tokens_saved")));
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_scala_haskell_r_julia_and_lean_symbols() -> Result<()> {
+        let scala_syms = extract_file_symbols(
+            CodeLang::Scala,
+            "src/Planner.scala",
+            "case class AgentPlan(id: String)\nobject Planner {\n  def assignIdle(p: AgentPlan): Boolean = pickWorker(p)\n}\n",
+        )?;
+        assert!(scala_syms.iter().any(|s| s.symbol == "AgentPlan"));
+        assert!(scala_syms
+            .iter()
+            .any(|s| s.qualified_name == "Planner.assignIdle"));
+
+        let hs_syms = extract_file_symbols(
+            CodeLang::Haskell,
+            "src/TokenBudget.hs",
+            "module TokenBudget where\ndata Budget = Budget Int\nfitWithinBudget :: Int -> String -> String\nfitWithinBudget n s = take n s\n",
+        )?;
+        assert!(hs_syms.iter().any(|s| s.symbol == "Budget"));
+        assert!(hs_syms.iter().any(|s| s.symbol == "fitWithinBudget"));
+
+        let r_syms = extract_file_symbols(
+            CodeLang::R,
+            "R/pnad_survey.R",
+            "compute_weighted_income <- function(df, weights) {\n  sum(df$income * weights)\n}\n",
+        )?;
+        assert!(r_syms
+            .iter()
+            .any(|s| s.symbol == "compute_weighted_income" && s.kind == "fn"));
+
+        let jl_syms = extract_file_symbols(
+            CodeLang::Julia,
+            "src/Solver.jl",
+            "struct SparseGrid\n  dim::Int\nend\nfunction solve_eigen(g::SparseGrid)\n  return factorize_grid(g)\nend\n",
+        )?;
+        assert!(jl_syms.iter().any(|s| s.symbol == "SparseGrid"));
+        assert!(jl_syms.iter().any(|s| s.symbol == "solve_eigen"));
+
+        let lean_syms = extract_file_symbols(
+            CodeLang::Lean,
+            "Aginus/Proofs/Safety.lean",
+            "structure SecretPolicy where\n  masked : Bool\ndef redactAll (s : String) : String := s\ntheorem redact_preserves_safety : True := by\n  trivial\n",
+        )?;
+        assert!(lean_syms
+            .iter()
+            .any(|s| s.symbol == "SecretPolicy" && s.kind == "struct"));
+        assert!(lean_syms.iter().any(|s| s.symbol == "redactAll"));
+        assert!(lean_syms
+            .iter()
+            .any(|s| s.symbol == "redact_preserves_safety" && s.kind == "theorem"));
+
+        // Multiline Swift function signature (> 4 parameter lines) must capture full body span
+        let multiline_swift = r#"
+public final class PlanCardEngine {
+    public func buildPlanCard(
+        prompt: String,
+        routing: String,
+        activePeerLoad: [String: Int] = [:],
+        localOnlyPreferred: Bool = false,
+        sessionId: String? = nil,
+        availablePeerModels: [String: String] = [:]
+    ) -> String {
+        let idleAlt = activePeerLoad.first
+        return idleAlt?.key ?? prompt
+    }
+}
+"#;
+        let ml_syms = extract_file_symbols(
+            CodeLang::Swift,
+            "Sources/PlanCardEngine.swift",
+            multiline_swift,
+        )?;
+        let build = ml_syms
+            .iter()
+            .find(|s| s.qualified_name == "PlanCardEngine.buildPlanCard")
+            .expect("multiline Swift method extracted");
+        assert!(
+            build.line_end > build.line_start + 5,
+            "multiline signature must capture full method body, got L{}-L{}",
+            build.line_start,
+            build.line_end
+        );
+        assert!(build.body.contains("idleAlt"));
         Ok(())
     }
 }

@@ -13,15 +13,16 @@ remote workflow.
 
 Memento runs as a unified local engine combining **Tantivy (Lucene in Rust) + Tree-sitter AST Code Memory + Operational Memory + learned Eigenvectors + Wikilink/Call Graphs + Reciprocal Rank Fusion (RRF)**. Do not start or query legacy Meilisearch (`localhost:7700`).
 
-Use this priority order:
+Use this priority order (know **when** to call Memento vs direct text search):
 
-1. **Before starting any non-trivial task**, run **preflight** to get a single token-budgeted context pack (active handoffs, known pitfalls, exact code symbols + line spans, verified commands, decisions, preferences, and vault notes):
-   - MCP: `memento_preflight(task, repo, token_budget: 1500)`
+1. **Resuming work, decisions, known errors, or conceptual questions without a filename** — run **preflight** to get a single strictly token-budgeted context pack (active handoffs, known pitfalls, top 1–3 masked code snippets + compact 1-liners, verified commands, decisions, and vault notes):
+   - MCP: `memento_preflight(task, repo, token_budget: 1500)` (compact text by default; pass `verbose: true` only when you need structured arrays)
    - CLI: `memento preflight "<task>" --repo <repo> --budget 1500`
-2. **Before reading whole source files**, locate exact symbols, signatures, callers, and related tests:
+2. **Conceptual / cross-language code lookup (20+ languages: Rust, Swift, Kotlin, TS/JS, Python, Go, Java, C/C++, Ruby, C#, PHP, Scala, Haskell, R, Julia, Lean 4, SQL, Shell, Markdown)**:
    - MCP: `memento_search_code`, `memento_code_graph`
    - CLI: `memento code search "<query>" --repo <repo>`, `memento code graph "<symbol>"`
-   - Then read **only** the returned `Lstart-Lend` line range instead of dumping entire files!
+   - Top 1–3 hits include masked source snippets with `path:line`; read only the returned range when more context is needed.
+   - **For a known exact identifier or filename**, direct local text search (`rg`/`grep`) is already fast and does not need a Memento round-trip.
 3. **When any build, test, or command fails**, diagnose immediately before blind retries:
    - MCP: `memento_diagnose(error, repo)`
    - CLI: `memento diagnose "<error>" --repo <repo>`
@@ -31,8 +32,11 @@ Use this priority order:
 5. **After solving a non-trivial bug, discovering a verified command/recipe, making a decision, or pausing work**, persist it (secrets are redacted automatically):
    - MCP: `memento_remember(...)`, `memento_tool_cache(action: "get"|"put", ...)`
    - CLI: `memento remember <kind> --title "..." --content "..." [--repo ...] [--command ...]`, `memento handoff --title "..." --content "..." --repo <repo>`
-6. Use `memento-vault-sync` only for heterogeneous source conversion or feeder workflows.
-7. Use repository commands such as `cargo run` only when developing Memento itself from a source checkout.
+6. **Lean MCP profile & local telemetry**:
+   - Start `memento-mcp --profile minimal` (or `MEMENTO_MCP_PROFILE=minimal`) on clients that preload every tool schema to expose only the 5 core tools (`memento_preflight`, `memento_search_code`, `memento_code_graph`, `memento_search_memory`, `memento_remember`, ~917 tokens total).
+   - Inspect privacy-safe call telemetry (tool, session, real tokens sent, cited paths, latency — never query text) with `memento ops stats --json`.
+7. Use `memento-vault-sync` only for heterogeneous source conversion or feeder workflows.
+8. Use repository commands such as `cargo run` only when developing Memento itself from a source checkout.
 
 Never assume MCP is configured merely because `memento-mcp` is installed.
 Never assume the CLI can see the same store as MCP when `MEMENTO_DATA_DIR`

@@ -22,6 +22,9 @@ pub struct PreflightArgs {
     /// Exclude vault notes from preflight
     #[arg(long, default_value_t = false)]
     pub no_vault: bool,
+    /// Include full structured JSON arrays in addition to compact prompt_block
+    #[arg(long, default_value_t = false)]
+    pub verbose: bool,
     /// Emit raw daemon JSON
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -270,6 +273,7 @@ pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
         "token_budget": args.budget,
         "include_code": !args.no_code,
         "include_vault": !args.no_vault,
+        "verbose": args.verbose,
     });
     let raw = client::post("/ops/preflight", &payload.to_string()).await?;
     if args.json {
@@ -502,6 +506,19 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
                 cache["total_hits"].as_u64().unwrap_or(0),
                 cache["estimated_tokens_saved"].as_u64().unwrap_or(0),
             );
+            if let Some(tel) = val.get("telemetry") {
+                let calls = tel["total_calls"].as_u64().unwrap_or(0);
+                if calls > 0 {
+                    println!(
+                        "Telemetry: {} calls, {} tokens sent (avg {}), avg {:.1} ms, {} unique paths",
+                        calls,
+                        tel["total_tokens_sent"].as_u64().unwrap_or(0),
+                        tel["avg_tokens_sent"].as_u64().unwrap_or(0),
+                        tel["avg_took_ms"].as_f64().unwrap_or(0.0),
+                        tel["unique_paths_cited"].as_u64().unwrap_or(0),
+                    );
+                }
+            }
             Ok(())
         }
     }
@@ -676,7 +693,20 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             }
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
+            if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    eprintln!("Aviso: {w}");
+                }
+            }
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            if hits.is_empty() {
+                if let Some(notice) = val.get("notice").and_then(Value::as_str) {
+                    println!("{notice} ({took:.2} ms)");
+                } else {
+                    println!("No matching code symbols ({took:.2} ms)");
+                }
+                return Ok(());
+            }
             println!("Code Symbols ({}, {:.2} ms):", hits.len(), took);
             for (idx, hit) in hits.iter().enumerate() {
                 println!(
@@ -690,12 +720,30 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     hit["line_end"].as_u64().unwrap_or(0),
                     hit["score"].as_f64().unwrap_or(0.0),
                 );
-                println!("     sig: {}", hit["signature"].as_str().unwrap_or(""));
-                if let Some(callers) = hit["callers"].as_array().filter(|a| !a.is_empty()) {
+                if let Some(snip) = hit.get("snippet").and_then(Value::as_str) {
+                    for line in snip.lines() {
+                        println!("     | {line}");
+                    }
+                } else if let Some(sig) = hit
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("     sig: {sig}");
+                }
+                if let Some(callers) = hit
+                    .get("callers")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                {
                     let list: Vec<&str> = callers.iter().filter_map(Value::as_str).collect();
                     println!("     callers: {}", list.join(", "));
                 }
-                if let Some(tests) = hit["related_tests"].as_array().filter(|a| !a.is_empty()) {
+                if let Some(tests) = hit
+                    .get("related_tests")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                {
                     let list: Vec<&str> = tests.iter().filter_map(Value::as_str).collect();
                     println!("     tests: {}", list.join(", "));
                 }

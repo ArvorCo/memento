@@ -1831,11 +1831,10 @@ fn generate_hygiene_suggestions(
     }
     for (tag, cluster) in notes_by_tag {
         if cluster.len() >= 3 && !moc_tags.contains(tag) {
-            let anchor = cluster[0];
             suggestions.push(VaultHygieneSuggestion {
                 id: stable_hygiene_id("hyg-moc-", &sanitize_node_id(tag)),
                 action: "create_moc".to_owned(),
-                node_id: anchor.id.clone(),
+                node_id: truncate_chars(&format!("moc:{}", sanitize_node_id(tag)), 160),
                 suggested_target_ids: cluster.iter().take(64).map(|n| n.id.clone()).collect(),
                 summary: truncate_chars(
                     &format!(
@@ -2560,7 +2559,7 @@ mod tests {
         assert!(snap
             .hygiene_suggestions
             .iter()
-            .any(|s| s.action == "create_moc"));
+            .any(|s| s.action == "create_moc" && s.node_id == "moc:crypto"));
         assert!(snap
             .hygiene_suggestions
             .iter()

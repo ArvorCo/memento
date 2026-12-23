@@ -1,8 +1,43 @@
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::{tool, tool_handler, tool_router, Json, ServerHandler};
+use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use serde_json::Value;
 
 use crate::client::DaemonClient;
 use crate::models::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfile {
+    /// Lean 5-tool profile for coding agents (~400 tokens fixed overhead):
+    /// preflight, search_code, code_graph, search_memory, remember.
+    Minimal,
+    /// Full 13-tool profile with compact schemas.
+    Full,
+}
+
+impl McpProfile {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "min" | "lean" | "core" => Ok(Self::Minimal),
+            "full" | "all" => Ok(Self::Full),
+            other => anyhow::bail!("invalid MCP profile `{other}`; expected minimal or full"),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("MEMENTO_MCP_PROFILE")
+            .ok()
+            .and_then(|v| Self::parse(&v).ok())
+            .unwrap_or(Self::Full)
+    }
+}
+
+const MINIMAL_TOOLS: &[&str] = &[
+    "memento_preflight",
+    "memento_search_code",
+    "memento_code_graph",
+    "memento_search_memory",
+    "memento_remember",
+];
 
 #[derive(Debug, Clone)]
 pub struct MementoMcp {
@@ -12,10 +47,32 @@ pub struct MementoMcp {
 
 impl MementoMcp {
     pub fn new() -> Self {
+        Self::with_profile(McpProfile::from_env())
+    }
+
+    pub fn with_profile(profile: McpProfile) -> Self {
+        let mut router = Self::tool_router();
+        if profile == McpProfile::Minimal {
+            let to_remove: Vec<String> = router
+                .list_all()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .filter(|name| !MINIMAL_TOOLS.contains(&name.as_str()))
+                .collect();
+            for name in to_remove {
+                router.remove_route(&name);
+            }
+        }
         Self {
             client: DaemonClient::from_environment(),
-            tool_router: Self::tool_router(),
+            tool_router: router,
         }
+    }
+
+    fn session_id() -> Option<String> {
+        std::env::var("MEMENTO_SESSION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -27,11 +84,11 @@ impl Default for MementoMcp {
 
 #[tool_router(router = tool_router)]
 impl MementoMcp {
-    /// Search local memory and return a bounded answer plus ranked, traceable evidence.
+    /// Search local memory/vault notes and return bounded evidence.
     #[tool(
         name = "memento_search_memory",
         annotations(
-            title = "Search Memento Memory",
+            title = "Search Memory",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -41,13 +98,13 @@ impl MementoMcp {
     pub async fn search_memory(
         &self,
         Parameters(request): Parameters<SearchRequest>,
-    ) -> Result<Json<SearchResponse>, String> {
+    ) -> Result<String, String> {
         let query = request.query.trim();
         if query.is_empty() || query.chars().count() > 2_000 {
             return Err("query must contain 1-2000 characters".to_string());
         }
         let limit = request.limit.unwrap_or(5).clamp(1, 20);
-        let max_chars = request.max_chars_per_result.unwrap_or(800).clamp(80, 4_000);
+        let max_chars = request.max_chars_per_result.unwrap_or(600).clamp(80, 4_000);
         let response: QueryResponse = self
             .client
             .post(
@@ -59,18 +116,16 @@ impl MementoMcp {
             )
             .await
             .map_err(actionable_error)?;
-        Ok(Json(compact_search_response(
-            response,
-            max_chars,
-            request.include_answer.unwrap_or(true),
-        )))
+        let compact =
+            compact_search_response(response, max_chars, request.include_answer.unwrap_or(true));
+        serde_json::to_string(&compact).map_err(|e| e.to_string())
     }
 
-    /// Read one bounded page from an already ingested document using an exact search result path.
+    /// Read a bounded page from an ingested document by exact source_path.
     #[tool(
         name = "memento_get_document",
         annotations(
-            title = "Read Memento Document",
+            title = "Read Document",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -80,11 +135,12 @@ impl MementoMcp {
     pub async fn get_document(
         &self,
         Parameters(request): Parameters<GetDocumentRequest>,
-    ) -> Result<Json<DocumentResponse>, String> {
+    ) -> Result<String, String> {
         if request.source_path.trim().is_empty() {
-            return Err("source_path must be copied exactly from a search result".to_string());
+            return Err("source_path is required".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/document",
                 &DocumentRequest {
@@ -94,34 +150,31 @@ impl MementoMcp {
                 },
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Inspect local memory readiness, corpus size, graph size, and scheduler state.
+    /// Check Memento daemon readiness and index stats.
     #[tool(
         name = "memento_get_status",
         annotations(
-            title = "Get Memento Status",
+            title = "Get Status",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    pub async fn get_status(&self) -> Result<Json<StatusResponse>, String> {
-        self.client
-            .get("/status")
-            .await
-            .map(Json)
-            .map_err(actionable_error)
+    pub async fn get_status(&self) -> Result<String, String> {
+        let val: Value = self.client.get("/status").await.map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Incrementally synchronize one configured local source into memory; removed source files remove stale chunks.
+    /// Sync one local source into memory.
     #[tool(
         name = "memento_sync_source",
         annotations(
-            title = "Sync Memento Source",
+            title = "Sync Source",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = true,
@@ -131,7 +184,7 @@ impl MementoMcp {
     pub async fn sync_source(
         &self,
         Parameters(request): Parameters<SyncSourceRequest>,
-    ) -> Result<Json<SyncResponse>, String> {
+    ) -> Result<String, String> {
         if !matches!(
             request.source.as_str(),
             "file" | "folder" | "obsidian" | "claude" | "codex"
@@ -143,7 +196,8 @@ impl MementoMcp {
         {
             return Err(format!("path is required for source {}", request.source));
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/sync",
                 &ImportRequest {
@@ -152,34 +206,35 @@ impl MementoMcp {
                 },
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Recompute local spectral memory signals after ingest or synchronization.
+    /// Recompute local spectral signals after ingest.
     #[tool(
         name = "memento_learn",
         annotations(
-            title = "Learn Memento Memory",
+            title = "Learn",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
     )]
-    pub async fn learn(&self) -> Result<Json<LearnResponse>, String> {
-        self.client
+    pub async fn learn(&self) -> Result<String, String> {
+        let val: Value = self
+            .client
             .post("/learn", &serde_json::json!({}))
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Build a single token-budgeted preflight context pack (handoffs, known pitfalls, exact code symbols + line spans, verified commands, decisions, preferences, and vault notes) before starting a task.
+    /// Budgeted context pack (handoffs, pitfalls, decisions, top code snippets) for resuming work or open questions without a filename.
     #[tool(
         name = "memento_preflight",
         annotations(
-            title = "Memento Preflight Context",
+            title = "Preflight Context",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -189,11 +244,13 @@ impl MementoMcp {
     pub async fn preflight(
         &self,
         Parameters(request): Parameters<PreflightToolRequest>,
-    ) -> Result<Json<PreflightResponse>, String> {
+    ) -> Result<String, String> {
         if request.task.trim().is_empty() {
             return Err("task cannot be empty".to_string());
         }
-        self.client
+        let verbose = request.verbose.unwrap_or(false);
+        let val: Value = self
+            .client
             .post(
                 "/ops/preflight",
                 &serde_json::json!({
@@ -202,18 +259,25 @@ impl MementoMcp {
                     "token_budget": request.token_budget.unwrap_or(1500).clamp(300, 8_000),
                     "include_code": request.include_code.unwrap_or(true),
                     "include_vault": request.include_vault.unwrap_or(true),
+                    "verbose": verbose,
+                    "session_id": Self::session_id(),
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        if !verbose {
+            if let Some(block) = val.get("prompt_block").and_then(Value::as_str) {
+                return Ok(block.to_owned());
+            }
+        }
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Diagnose an error message, compiler diagnostic, or stack trace against stored error_fix memories and related code symbols.
+    /// Match an error or stack trace against stored error_fix memories and related code.
     #[tool(
         name = "memento_diagnose",
         annotations(
-            title = "Diagnose Error From Memory",
+            title = "Diagnose Error",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -223,11 +287,12 @@ impl MementoMcp {
     pub async fn diagnose(
         &self,
         Parameters(request): Parameters<DiagnoseToolRequest>,
-    ) -> Result<Json<DiagnoseResponse>, String> {
+    ) -> Result<String, String> {
         if request.error.trim().is_empty() {
             return Err("error text cannot be empty".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/ops/diagnose",
                 &serde_json::json!({
@@ -237,15 +302,15 @@ impl MementoMcp {
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Store a distilled operational memory (command, tool_recipe, error_fix, decision, env_fact, preference, or handoff). Secrets and tokens are redacted automatically.
+    /// Save a distilled operational memory (command, tool_recipe, error_fix, decision, env_fact, preference, handoff).
     #[tool(
         name = "memento_remember",
         annotations(
-            title = "Remember Operational Memory",
+            title = "Remember",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -255,7 +320,7 @@ impl MementoMcp {
     pub async fn remember(
         &self,
         Parameters(request): Parameters<RememberToolRequest>,
-    ) -> Result<Json<OpsRecordDto>, String> {
+    ) -> Result<String, String> {
         let kind = match request
             .kind
             .trim()
@@ -279,7 +344,8 @@ impl MementoMcp {
         if request.title.trim().is_empty() || request.content.trim().is_empty() {
             return Err("title and content cannot be empty".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/ops/remember",
                 &serde_json::json!({
@@ -297,15 +363,15 @@ impl MementoMcp {
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Search indexed code symbols (Tree-sitter AST) and return compact signatures, exact line spans, callers, and related tests so you can read only the exact lines needed instead of whole files.
+    /// Search indexed code by concept or question; returns masked code snippets for top 1-3 hits and 1-liners for the rest.
     #[tool(
         name = "memento_search_code",
         annotations(
-            title = "Search Structural Code Memory",
+            title = "Search Code",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -315,11 +381,12 @@ impl MementoMcp {
     pub async fn search_code(
         &self,
         Parameters(request): Parameters<SearchCodeToolRequest>,
-    ) -> Result<Json<SearchCodeResponse>, String> {
+    ) -> Result<String, String> {
         if request.query.trim().is_empty() {
             return Err("query cannot be empty".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/code/search",
                 &serde_json::json!({
@@ -327,19 +394,20 @@ impl MementoMcp {
                     "repo": request.repo,
                     "kind": request.kind,
                     "include_tests": request.include_tests.unwrap_or(false),
-                    "limit": request.limit.unwrap_or(10).clamp(1, 30),
+                    "limit": request.limit.unwrap_or(6).clamp(1, 20),
+                    "session_id": Self::session_id(),
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        Ok(format_compact_code_search(&val))
     }
 
-    /// Resolve definitions, callers, callees, and related tests for a code symbol in under 1 ms.
+    /// Resolve definitions, callers, callees, and related tests for a symbol.
     #[tool(
         name = "memento_code_graph",
         annotations(
-            title = "Inspect Code Call & Test Graph",
+            title = "Code Call Graph",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -349,11 +417,12 @@ impl MementoMcp {
     pub async fn code_graph(
         &self,
         Parameters(request): Parameters<CodeGraphToolRequest>,
-    ) -> Result<Json<CodeGraphResponse>, String> {
+    ) -> Result<String, String> {
         if request.symbol.trim().is_empty() {
             return Err("symbol cannot be empty".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/code/graph",
                 &serde_json::json!({
@@ -362,15 +431,15 @@ impl MementoMcp {
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Incrementally index a local repository into Structural Code Memory (Tree-sitter AST + Call/Test Graph).
+    /// Incrementally index a local code repository.
     #[tool(
         name = "memento_index_code",
         annotations(
-            title = "Index Local Code Repository",
+            title = "Index Code",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -380,11 +449,12 @@ impl MementoMcp {
     pub async fn index_code(
         &self,
         Parameters(request): Parameters<IndexCodeToolRequest>,
-    ) -> Result<Json<CodeIndexResponse>, String> {
+    ) -> Result<String, String> {
         if request.path.trim().is_empty() {
             return Err("path cannot be empty".to_string());
         }
-        self.client
+        let val: Value = self
+            .client
             .post(
                 "/code/index",
                 &serde_json::json!({
@@ -393,15 +463,15 @@ impl MementoMcp {
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Get or put a fingerprint-verified summary for an expensive read-only tool call to avoid repeating large inspections when repo/file state has not changed.
+    /// Get or store a fingerprint-verified summary for a read-only tool call.
     #[tool(
         name = "memento_tool_cache",
         annotations(
-            title = "Memento Tool Output Cache",
+            title = "Tool Cache",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
@@ -411,9 +481,9 @@ impl MementoMcp {
     pub async fn tool_cache(
         &self,
         Parameters(request): Parameters<ToolCacheRequest>,
-    ) -> Result<Json<ToolCacheResponse>, String> {
+    ) -> Result<String, String> {
         let repo = request.repo.unwrap_or_else(|| "global".to_string());
-        match request.action.trim().to_ascii_lowercase().as_str() {
+        let val: Value = match request.action.trim().to_ascii_lowercase().as_str() {
             "get" => self
                 .client
                 .post(
@@ -426,15 +496,13 @@ impl MementoMcp {
                     }),
                 )
                 .await
-                .map(Json)
-                .map_err(actionable_error),
+                .map_err(actionable_error)?,
             "put" => {
                 let summary = request
                     .summary
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| "summary is required when action is \"put\"".to_string())?;
-                let entry: ToolCacheEntryDto = self
-                    .client
+                self.client
                     .post(
                         "/ops/cache/put",
                         &serde_json::json!({
@@ -443,28 +511,27 @@ impl MementoMcp {
                             "repo": repo,
                             "fingerprint": request.fingerprint,
                             "summary": summary,
-                            "raw_chars_avoided": request.raw_chars_avoided.unwrap_or(0),
+                            "raw_chars_avoided": 0,
                             "ttl_seconds": request.ttl_seconds.unwrap_or(3600),
                         }),
                     )
                     .await
-                    .map_err(actionable_error)?;
-                Ok(Json(ToolCacheResponse {
-                    hit: true,
-                    entry: Some(entry),
-                }))
+                    .map_err(actionable_error)?
             }
-            other => Err(format!(
-                "invalid action `{other}`; expected \"get\" or \"put\""
-            )),
-        }
+            other => {
+                return Err(format!(
+                    "invalid action `{other}`; expected \"get\" or \"put\""
+                ))
+            }
+        };
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Search past agent & bot session traces across T3 Code, Aginus, Entire checkpoints, Claude Code, Codex, Droid, Pi, OpenClaw, and Antigravity (auto-redacted, filterable by repo, agent, file touched, and date).
+    /// Search past agent & bot session traces across local runtimes.
     #[tool(
         name = "memento_search_sessions",
         annotations(
-            title = "Search Agent & Bot Sessions",
+            title = "Search Sessions",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -474,8 +541,9 @@ impl MementoMcp {
     pub async fn search_sessions(
         &self,
         Parameters(request): Parameters<SearchSessionsToolRequest>,
-    ) -> Result<Json<SearchSessionsResponse>, String> {
-        self.client
+    ) -> Result<String, String> {
+        let val: Value = self
+            .client
             .post(
                 "/sessions/search",
                 &serde_json::json!({
@@ -489,17 +557,65 @@ impl MementoMcp {
                 }),
             )
             .await
-            .map(Json)
-            .map_err(actionable_error)
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 }
 
 #[tool_handler(
     router = self.tool_router,
     name = "memento-mcp",
-    instructions = "Call memento_preflight first to get a token-budgeted context pack (handoffs, pitfalls, exact code symbols + line spans, commands, decisions). Use memento_search_code and memento_code_graph before reading full files. Use memento_diagnose immediately when a command or test fails. Persist verified fixes, commands, decisions, and handoffs with memento_remember."
+    instructions = "Use memento_preflight when resuming work, checking decisions/known errors, or answering codebase questions without a filename. Use memento_search_code for conceptual code questions when you do not know the file or exact symbol. For a known exact identifier or filename, direct text search (rg/grep) is faster. Save verified fixes, commands, decisions, and handoffs with memento_remember."
 )]
 impl ServerHandler for MementoMcp {}
+
+fn format_compact_code_search(val: &Value) -> String {
+    let mut out = String::new();
+    if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
+        for w in warnings.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("> Aviso: {w}\n"));
+        }
+    }
+    let hits = val
+        .get("hits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if hits.is_empty() {
+        let notice = val
+            .get("notice")
+            .and_then(Value::as_str)
+            .unwrap_or("nada confiável encontrado");
+        out.push_str(notice);
+        return out;
+    }
+    for (idx, h) in hits.iter().enumerate() {
+        let path = h["file_path"].as_str().unwrap_or("");
+        let l1 = h["line_start"].as_u64().unwrap_or(0);
+        let l2 = h["line_end"].as_u64().unwrap_or(0);
+        let qn = h["qualified_name"].as_str().unwrap_or("");
+        let kind = h["kind"].as_str().unwrap_or("");
+        let lang = h["lang"].as_str().unwrap_or("");
+        if idx < 3 {
+            out.push_str(&format!("{}. {path}:L{l1}-L{l2} `{qn}` ({kind})", idx + 1));
+            if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
+                let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
+                if !ts.is_empty() {
+                    out.push_str(&format!(" | tests: {}", ts.join(", ")));
+                }
+            }
+            out.push('\n');
+            if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
+                out.push_str(&format!("```{lang}\n{snip}\n```\n"));
+            } else if let Some(sig) = h.get("signature").and_then(Value::as_str) {
+                out.push_str(&format!("  sig: {sig}\n"));
+            }
+        } else {
+            out.push_str(&format!("{}. {path}:L{l1}-L{l2} {qn} ({kind})\n", idx + 1));
+        }
+    }
+    out.trim_end().to_owned()
+}
 
 fn compact_search_response(
     response: QueryResponse,
@@ -571,7 +687,7 @@ mod tests {
 
     #[test]
     fn tool_catalog_has_schemas_and_safety_annotations() {
-        let server = MementoMcp::new();
+        let server = MementoMcp::with_profile(McpProfile::Full);
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         let tools = server.tool_router.list_all();
@@ -600,7 +716,6 @@ mod tests {
             .iter()
             .find(|tool| tool.name == "memento_search_memory")
             .unwrap();
-        assert!(search.output_schema.is_some());
         assert_eq!(
             search
                 .annotations
@@ -620,11 +735,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn minimal_profile_exposes_exact_five_lean_tools() {
+        let server = MementoMcp::with_profile(McpProfile::Minimal);
+        let tools = server.tool_router.list_all();
+        assert_eq!(tools.len(), 5);
+        for expected in MINIMAL_TOOLS {
+            assert!(
+                tools.iter().any(|t| t.name == *expected),
+                "minimal profile missing `{expected}`"
+            );
+        }
+        let serialized = serde_json::to_string(&tools).unwrap();
+        let est_tokens = serialized.chars().count().div_ceil(4);
+        assert!(
+            est_tokens <= 1_000,
+            "minimal profile tool catalog must stay <= 1000 tokens, got {est_tokens}"
+        );
+    }
+
     #[tokio::test]
     async fn protocol_handshake_lists_all_tools() -> anyhow::Result<()> {
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
-            MementoMcp::new()
+            MementoMcp::with_profile(McpProfile::Full)
                 .serve(server_transport)
                 .await?
                 .waiting()
@@ -643,5 +777,28 @@ mod tests {
         client.cancel().await?;
         server.await??;
         Ok(())
+    }
+
+    #[test]
+    fn p1_6_and_7_mcp_tool_schemas_are_lean_and_instructions_state_when_not_to_call() {
+        let server = MementoMcp::with_profile(McpProfile::Full);
+        let tools = server.tool_router.list_all();
+        let serialized = serde_json::to_string(&tools).unwrap();
+        let est_tokens = serialized.chars().count().div_ceil(4);
+        assert!(
+            est_tokens <= 2200,
+            "full tool catalog schema overhead must be <= 2200 tokens (was ~7029), got {est_tokens}"
+        );
+        let instructions = server
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            instructions.contains("grep")
+                || instructions.contains("rg")
+                || instructions.contains("text search"),
+            "instructions must clarify when direct text search suffices for known identifiers"
+        );
     }
 }

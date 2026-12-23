@@ -195,11 +195,47 @@ pub struct DiagnoseResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryEvent {
+    pub timestamp: i64,
+    pub tool: String,
+    pub session_id: String,
+    pub tokens_sent: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths_cited: Vec<String>,
+    pub took_ms: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_confidence: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolTelemetryStats {
+    pub calls: usize,
+    pub total_tokens_sent: usize,
+    pub avg_tokens_sent: usize,
+    pub avg_took_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetrySummary {
+    pub total_calls: usize,
+    pub total_tokens_sent: usize,
+    pub avg_tokens_sent: usize,
+    pub avg_took_ms: f64,
+    pub unique_paths_cited: usize,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub by_tool: HashMap<String, ToolTelemetryStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<TelemetryEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpsStats {
     pub total_records: usize,
     pub active_records: usize,
     pub by_kind: HashMap<String, usize>,
     pub cache: ToolCacheStats,
+    #[serde(default)]
+    pub telemetry: TelemetrySummary,
 }
 
 #[derive(Clone, Copy)]
@@ -724,6 +760,107 @@ impl OpsStore {
         Ok(out)
     }
 
+    /// Append a local, privacy-safe tool invocation event (NO query/question text is ever logged).
+    pub fn record_telemetry(
+        &self,
+        tool: &str,
+        session_id: Option<&str>,
+        tokens_sent: usize,
+        paths_cited: Vec<String>,
+        took_ms: f64,
+        low_confidence: bool,
+    ) {
+        use std::io::Write;
+        let path = self.dir.join("telemetry.jsonl");
+        let mut dedup_paths = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paths_cited {
+            if !p.is_empty() && seen.insert(p.clone()) {
+                dedup_paths.push(p);
+                if dedup_paths.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        let event = TelemetryEvent {
+            timestamp: now_unix(),
+            tool: tool.to_owned(),
+            session_id: session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_owned(),
+            tokens_sent,
+            paths_cited: dedup_paths,
+            took_ms: (took_ms * 100.0).round() / 100.0,
+            low_confidence,
+        };
+        if let Ok(line) = serde_json::to_string(&event) {
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    pub fn telemetry_summary(&self) -> TelemetrySummary {
+        let path = self.dir.join("telemetry.jsonl");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return TelemetrySummary::default();
+        };
+        let mut events: Vec<TelemetryEvent> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<TelemetryEvent>(line).ok())
+            .collect();
+        if events.is_empty() {
+            return TelemetrySummary::default();
+        }
+        let total_calls = events.len();
+        let mut total_tokens_sent = 0usize;
+        let mut total_took_ms = 0.0f64;
+        let mut unique_paths: HashSet<String> = HashSet::new();
+        let mut by_tool_acc: HashMap<String, (usize, usize, f64)> = HashMap::new();
+
+        for ev in &events {
+            total_tokens_sent += ev.tokens_sent;
+            total_took_ms += ev.took_ms;
+            for p in &ev.paths_cited {
+                unique_paths.insert(p.clone());
+            }
+            let e = by_tool_acc.entry(ev.tool.clone()).or_default();
+            e.0 += 1;
+            e.1 += ev.tokens_sent;
+            e.2 += ev.took_ms;
+        }
+
+        let by_tool = by_tool_acc
+            .into_iter()
+            .map(|(tool, (calls, toks, ms))| {
+                (
+                    tool,
+                    ToolTelemetryStats {
+                        calls,
+                        total_tokens_sent: toks,
+                        avg_tokens_sent: toks / calls.max(1),
+                        avg_took_ms: ((ms / calls.max(1) as f64) * 100.0).round() / 100.0,
+                    },
+                )
+            })
+            .collect();
+
+        let recent_start = events.len().saturating_sub(20);
+        let recent = events.drain(recent_start..).collect();
+
+        TelemetrySummary {
+            total_calls,
+            total_tokens_sent,
+            avg_tokens_sent: total_tokens_sent / total_calls.max(1),
+            avg_took_ms: ((total_took_ms / total_calls.max(1) as f64) * 100.0).round() / 100.0,
+            unique_paths_cited: unique_paths.len(),
+            by_tool,
+            recent,
+        }
+    }
+
     pub fn stats(&self) -> Result<OpsStats> {
         let guard = self
             .inner
@@ -742,6 +879,7 @@ impl OpsStore {
             active_records,
             by_kind,
             cache: self.cache.stats(),
+            telemetry: self.telemetry_summary(),
         })
     }
 }
@@ -1006,6 +1144,44 @@ mod tests {
             .cache()
             .get("cargo_metadata", "--no-deps", "memento", "sha-different")?;
         assert!(miss.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn p2_8_records_privacy_safe_telemetry_without_query_text_and_exposes_in_stats() -> Result<()> {
+        let dir = tempdir()?;
+        let store = OpsStore::open_or_create(dir.path())?;
+        store.record_telemetry(
+            "preflight",
+            Some("sess-1"),
+            640,
+            vec![
+                "src/response_cache.rs".to_owned(),
+                "src/privacy.rs".to_owned(),
+            ],
+            18.4,
+            false,
+        );
+        store.record_telemetry(
+            "search_code",
+            Some("sess-1"),
+            420,
+            vec!["src/response_cache.rs".to_owned()],
+            6.2,
+            false,
+        );
+
+        let stats = store.stats()?;
+        assert_eq!(stats.telemetry.total_calls, 2);
+        assert_eq!(stats.telemetry.total_tokens_sent, 1060);
+        assert_eq!(stats.telemetry.avg_tokens_sent, 530);
+        assert_eq!(stats.telemetry.unique_paths_cited, 2);
+        assert_eq!(stats.telemetry.by_tool["preflight"].calls, 1);
+        assert_eq!(stats.telemetry.by_tool["search_code"].calls, 1);
+
+        let raw_log = fs::read_to_string(dir.path().join("telemetry.jsonl"))?;
+        assert!(!raw_log.contains("\"query\""));
+        assert!(!raw_log.contains("\"task\""));
         Ok(())
     }
 }

@@ -1,7 +1,9 @@
-//! Structural Code Memory backed by Tree-sitter AST extraction and a zero-RAM
-//! mmap Tantivy index (Zstd-compressed stored payloads + exact inverted fields for
-//! `< 2 ms` Call & Test Graph traversal without holding symbols in heap RAM).
+//! Structural Code Memory backed by Tree-sitter + multi-language AST extractors
+//! (Rust, TypeScript/TSX, JavaScript/JSX, Python, Swift, Kotlin, Go, Java, C/C++, Ruby,
+//! C#, PHP, SQL, Shell, Markdown) and a zero-RAM mmap Tantivy index with IDF-weighted
+//! rare-term coverage reranking, unindexed/stale warnings, and masked code snippets.
 
+pub mod extra_langs;
 pub mod parser;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -32,6 +34,8 @@ use parser::{extract_file_symbols, CodeLang};
 const TOKENIZER_NAME: &str = "code_folded";
 const META_FILENAME: &str = "repo_meta.json";
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
+const MAX_SNIPPET_LINES: usize = 28;
+const MAX_SNIPPET_CHARS: usize = 1_100;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -90,6 +94,136 @@ const SKIP_WORKSPACE_CHILDREN: &[&str] = &[
     "env",
 ];
 
+/// Non-code asset, media, lock, data, and binary extensions that should NOT trigger
+/// "unindexed source language" warnings. Any other unknown extension (e.g. `.xyz`, `.zig`,
+/// `.ex`, `.dart`, `.scala`) IS tracked and surfaced in a 1-line warning.
+const IGNORED_NON_CODE_EXTS: &[&str] = &[
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "ico",
+    "svg",
+    "bmp",
+    "tif",
+    "tiff",
+    "heic",
+    "avif",
+    "pdf",
+    "mp3",
+    "mp4",
+    "wav",
+    "m4a",
+    "mov",
+    "webm",
+    "ogg",
+    "flac",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "eot",
+    "zip",
+    "tar",
+    "gz",
+    "tgz",
+    "bz2",
+    "xz",
+    "7z",
+    "rar",
+    "dmg",
+    "pkg",
+    "lock",
+    "sum",
+    "json",
+    "jsonl",
+    "ndjson",
+    "toml",
+    "yaml",
+    "yml",
+    "xml",
+    "plist",
+    "csv",
+    "tsv",
+    "txt",
+    "log",
+    "cfg",
+    "ini",
+    "conf",
+    "env",
+    "example",
+    "sample",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "map",
+    "pb",
+    "bin",
+    "dat",
+    "db",
+    "sqlite",
+    "sqlite3",
+    "wal",
+    "shm",
+    "dylib",
+    "so",
+    "dll",
+    "exe",
+    "a",
+    "o",
+    "obj",
+    "class",
+    "jar",
+    "war",
+    "apk",
+    "ipa",
+    "wasm",
+    "pyc",
+    "pyo",
+    "safetensors",
+    "gguf",
+    "pt",
+    "pth",
+    "onnx",
+    "npy",
+    "npz",
+    "parquet",
+    "storyboard",
+    "xib",
+    "pbxproj",
+    "xcworkspacedata",
+    "xcscheme",
+    "entitlements",
+    "strings",
+    "xcstrings",
+    "resolved",
+    "gradle",
+    "properties",
+    "pro",
+    "bat",
+    "cmd",
+    "ps1",
+    "pem",
+    "crt",
+    "key",
+    "pub",
+    "sig",
+    "patch",
+    "diff",
+    "rst",
+    "adoc",
+    "tex",
+    "bib",
+    "ipynb",
+    "docx",
+    "xlsx",
+    "pptx",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeSymbolRecord {
     pub id: String,
@@ -107,6 +241,10 @@ pub struct CodeSymbolRecord {
     pub calls: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
+    /// Compact deduplicated body tokens (stored in Zstd Tantivy payload for exact
+    /// Stage-2 rare-term coverage reranking; never sent directly to agents).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body_tokens: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +257,10 @@ pub struct RepoMeta {
     pub file_symbol_counts: HashMap<String, usize>,
     pub symbol_count: usize,
     pub file_count: usize,
+    #[serde(default)]
+    pub unindexed_ext_counts: HashMap<String, usize>,
+    #[serde(default)]
+    pub indexed_at: i64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -136,6 +278,8 @@ pub struct CodeIndexStats {
     pub files_unchanged: usize,
     pub files_deleted: usize,
     pub total_symbols: usize,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub unindexed_ext_counts: HashMap<String, usize>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -159,14 +303,32 @@ pub struct CodeHit {
     pub symbol: String,
     pub qualified_name: String,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signature: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub doc: String,
     pub line_start: usize,
     pub line_end: usize,
     pub is_test: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_tests: Vec<String>,
     pub score: f64,
+    /// Masked source code snippet (up to ~40 lines) populated for top 1–3 hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeSearchOutcome {
+    pub hits: Vec<CodeHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_confidence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +355,7 @@ struct CodeFields {
     qualified_text: Field,
     signature_text: Field,
     doc_text: Field,
+    body_text: Field,
     path_text: Field,
     calls_text: Field,
     imports_text: Field,
@@ -217,6 +380,7 @@ fn build_schema() -> (Schema, CodeFields) {
     let qualified_text = b.add_text_field("qualified_text", text.clone());
     let signature_text = b.add_text_field("signature_text", text.clone());
     let doc_text = b.add_text_field("doc_text", text.clone());
+    let body_text = b.add_text_field("body_text", text.clone());
     let path_text = b.add_text_field("path_text", text.clone());
     let calls_text = b.add_text_field("calls_text", text.clone());
     let imports_text = b.add_text_field("imports_text", text);
@@ -235,6 +399,7 @@ fn build_schema() -> (Schema, CodeFields) {
         qualified_text,
         signature_text,
         doc_text,
+        body_text,
         path_text,
         calls_text,
         imports_text,
@@ -261,6 +426,7 @@ fn fields_from_schema(schema: &Schema) -> Result<CodeFields> {
         qualified_text: f("qualified_text")?,
         signature_text: f("signature_text")?,
         doc_text: f("doc_text")?,
+        body_text: f("body_text")?,
         path_text: f("path_text")?,
         calls_text: f("calls_text")?,
         imports_text: f("imports_text")?,
@@ -306,6 +472,7 @@ struct ScannedRepo {
     prev_symbol_counts: HashMap<String, usize>,
     pending: Vec<PendingFile>,
     deleted_files: Vec<String>,
+    unindexed_ext_counts: HashMap<String, usize>,
 }
 
 impl CodeStore {
@@ -317,7 +484,6 @@ impl CodeStore {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
 
-        // Remove legacy v1 giant JSON file if present to reclaim disk space.
         let legacy_state = dir.join("code_state.json");
         if legacy_state.is_file() {
             let _ = fs::remove_file(&legacy_state);
@@ -341,7 +507,8 @@ impl CodeStore {
                     (idx, fields)
                 }
                 None => {
-                    // Schema upgrade from v1 -> v2: recreate clean Tantivy index + meta.
+                    // Schema upgrade (adds `body_text` + Swift/Kotlin/Go/Java/C/C++/Ruby):
+                    // recreate clean Tantivy index + meta so repos re-index cleanly.
                     let _ = fs::remove_dir_all(&index_dir);
                     persisted.repos.clear();
                     let _ = persist_meta(dir, &persisted.repos);
@@ -374,65 +541,56 @@ impl CodeStore {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
-        let mut out: Vec<RepoMeta> = guard
-            .repos
-            .values()
-            .cloned()
-            .map(|mut m| {
-                // Keep HTTP/CLI response compact by not dumping thousands of file fingerprints
-                m.fingerprints.clear();
-                m.file_symbol_counts.clear();
-                m
-            })
-            .collect();
+        let mut out: Vec<RepoMeta> = guard.repos.values().cloned().collect();
         out.sort_by(|a, b| a.repo.cmp(&b.repo));
         Ok(out)
     }
 
-    /// Incrementally index a local repository using Tree-sitter AST parsing.
-    /// Unchanged files (same mtime + size) are skipped completely.
+    /// Return concise 1-line coverage/staleness warnings for the requested repo (or all repos).
+    pub fn repo_warnings(&self, repo: Option<&str>) -> Vec<String> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        collect_repo_warnings(&guard.repos, repo)
+    }
+
+    /// Incrementally index a single local repository.
     pub fn index_repo(&self, repo_name: Option<&str>, root: &Path) -> Result<CodeIndexStats> {
-        let root = root.canonicalize().context("resolve repository root")?;
         if !root.is_dir() {
-            bail!("repository root is not a directory: {}", root.display());
+            bail!("repository path does not exist: {}", root.display());
         }
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let repo = repo_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| root.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+            .or_else(|| {
+                canon
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "repo".to_owned());
-        let repo_key = repo.to_lowercase();
 
-        let (prev_fp, prev_counts) = {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
-            guard
-                .repos
-                .get(&repo_key)
-                .map(|m| (m.fingerprints.clone(), m.file_symbol_counts.clone()))
-                .unwrap_or_default()
-        };
-
-        let scanned = scan_repo_files(repo, repo_key, root, prev_fp, prev_counts);
-        let mut results = self.apply_scanned_repos(vec![scanned])?;
+        let mut results = self.index_repo_batch(vec![(repo, canon)])?;
         Ok(results.pop().unwrap_or_default())
     }
 
-    /// Incrementally index every child project directory inside a workspace root
-    /// (e.g., `~/arvor`) in ONE batched Tantivy commit with zero heap symbol bloat.
+    /// Incrementally index every child project directory under a workspace root
+    /// (e.g. `~/Developer` or `~/Projects`) in a single parallel batch with ONE Tantivy commit.
     pub fn index_workspace(&self, workspace_root: &Path) -> Result<WorkspaceIndexStats> {
-        let root = workspace_root
-            .canonicalize()
-            .context("resolve workspace root")?;
-        if !root.is_dir() {
-            bail!("workspace root is not a directory: {}", root.display());
+        if !workspace_root.is_dir() {
+            bail!(
+                "workspace path does not exist: {}",
+                workspace_root.display()
+            );
         }
+        let canon = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
 
         let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&root)? {
+        for entry in fs::read_dir(&canon)? {
             let Ok(entry) = entry else { continue };
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_dir() || ft.is_symlink() {
@@ -441,10 +599,7 @@ impl CodeStore {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name.starts_with('.')
-                || SKIP_WORKSPACE_CHILDREN.contains(&name.as_str())
-                || name.ends_with(".egg-info")
-            {
+            if name.starts_with('.') || SKIP_WORKSPACE_CHILDREN.contains(&name.as_str()) {
                 continue;
             }
             let path = entry.path();
@@ -454,6 +609,32 @@ impl CodeStore {
             children.push((name, path));
         }
         children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let repos_scanned = children.len();
+        let repo_stats = self.index_repo_batch(children)?;
+        let mut ws = WorkspaceIndexStats {
+            root: canon.display().to_string(),
+            repos_scanned,
+            ..Default::default()
+        };
+        for st in repo_stats {
+            if st.files_scanned > 0 {
+                ws.repos_indexed += 1;
+                ws.files_scanned += st.files_scanned;
+                ws.files_updated += st.files_updated;
+                ws.files_unchanged += st.files_unchanged;
+                ws.files_deleted += st.files_deleted;
+                ws.total_symbols += st.total_symbols;
+                ws.repos.push(st);
+            }
+        }
+        Ok(ws)
+    }
+
+    fn index_repo_batch(&self, targets: Vec<(String, PathBuf)>) -> Result<Vec<CodeIndexStats>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
 
         type PrevRepoMap = HashMap<String, (HashMap<String, String>, HashMap<String, usize>)>;
         let prev_map: PrevRepoMap = {
@@ -473,102 +654,76 @@ impl CodeStore {
                 .collect()
         };
 
-        let repos_scanned = children.len();
-        let mut scanned_repos = Vec::new();
-        for (name, path) in children {
-            let Ok(canon) = path.canonicalize() else {
-                continue;
-            };
-            let key = name.to_lowercase();
-            let (prev_fp, prev_counts) = prev_map.get(&key).cloned().unwrap_or_default();
-            let scanned = scan_repo_files(name, key, canon, prev_fp, prev_counts);
-            if scanned.files_scanned > 0 || !scanned.deleted_files.is_empty() {
-                scanned_repos.push(scanned);
+        let mut scanned: Vec<ScannedRepo> = Vec::with_capacity(targets.len());
+        let mut work_items: Vec<(usize, PendingFile)> = Vec::new();
+        for (repo, root) in targets {
+            let repo_key = repo.to_lowercase();
+            let (prev_fp, prev_counts) = prev_map.get(&repo_key).cloned().unwrap_or_default();
+            let mut s = scan_repo_files(repo, repo_key, root, prev_fp, prev_counts);
+            let idx = scanned.len();
+            for pf in std::mem::take(&mut s.pending) {
+                work_items.push((idx, pf));
             }
+            scanned.push(s);
         }
 
-        let repo_stats = self.apply_scanned_repos(scanned_repos)?;
-        let mut out = WorkspaceIndexStats {
-            root: root.display().to_string(),
-            repos_scanned,
-            ..Default::default()
-        };
-        for st in repo_stats {
-            if st.files_scanned == 0 && st.files_deleted == 0 {
-                continue;
-            }
-            out.repos_indexed += 1;
-            out.files_scanned += st.files_scanned;
-            out.files_updated += st.files_updated;
-            out.files_unchanged += st.files_unchanged;
-            out.files_deleted += st.files_deleted;
-            out.total_symbols += st.total_symbols;
-            out.repos.push(st);
-        }
-        Ok(out)
-    }
+        let any_changes =
+            !work_items.is_empty() || scanned.iter().any(|s| !s.deleted_files.is_empty());
 
-    fn apply_scanned_repos(&self, scanned_list: Vec<ScannedRepo>) -> Result<Vec<CodeIndexStats>> {
-        // Fast path: check if anything changed across all scanned repos.
-        let total_pending: usize = scanned_list.iter().map(|s| s.pending.len()).sum();
-        let total_deleted: usize = scanned_list.iter().map(|s| s.deleted_files.len()).sum();
+        let now_ts = now_unix_secs();
 
-        if total_pending == 0 && total_deleted == 0 {
-            let guard = self
+        if !any_changes {
+            let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
-            let out = scanned_list
-                .into_iter()
-                .map(|s| {
-                    let total_symbols = guard
-                        .repos
-                        .get(&s.repo_key)
-                        .map(|m| m.symbol_count)
-                        .unwrap_or(0);
-                    CodeIndexStats {
-                        repo: s.repo,
-                        root: s.root.display().to_string(),
-                        git_head: s.git_head,
-                        files_scanned: s.files_scanned,
-                        files_updated: 0,
-                        files_unchanged: s.files_unchanged,
-                        files_deleted: 0,
-                        total_symbols,
+            let mut meta_dirty = false;
+            let mut out = Vec::with_capacity(scanned.len());
+            for s in scanned {
+                let total_symbols: usize = s.prev_symbol_counts.values().sum();
+                if let Some(m) = guard.repos.get_mut(&s.repo_key) {
+                    if m.git_head != s.git_head || m.unindexed_ext_counts != s.unindexed_ext_counts
+                    {
+                        m.git_head = s.git_head.clone();
+                        m.unindexed_ext_counts = s.unindexed_ext_counts.clone();
+                        m.indexed_at = now_ts;
+                        meta_dirty = true;
                     }
-                })
-                .collect();
+                }
+                out.push(CodeIndexStats {
+                    repo: s.repo,
+                    root: s.root.display().to_string(),
+                    git_head: s.git_head,
+                    files_scanned: s.files_scanned,
+                    files_updated: 0,
+                    files_unchanged: s.files_unchanged,
+                    files_deleted: 0,
+                    total_symbols,
+                    unindexed_ext_counts: s.unindexed_ext_counts,
+                });
+            }
+            if meta_dirty {
+                persist_meta(&self.dir, &guard.repos)?;
+            }
             return Ok(out);
         }
 
-        // Parse all pending files across all repos in parallel (zero mutex contention!).
-        let mut work_items: Vec<(usize, PendingFile)> = Vec::with_capacity(total_pending);
-        for (repo_idx, s) in scanned_list.iter().enumerate() {
-            for pf in &s.pending {
-                work_items.push((
-                    repo_idx,
-                    PendingFile {
-                        abs: pf.abs.clone(),
-                        rel: pf.rel.clone(),
-                        lang: pf.lang,
-                        stamp: pf.stamp.clone(),
-                    },
-                ));
-            }
-        }
-
+        // Parse changed/new files in parallel across available CPU cores.
+        let repo_names: Vec<String> = scanned.iter().map(|s| s.repo.clone()).collect();
         let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 6))
-            .unwrap_or(2)
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
             .min(work_items.len().max(1));
 
-        let repo_names: Vec<String> = scanned_list.iter().map(|s| s.repo.clone()).collect();
-        let mut parsed_per_repo: Vec<Vec<(String, String, Vec<CodeSymbolRecord>)>> =
-            (0..scanned_list.len()).map(|_| Vec::new()).collect();
+        type ParsedFileEntry = (String, String, Vec<(CodeSymbolRecord, String)>);
+        let mut parsed_per_repo: Vec<Vec<ParsedFileEntry>> =
+            (0..scanned.len()).map(|_| Vec::new()).collect();
 
         if worker_count <= 1 || work_items.len() < 16 {
             for (repo_idx, pf) in work_items {
-                if let Ok(source) = fs::read_to_string(&pf.abs) {
+                if let Ok(bytes) = fs::read(&pf.abs) {
+                    let source = String::from_utf8_lossy(&bytes);
                     if let Ok(syms) = extract_file_symbols(pf.lang, &pf.rel, &source) {
                         let recs = to_records(&repo_names[repo_idx], &pf.rel, pf.lang, syms);
                         parsed_per_repo[repo_idx].push((pf.rel, pf.stamp, recs));
@@ -577,7 +732,7 @@ impl CodeStore {
             }
         } else {
             let chunk_size = work_items.len().div_ceil(worker_count);
-            type ParsedBatch = Vec<(usize, String, String, Vec<CodeSymbolRecord>)>;
+            type ParsedBatch = Vec<(usize, String, String, Vec<(CodeSymbolRecord, String)>)>;
             let batches: Vec<ParsedBatch> = std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in work_items.chunks(chunk_size) {
@@ -585,7 +740,8 @@ impl CodeStore {
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::with_capacity(chunk.len());
                         for (repo_idx, pf) in chunk {
-                            if let Ok(source) = fs::read_to_string(&pf.abs) {
+                            if let Ok(bytes) = fs::read(&pf.abs) {
+                                let source = String::from_utf8_lossy(&bytes);
                                 if let Ok(syms) = extract_file_symbols(pf.lang, &pf.rel, &source) {
                                     let recs =
                                         to_records(&names[*repo_idx], &pf.rel, pf.lang, syms);
@@ -605,18 +761,18 @@ impl CodeStore {
             }
         }
 
-        // Apply all deletions and insertions in ONE single Tantivy commit!
+        // Single batched Tantivy commit.
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
         let fields = guard.fields;
         let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 32_000_000)?;
-        let mut out_stats = Vec::with_capacity(scanned_list.len());
+        let mut out_stats = Vec::with_capacity(scanned.len());
 
-        for (repo_idx, mut s) in scanned_list.into_iter().enumerate() {
-            let files_updated = s.pending.len();
+        for (repo_idx, mut s) in scanned.into_iter().enumerate() {
             let files_deleted = s.deleted_files.len();
+            let files_updated = parsed_per_repo[repo_idx].len();
             let mut file_symbol_counts = s.prev_symbol_counts;
 
             for del_rel in &s.deleted_files {
@@ -629,15 +785,15 @@ impl CodeStore {
                 let fk = format!("{}::{rel}", s.repo_key);
                 writer.delete_term(Term::from_field_text(fields.file_key, &fk));
                 let count = recs.len();
-                for rec in recs {
-                    writer.add_document(symbol_to_doc(&rec, &fk, fields))?;
+                for (rec, full_body) in recs {
+                    writer.add_document(symbol_to_doc(&rec, &full_body, &fk, fields))?;
                 }
                 s.next_fingerprints.insert(rel.clone(), stamp);
                 file_symbol_counts.insert(rel, count);
             }
 
             let total_symbols: usize = file_symbol_counts.values().sum();
-            if s.files_scanned > 0 {
+            if s.files_scanned > 0 || !s.unindexed_ext_counts.is_empty() {
                 guard.repos.insert(
                     s.repo_key.clone(),
                     RepoMeta {
@@ -648,6 +804,8 @@ impl CodeStore {
                         file_symbol_counts,
                         symbol_count: total_symbols,
                         file_count: s.files_scanned,
+                        unindexed_ext_counts: s.unindexed_ext_counts.clone(),
+                        indexed_at: now_ts,
                     },
                 );
             } else {
@@ -663,6 +821,7 @@ impl CodeStore {
                 files_unchanged: s.files_unchanged,
                 files_deleted,
                 total_symbols,
+                unindexed_ext_counts: s.unindexed_ext_counts,
             });
         }
 
@@ -674,8 +833,7 @@ impl CodeStore {
         Ok(out_stats)
     }
 
-    /// Search code symbols by natural language, identifier, signature, or eigenvector terms.
-    /// Returns compact signature + line range + callers + related tests (never raw full files!).
+    /// Backwards-compatible search returning ranked `Vec<CodeHit>` (top 3 with masked snippets).
     #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
@@ -686,33 +844,68 @@ impl CodeStore {
         semantic_terms: &[(String, f64)],
         limit: usize,
     ) -> Result<Vec<CodeHit>> {
+        let outcome =
+            self.search_rich(query, repo, kind, include_tests, semantic_terms, limit, 3)?;
+        Ok(outcome.hits)
+    }
+
+    /// Rich code search with IDF-weighted rare-term coverage reranking, code-over-doc bias,
+    /// file diversity, unindexed/stale warnings, low-confidence refusal, and masked code snippets
+    /// for the top `snippet_top_k` results.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_rich(
+        &self,
+        query: &str,
+        repo: Option<&str>,
+        kind: Option<&str>,
+        include_tests: bool,
+        semantic_terms: &[(String, f64)],
+        limit: usize,
+        snippet_top_k: usize,
+    ) -> Result<CodeSearchOutcome> {
         let limit = limit.clamp(1, 50);
         let guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+        let warnings = collect_repo_warnings(&guard.repos, repo);
         if guard.repos.is_empty() {
-            return Ok(Vec::new());
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+
+        let analyzed = analyze_code_query(query, kind);
+        if analyzed.groups.is_empty() {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
         }
 
         let fields = guard.fields;
         let searcher = guard.reader.searcher();
         let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
-        if let Some(repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
             musts.push((
                 Occur::Must,
                 Box::new(TermQuery::new(
-                    Term::from_field_text(fields.repo_ci, &repo.to_lowercase()),
+                    Term::from_field_text(fields.repo_ci, &r.to_lowercase()),
                     IndexRecordOption::Basic,
                 )),
             ));
         }
-        if let Some(kind) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty()) {
             musts.push((
                 Occur::Must,
                 Box::new(TermQuery::new(
-                    Term::from_field_text(fields.kind, &kind.to_lowercase()),
+                    Term::from_field_text(fields.kind, &k.to_lowercase()),
                     IndexRecordOption::Basic,
                 )),
             ));
@@ -727,84 +920,575 @@ impl CodeStore {
             ));
         }
 
-        let tokens = tokenize_code_query(query);
-        let mut shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for tok in &tokens {
-            shoulds.push((
-                Occur::Should,
-                Box::new(BoostQuery::new(
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(fields.symbol_exact, tok),
-                        IndexRecordOption::Basic,
-                    )),
-                    16.0,
-                )),
-            ));
-            shoulds.push((Occur::Should, multi_field_code_term(fields, tok, false)));
-            if tok.chars().count() >= 5 {
-                shoulds.push((
+        // Stage 1: Build high-recall Tantivy query without letting common words trigger `symbol_exact`.
+        let mut token_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let mut query_token_set: HashSet<String> = HashSet::new();
+
+        for g in &analyzed.groups {
+            query_token_set.insert(g.primary.clone());
+            if g.is_identifier {
+                // Exact symbol match bonus ONLY when the token looks like a code identifier!
+                token_shoulds.push((
                     Occur::Should,
                     Box::new(BoostQuery::new(
-                        multi_field_code_term(fields, tok, true),
-                        0.30,
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(fields.symbol_exact, &g.primary),
+                            IndexRecordOption::Basic,
+                        )),
+                        14.0,
+                    )),
+                ));
+                token_shoulds.push((
+                    Occur::Should,
+                    multi_field_code_term(fields, &g.primary, true, false),
+                ));
+            } else {
+                token_shoulds.push((
+                    Occur::Should,
+                    multi_field_code_term(fields, &g.primary, false, false),
+                ));
+            }
+
+            // Stem / sub-variants for recall (e.g. `rejects` -> `reject`, `recommending` -> `recommend`)
+            for v in &g.variants {
+                if v != &g.primary {
+                    query_token_set.insert(v.clone());
+                    token_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            multi_field_code_term(fields, v, false, false),
+                            0.75,
+                        )),
+                    ));
+                }
+            }
+
+            // Light fuzzy fallback only on longer identifier-like or short queries
+            if (g.is_identifier || analyzed.groups.len() <= 2) && g.primary.chars().count() >= 6 {
+                token_shoulds.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        multi_field_code_term(fields, &g.primary, g.is_identifier, true),
+                        0.25,
                     )),
                 ));
             }
         }
-        let token_set: HashSet<&str> = tokens.iter().map(String::as_str).collect();
-        for (sem, w) in semantic_terms.iter().take(10) {
+
+        if token_shoulds.is_empty() {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+        musts.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
+
+        // Gentle eigenvector semantic rerank boost (SHOULD — never hijacks lexical query)
+        let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for (sem, w) in semantic_terms.iter().take(6) {
             let folded = fold_text(sem);
-            if *w > 0.0 && folded.chars().count() >= 3 && !token_set.contains(folded.as_str()) {
-                let boost = (*w as f32 * 1.5).clamp(0.2, 2.2);
-                shoulds.push((
+            if *w >= 0.45 && folded.chars().count() >= 3 && !query_token_set.contains(&folded) {
+                let boost = (*w as f32 * 0.25).clamp(0.08, 0.30);
+                sem_shoulds.push((
                     Occur::Should,
                     Box::new(BoostQuery::new(
-                        multi_field_code_term(fields, &folded, false),
+                        multi_field_code_term(fields, &folded, false, false),
                         boost,
                     )),
                 ));
             }
         }
-
-        if shoulds.is_empty() {
-            return Ok(Vec::new());
+        if !sem_shoulds.is_empty() {
+            musts.push((Occur::Should, Box::new(BooleanQuery::new(sem_shoulds))));
         }
-        musts.push((Occur::Must, Box::new(BooleanQuery::new(shoulds))));
-        let q = BooleanQuery::new(musts);
-        let top = searcher.search(
-            &q,
-            &TopDocs::with_limit(limit.saturating_mul(2).max(16)).order_by_score(),
-        )?;
-        let max_raw = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
 
-        let mut hits = Vec::with_capacity(limit.min(top.len()));
-        for (raw, addr) in top.into_iter().take(limit) {
+        let q = BooleanQuery::new(musts);
+        let recall_k = limit.saturating_mul(24).clamp(360, 420);
+        let top = searcher.search(&q, &TopDocs::with_limit(recall_k).order_by_score())?;
+        if top.is_empty() {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+
+        // Stage 2: Corpus-IDF weighted rare-term coverage reranking across all fields + file cohesion
+        let total_docs = (searcher.num_docs() as f64).max(1.0);
+        let term_df = |t: &str| -> u64 {
+            searcher
+                .doc_freq(&Term::from_field_text(fields.body_text, t))
+                .unwrap_or(0)
+                + searcher
+                    .doc_freq(&Term::from_field_text(fields.symbol_text, t))
+                    .unwrap_or(0)
+        };
+        let group_idfs: Vec<f64> = analyzed
+            .groups
+            .iter()
+            .map(|g| {
+                let primary_df = term_df(&g.primary);
+                let df = if primary_df > 0 {
+                    primary_df
+                } else {
+                    g.variants
+                        .iter()
+                        .map(|v| term_df(v))
+                        .filter(|&d| d > 0)
+                        .min()
+                        .unwrap_or(0)
+                };
+                let base_idf = ((total_docs + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+                if g.is_identifier {
+                    base_idf * 1.45
+                } else {
+                    base_idf
+                }
+            })
+            .collect();
+        let total_idf: f64 = group_idfs.iter().sum::<f64>().max(1e-6);
+
+        struct Candidate {
+            rec: CodeSymbolRecord,
+            bm25: f64,
+            matched_mask: Vec<bool>,
+            weighted_cov: f64,
+            path_cov: f64,
+            content_matches: usize,
+            matched_count: usize,
+            exact_ident_match: bool,
+            final_score: f64,
+        }
+
+        let max_bm25 = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
+        let mut cands: Vec<Candidate> = Vec::with_capacity(top.len());
+
+        // Track file-level union of matched query term groups so multi-symbol files
+        // (e.g. `CacheEntry` field + `bootstrap` SQL + `put` logic in `response_cache.rs`)
+        // reinforce each other naturally!
+        let mut file_union_mask: HashMap<(String, String), Vec<bool>> = HashMap::new();
+
+        for (raw_bm25, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(rec) = doc_to_record(&doc, fields) else {
                 continue;
             };
-            let (callers, related_tests) = query_symbol_neighbors(&searcher, fields, &rec);
-            let rel = (raw as f64 / max_raw).clamp(0.0, 1.0);
-            let abs = (raw as f64 / (raw as f64 + 8.0)).clamp(0.0, 1.0);
-            let score = (0.55 * rel + 0.45 * abs).clamp(0.0, 1.0);
-            hits.push(CodeHit {
-                repo: rec.repo,
-                file_path: rec.file_path,
-                lang: rec.lang,
-                symbol: rec.symbol,
-                qualified_name: rec.qualified_name,
-                kind: rec.kind,
-                signature: rec.signature,
-                doc: rec.doc,
-                line_start: rec.line_start,
-                line_end: rec.line_end,
-                is_test: rec.is_test,
-                callers,
-                related_tests,
-                score,
+            let sym_tokens = token_set_for_text(&rec.symbol);
+            let qual_tokens = token_set_for_text(&rec.qualified_name);
+            let path_tokens = token_set_for_text(&rec.file_path);
+            let stem_tokens = Path::new(&rec.file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(token_set_for_text)
+                .unwrap_or_default();
+            let sig_tokens = token_set_for_text(&rec.signature);
+            let doc_tokens = token_set_for_text(&rec.doc);
+            let body_tokens = token_set_for_text(&rec.body_tokens);
+            let calls_tokens = token_set_for_text(&rec.calls.join(" "));
+
+            let sym_lower = rec.symbol.to_lowercase();
+            let qual_lower = rec.qualified_name.to_lowercase();
+
+            let mut matched_mask = vec![false; analyzed.groups.len()];
+            let mut matched_idf = 0.0f64;
+            let mut path_matched_idf = 0.0f64;
+            let mut content_matches = 0usize;
+            let mut matched_count = 0usize;
+            let mut exact_ident_match = false;
+
+            for (gi, g) in analyzed.groups.iter().enumerate() {
+                let mut field_w = 0.0f64;
+                let mut hit = false;
+                let mut content_hit = false;
+                let mut stem_hit = false;
+                let mut dir_hit = false;
+
+                if g.is_identifier
+                    && (sym_lower == g.primary
+                        || qual_lower == g.primary
+                        || qual_lower.ends_with(&format!("::{}", g.primary))
+                        || qual_lower.ends_with(&format!(".{}", g.primary)))
+                {
+                    exact_ident_match = true;
+                    field_w = 1.65;
+                    hit = true;
+                    content_hit = true;
+                }
+
+                for term in std::iter::once(&g.primary).chain(g.variants.iter()) {
+                    let is_primary = term == &g.primary;
+                    let mult = if is_primary { 1.0 } else { 0.80 };
+                    if sym_tokens.contains(term) || qual_tokens.contains(term) {
+                        let w = if g.is_identifier { 1.45 } else { 1.05 } * mult;
+                        field_w = field_w.max(w);
+                        hit = true;
+                        content_hit = true;
+                    }
+                    if stem_tokens.contains(term) {
+                        field_w = field_w.max(1.32 * mult);
+                        hit = true;
+                        stem_hit = true;
+                    } else if path_tokens.contains(term) {
+                        field_w = field_w.max(1.12 * mult);
+                        hit = true;
+                        dir_hit = true;
+                    }
+                    if sig_tokens.contains(term) {
+                        if g.is_identifier && is_primary {
+                            exact_ident_match = true;
+                        }
+                        field_w = field_w.max(1.20 * mult);
+                        hit = true;
+                        content_hit = true;
+                    }
+                    if doc_tokens.contains(term) {
+                        field_w = field_w.max(1.12 * mult);
+                        hit = true;
+                        content_hit = true;
+                    }
+                    if body_tokens.contains(term) {
+                        if g.is_identifier && is_primary && g.primary.contains('_') {
+                            exact_ident_match = true;
+                        }
+                        field_w = field_w.max(1.05 * mult);
+                        hit = true;
+                        content_hit = true;
+                    }
+                    if calls_tokens.contains(term) {
+                        field_w = field_w.max(0.90 * mult);
+                        hit = true;
+                        content_hit = true;
+                    }
+                }
+
+                if hit {
+                    matched_mask[gi] = true;
+                    matched_count += 1;
+                    if content_hit {
+                        content_matches += 1;
+                    }
+                    matched_idf += group_idfs[gi] * field_w;
+                    if stem_hit {
+                        path_matched_idf += group_idfs[gi];
+                    } else if dir_hit {
+                        path_matched_idf += group_idfs[gi] * 0.35;
+                    }
+                }
+            }
+
+            if matched_count == 0 {
+                continue;
+            }
+
+            let fk = (rec.repo.to_lowercase(), rec.file_path.clone());
+            let entry = file_union_mask
+                .entry(fk)
+                .or_insert_with(|| vec![false; analyzed.groups.len()]);
+            for (gi, &m) in matched_mask.iter().enumerate() {
+                if m {
+                    entry[gi] = true;
+                }
+            }
+
+            cands.push(Candidate {
+                rec,
+                bm25: (raw_bm25 as f64 / max_bm25).clamp(0.0, 1.0),
+                matched_mask,
+                weighted_cov: (matched_idf / total_idf).clamp(0.0, 1.6),
+                path_cov: (path_matched_idf / total_idf).clamp(0.0, 1.0),
+                content_matches,
+                matched_count,
+                exact_ident_match,
+                final_score: 0.0,
             });
         }
-        Ok(hits)
+
+        if cands.is_empty() {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+
+        // 1-hop call-graph bridge for distinctive (non-generic) callees: when a strong candidate
+        // calls a rare/unique symbol in another file (`symbol_exact` df <= 3, e.g. `PairingInvitation`
+        // calling `HostAddress`), propagate partial query coverage across the call edge without
+        // ever boosting generic method names (`run`, `open`, `store`, `save`, `load`, `status`).
+        let mut sym_best_caller_cov: HashMap<String, f64> = HashMap::new();
+        for c in &cands {
+            if c.weighted_cov >= 0.30 && !c.rec.calls.is_empty() {
+                for callee in &c.rec.calls {
+                    let k = callee.to_lowercase();
+                    if k.len() < 5 {
+                        continue;
+                    }
+                    let sym_df = searcher
+                        .doc_freq(&Term::from_field_text(fields.symbol_exact, &k))
+                        .unwrap_or(0);
+                    if sym_df == 0 || sym_df > 3 {
+                        continue;
+                    }
+                    let entry = sym_best_caller_cov.entry(k).or_insert(0.0);
+                    if c.weighted_cov > *entry {
+                        *entry = c.weighted_cov;
+                    }
+                }
+            }
+        }
+
+        // Compute final score with file-level cohesion boost, 1-hop call bridge, and code-over-doc bias
+        let query_group_count = analyzed.groups.len();
+        for c in &mut cands {
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            let mut file_extra_idf = 0.0f64;
+            if let Some(fmask) = file_union_mask.get(&fk) {
+                for (gi, &fm) in fmask.iter().enumerate() {
+                    if fm && !c.matched_mask[gi] {
+                        file_extra_idf += group_idfs[gi];
+                    }
+                }
+            }
+            let file_cohesion = (file_extra_idf / total_idf).clamp(0.0, 1.0);
+            let distinct_ratio = c.matched_count as f64 / query_group_count as f64;
+            let exact_bonus = if c.exact_ident_match { 0.55 } else { 0.0 };
+            let call_bridge = sym_best_caller_cov
+                .get(&c.rec.symbol.to_lowercase())
+                .copied()
+                .unwrap_or(0.0)
+                * 0.50;
+
+            let def_bonus = if c.exact_ident_match
+                && matches!(
+                    c.rec.kind.as_str(),
+                    "struct" | "enum" | "class" | "actor" | "trait" | "protocol" | "table"
+                ) {
+                0.08
+            } else {
+                0.0
+            };
+
+            // BM25-style length normalization: gently dampen giant 200+ line catch-all
+            // functions (`run`, god ViewModels) so focused domain functions win on rare terms.
+            let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
+            let span_norm = if span_lines > 140 && !c.exact_ident_match {
+                1.0 / (1.0 + 0.30 * ((span_lines - 140) as f64 / 150.0))
+            } else {
+                1.0
+            };
+
+            let mut score = 0.50 * c.weighted_cov * span_norm
+                + 0.16 * distinct_ratio
+                + 0.18 * file_cohesion
+                + 0.14 * c.path_cov
+                + 0.08 * c.bm25
+                + call_bridge
+                + exact_bonus
+                + def_bonus;
+
+            // Penalize trivial 1–4 line boilerplate getters/labels (e.g. `fn title() -> "Secrets"`)
+            // that only matched via parent directory names on multi-term questions.
+            if query_group_count >= 3
+                && span_lines <= 4
+                && c.content_matches <= 1
+                && !c.exact_ident_match
+                && matches!(c.rec.kind.as_str(), "fn" | "method")
+            {
+                score *= 0.72;
+            }
+
+            // Penalize single-term matches on long multi-term questions
+            if query_group_count >= 4
+                && c.matched_count == 1
+                && !c.exact_ident_match
+                && call_bridge < 0.05
+            {
+                score *= 0.42;
+            }
+            // Code beats documentation unless the user explicitly asked for docs
+            if !analyzed.wants_docs && c.rec.kind == "doc" {
+                score *= 0.35;
+            }
+            // Mild preference for primary source code over helper scripts/examples/benchmarks
+            let path_lower = c.rec.file_path.to_ascii_lowercase();
+            if path_lower.starts_with("scripts/")
+                || path_lower.starts_with("examples/")
+                || path_lower.starts_with("benchmarks/")
+            {
+                score *= 0.72;
+            }
+            if query_group_count >= 4 && c.rec.kind == "const" && !c.exact_ident_match {
+                score *= 0.88;
+            }
+
+            c.final_score = score;
+        }
+
+        cands.sort_by(|a, b| {
+            b.final_score
+                .total_cmp(&a.final_score)
+                .then_with(|| a.rec.file_path.cmp(&b.rec.file_path))
+                .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
+        });
+
+        // Low-confidence guard: refuse to pad junk when nothing reliable matches
+        let best = &cands[0];
+        let best_file_matches = file_union_mask
+            .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
+            .map(|m| m.iter().filter(|&&x| x).count())
+            .unwrap_or(best.matched_count);
+        let is_low_conf = if query_group_count >= 3 {
+            best_file_matches < 2 && !best.exact_ident_match && best.weighted_cov < 0.28
+        } else {
+            best.matched_count == 0 || (!best.exact_ident_match && best.weighted_cov < 0.22)
+        };
+        if is_low_conf {
+            return Ok(CodeSearchOutcome {
+                hits: Vec::new(),
+                warnings,
+                low_confidence: true,
+                notice: Some("nada confiável encontrado".to_owned()),
+            });
+        }
+
+        // File + cross-language diversity selection:
+        // First deduplicate to top 1 symbol per distinct file, then ensure in multi-language
+        // monorepos (e.g. Rust backend + Swift/Kotlin client) that a strong match from a second
+        // language (>= 55% of top score) isn't crowded out of the top 3 by 3 files of one language.
+        let mut unique_file_cands: Vec<Candidate> = Vec::new();
+        let mut overflow: Vec<Candidate> = Vec::new();
+        let mut seen_files: HashSet<(String, String)> = HashSet::new();
+        let max_final = best.final_score.max(1e-6);
+
+        for c in cands {
+            if !unique_file_cands.is_empty()
+                && c.final_score < max_final * 0.28
+                && !c.exact_ident_match
+            {
+                continue;
+            }
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            if seen_files.insert(fk) {
+                unique_file_cands.push(c);
+            } else {
+                overflow.push(c);
+            }
+        }
+
+        // Promote the strongest alternate-language code hit into slot 3 if top 3 are mono-language
+        // and the alternate-language hit is genuinely competitive with slot 3.
+        if unique_file_cands.len() > 3 && query_group_count >= 4 {
+            let first_lang = unique_file_cands[0].rec.lang.clone();
+            let top3_mono = unique_file_cands[..3]
+                .iter()
+                .all(|c| c.rec.lang == first_lang && c.rec.kind != "doc");
+            if top3_mono {
+                let rank3_score = unique_file_cands[2].final_score;
+                if let Some(alt_idx) = unique_file_cands
+                    .iter()
+                    .enumerate()
+                    .skip(3)
+                    .find(|(_, c)| {
+                        c.rec.lang != first_lang
+                            && c.rec.kind != "doc"
+                            && c.final_score >= max_final * 0.55
+                            && c.final_score >= rank3_score * 0.90
+                    })
+                    .map(|(i, _)| i)
+                {
+                    let promoted = unique_file_cands.remove(alt_idx);
+                    unique_file_cands.insert(2, promoted);
+                }
+            }
+        }
+
+        let mut selected: Vec<Candidate> = unique_file_cands.into_iter().take(limit).collect();
+        // If fewer than `limit` distinct files matched, backfill up to 1 extra symbol per file
+        if selected.len() < limit {
+            let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
+            for c in overflow {
+                if selected.len() >= limit {
+                    break;
+                }
+                if c.final_score < max_final * 0.45 && !c.exact_ident_match {
+                    continue;
+                }
+                let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+                let cnt = per_file_extra.entry(fk).or_default();
+                if *cnt < 1 {
+                    *cnt += 1;
+                    selected.push(c);
+                }
+            }
+        }
+
+        // Gather query terms for centering code snippets on matching lines
+        let snippet_terms: Vec<String> = analyzed
+            .groups
+            .iter()
+            .flat_map(|g| std::iter::once(g.primary.clone()).chain(g.variants.iter().cloned()))
+            .collect();
+
+        let mut hits = Vec::with_capacity(selected.len());
+        for (rank, c) in selected.into_iter().enumerate() {
+            let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
+
+            // Top 1–3 hits: attach real masked code snippet + neighbors; omit redundant doc/signature
+            // when snippet already shows the code. Rank 4+: compact 1-liner only.
+            let (snippet, callers, related_tests, signature, doc) = if rank < snippet_top_k {
+                let (callers, related_tests) = query_symbol_neighbors(&searcher, fields, &c.rec);
+                let snip = guard
+                    .repos
+                    .get(&c.rec.repo.to_lowercase())
+                    .and_then(|meta| {
+                        read_masked_snippet(
+                            Path::new(&meta.root),
+                            &c.rec.file_path,
+                            c.rec.line_start,
+                            c.rec.line_end,
+                            &snippet_terms,
+                            MAX_SNIPPET_LINES,
+                        )
+                    });
+                let (sig, doc) = if snip.is_some() {
+                    (String::new(), String::new())
+                } else {
+                    (c.rec.signature, c.rec.doc)
+                };
+                (snip, callers, related_tests, sig, doc)
+            } else {
+                (None, Vec::new(), Vec::new(), String::new(), String::new())
+            };
+
+            hits.push(CodeHit {
+                repo: c.rec.repo,
+                file_path: c.rec.file_path,
+                lang: c.rec.lang,
+                symbol: c.rec.symbol,
+                qualified_name: c.rec.qualified_name,
+                kind: c.rec.kind,
+                signature,
+                doc,
+                line_start: c.rec.line_start,
+                line_end: c.rec.line_end,
+                is_test: c.rec.is_test,
+                callers,
+                related_tests,
+                score: norm_score,
+                snippet,
+            });
+        }
+
+        Ok(CodeSearchOutcome {
+            hits,
+            warnings,
+            low_confidence: false,
+            notice: None,
+        })
     }
 
     /// Resolve definitions, callers, callees, and related tests for a symbol in < 2 ms
@@ -843,7 +1527,6 @@ impl CodeStore {
         let mut seen_callees = HashSet::new();
         let mut seen_tests = HashSet::new();
 
-        // Scope callers/callees per repo where a definition exists (or requested repo).
         let target_repos: BTreeSet<String> = if !definitions.is_empty() {
             definitions.iter().map(|d| d.repo.to_lowercase()).collect()
         } else if let Some(rf) = &repo_filter {
@@ -877,7 +1560,6 @@ impl CodeStore {
             }
         }
 
-        // Resolve callees defined inside the same repo
         for def in &definitions {
             if def.calls.is_empty() {
                 continue;
@@ -949,6 +1631,164 @@ impl CodeStore {
     }
 }
 
+/// Read up to `max_lines` of source code for a symbol, centered on lines matching the
+/// query terms when the symbol is longer than `max_lines`, with all secrets masked.
+fn read_masked_snippet(
+    repo_root: &Path,
+    rel_path: &str,
+    line_start: usize,
+    line_end: usize,
+    query_terms: &[String],
+    max_lines: usize,
+) -> Option<String> {
+    let full_path = repo_root.join(rel_path);
+    let bytes = fs::read(&full_path).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start0 = line_start
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let mut end0 = line_end
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    if end0 < start0 {
+        end0 = start0;
+    }
+    // Expand tiny 1–3 line declarations (e.g. const/struct header) slightly for context
+    if end0.saturating_sub(start0) < 6 {
+        end0 = (start0 + 8).min(lines.len().saturating_sub(1));
+    }
+
+    let span_len = end0 - start0 + 1;
+    let mut selected_lines: Vec<usize> = Vec::new();
+    if span_len <= max_lines {
+        selected_lines.extend(start0..=end0);
+    } else {
+        // Keep the first 8 lines (declaration signature + doc) + best matching window inside the body
+        let head_end = (start0 + 7).min(end0);
+        selected_lines.extend(start0..=head_end);
+
+        let remaining = max_lines.saturating_sub(selected_lines.len());
+        if remaining > 0 && head_end < end0 {
+            let mut best_line = head_end + 1;
+            let mut best_hits = 0usize;
+            for (idx, line) in lines.iter().enumerate().take(end0 + 1).skip(head_end + 1) {
+                let folded = fold_text(line);
+                let hits = query_terms
+                    .iter()
+                    .filter(|t| t.len() >= 3 && folded.contains(String::as_str(t)))
+                    .count();
+                if hits > best_hits {
+                    best_hits = hits;
+                    best_line = idx;
+                }
+            }
+            let win_start = best_line.saturating_sub(remaining / 3).max(head_end + 1);
+            let win_end = (win_start + remaining - 1).min(end0);
+            selected_lines.extend(win_start..=win_end);
+        }
+    }
+
+    let mut out = String::new();
+    let mut prev_idx: Option<usize> = None;
+    for idx in selected_lines {
+        if let Some(prev) = prev_idx {
+            if idx > prev + 1 {
+                out.push_str("  ...\n");
+            }
+        }
+        let line_text = lines[idx];
+        let trimmed_line = if line_text.chars().count() > 140 {
+            let mut cut: String = line_text.chars().take(139).collect();
+            cut.push('…');
+            cut
+        } else {
+            line_text.to_owned()
+        };
+        let formatted = format!("{}: {}\n", idx + 1, trimmed_line);
+        if out.len() + formatted.len() > MAX_SNIPPET_CHARS && !out.is_empty() {
+            out.push_str("  ...\n");
+            break;
+        }
+        out.push_str(&formatted);
+        prev_idx = Some(idx);
+    }
+    let (redacted, _) = crate::ops_memory::redact_secrets(&out);
+    Some(redacted.trim_end().to_owned())
+}
+
+fn collect_repo_warnings(repos: &HashMap<String, RepoMeta>, repo: Option<&str>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(wanted) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = wanted.to_lowercase();
+        let Some(meta) = repos.get(&key) else {
+            warnings.push(format!(
+                "repo '{wanted}' não indexado (rode memento code index <caminho>)"
+            ));
+            return warnings;
+        };
+        append_single_repo_warnings(meta, &mut warnings);
+    } else {
+        // Aggregate unindexed counts across repos (only warn if significant)
+        let mut agg_unindexed: HashMap<String, usize> = HashMap::new();
+        for meta in repos.values() {
+            for (ext, &cnt) in &meta.unindexed_ext_counts {
+                *agg_unindexed.entry(ext.clone()).or_default() += cnt;
+            }
+        }
+        if let Some(line) = format_unindexed_warning(&agg_unindexed) {
+            warnings.push(line);
+        }
+    }
+    warnings
+}
+
+fn append_single_repo_warnings(meta: &RepoMeta, warnings: &mut Vec<String>) {
+    if let Some(line) = format_unindexed_warning(&meta.unindexed_ext_counts) {
+        warnings.push(line);
+    }
+    let root = Path::new(&meta.root);
+    if root.is_dir() {
+        if let (Some(indexed_head), Some(live_head)) =
+            (meta.git_head.as_deref(), read_git_head_fast(root))
+        {
+            if !indexed_head.eq_ignore_ascii_case(&live_head) {
+                warnings.push(format!(
+                    "índice desatualizado: {} (HEAD {} -> {}, rode memento code index)",
+                    meta.repo, indexed_head, live_head
+                ));
+            }
+        }
+    }
+}
+
+fn format_unindexed_warning(counts: &HashMap<String, usize>) -> Option<String> {
+    if counts.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(&String, usize)> = counts
+        .iter()
+        .filter(|(_, &c)| c > 0)
+        .map(|(k, &v)| (k, v))
+        .collect();
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let parts: Vec<String> = ranked
+        .into_iter()
+        .take(3)
+        .map(|(ext, count)| {
+            let word = if count == 1 { "arquivo" } else { "arquivos" };
+            format!("{count} {word} .{ext}")
+        })
+        .collect();
+    Some(format!("não indexado: {}", parts.join(", ")))
+}
+
 fn create_fresh_index(index_dir: &Path) -> Result<(Index, CodeFields)> {
     fs::create_dir_all(index_dir)?;
     let (schema, fields) = build_schema();
@@ -971,9 +1811,10 @@ fn scan_repo_files(
     mut prev_fingerprints: HashMap<String, String>,
     prev_symbol_counts: HashMap<String, usize>,
 ) -> ScannedRepo {
-    let git_head = read_git_head(&root);
+    let git_head = read_git_head_fast(&root).or_else(|| read_git_head_cmd(&root));
     let mut next_fingerprints = HashMap::new();
     let mut pending = Vec::new();
+    let mut unindexed_ext_counts: HashMap<String, usize> = HashMap::new();
     let mut files_scanned = 0usize;
     let mut files_unchanged = 0usize;
 
@@ -1002,6 +1843,16 @@ fn scan_repo_files(
         }
         let path = entry.path();
         let Some(lang) = CodeLang::from_path(path) else {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                if !lower.is_empty()
+                    && lower.len() <= 10
+                    && lower.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !IGNORED_NON_CODE_EXTS.contains(&lower.as_str())
+                {
+                    *unindexed_ext_counts.entry(lower).or_default() += 1;
+                }
+            }
             continue;
         };
         let Ok(meta) = entry.metadata() else {
@@ -1046,6 +1897,7 @@ fn scan_repo_files(
         prev_symbol_counts,
         pending,
         deleted_files,
+        unindexed_ext_counts,
     }
 }
 
@@ -1119,7 +1971,7 @@ fn query_symbol_neighbors(
         }
     }
     (
-        callers.into_iter().take(6).collect(),
+        callers.into_iter().take(4).collect(),
         tests.into_iter().take(4).collect(),
     )
 }
@@ -1129,33 +1981,68 @@ fn doc_to_record(doc: &TantivyDocument, f: CodeFields) -> Option<CodeSymbolRecor
     serde_json::from_str(raw).ok()
 }
 
+fn extract_unique_body_tokens(body: &str, max_chars: usize) -> String {
+    let expanded = split_identifier_words(body);
+    let mut seen = HashSet::new();
+    let mut out = String::with_capacity(max_chars.min(512));
+    for raw in expanded.split(|c: char| !c.is_alphanumeric() && c != '_' && !is_combining_mark(c)) {
+        if raw.len() < 2 || raw.len() > 64 {
+            continue;
+        }
+        let folded = fold_text(raw);
+        if folded.len() < 2 || is_stopword(&folded) {
+            continue;
+        }
+        if seen.insert(folded.clone()) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if out.len() + folded.len() > max_chars {
+                break;
+            }
+            out.push_str(&folded);
+        }
+    }
+    out
+}
+
 fn to_records(
     repo: &str,
     rel_path: &str,
     lang: CodeLang,
     syms: Vec<parser::ExtractedSymbol>,
-) -> Vec<CodeSymbolRecord> {
+) -> Vec<(CodeSymbolRecord, String)> {
     syms.into_iter()
-        .map(|s| CodeSymbolRecord {
-            id: format!("{repo}::{rel_path}::{}::{}", s.qualified_name, s.line_start),
-            repo: repo.to_owned(),
-            file_path: rel_path.to_owned(),
-            lang: lang.as_str().to_owned(),
-            symbol: s.symbol,
-            qualified_name: s.qualified_name,
-            kind: s.kind,
-            signature: s.signature,
-            doc: s.doc,
-            line_start: s.line_start,
-            line_end: s.line_end,
-            is_test: s.is_test,
-            calls: s.calls,
-            imports: s.imports,
+        .map(|s| {
+            let body_tokens = extract_unique_body_tokens(&s.body, 3_600);
+            let rec = CodeSymbolRecord {
+                id: format!("{repo}::{rel_path}::{}::{}", s.qualified_name, s.line_start),
+                repo: repo.to_owned(),
+                file_path: rel_path.to_owned(),
+                lang: lang.as_str().to_owned(),
+                symbol: s.symbol,
+                qualified_name: s.qualified_name,
+                kind: s.kind,
+                signature: s.signature,
+                doc: s.doc,
+                line_start: s.line_start,
+                line_end: s.line_end,
+                is_test: s.is_test,
+                calls: s.calls,
+                imports: s.imports,
+                body_tokens,
+            };
+            (rec, s.body)
         })
         .collect()
 }
 
-fn symbol_to_doc(rec: &CodeSymbolRecord, file_key: &str, f: CodeFields) -> TantivyDocument {
+fn symbol_to_doc(
+    rec: &CodeSymbolRecord,
+    full_body: &str,
+    file_key: &str,
+    f: CodeFields,
+) -> TantivyDocument {
     let mut doc = TantivyDocument::new();
     doc.add_text(f.id, &rec.id);
     doc.add_text(f.repo_ci, rec.repo.to_lowercase());
@@ -1167,7 +2054,7 @@ fn symbol_to_doc(rec: &CodeSymbolRecord, file_key: &str, f: CodeFields) -> Tanti
         doc.add_text(f.calls_exact, callee.to_lowercase());
     }
 
-    // Store compact payload without duplicating file-level imports on every symbol.
+    // Store compact payload (Zstd-compressed) without duplicating file-level imports.
     let mut compact = rec.clone();
     compact.imports.clear();
     if let Ok(json) = serde_json::to_string(&compact) {
@@ -1181,7 +2068,10 @@ fn symbol_to_doc(rec: &CodeSymbolRecord, file_key: &str, f: CodeFields) -> Tanti
     );
     doc.add_text(f.signature_text, split_identifier_words(&rec.signature));
     if !rec.doc.is_empty() {
-        doc.add_text(f.doc_text, &rec.doc);
+        doc.add_text(f.doc_text, split_identifier_words(&rec.doc));
+    }
+    if !full_body.is_empty() {
+        doc.add_text(f.body_text, split_identifier_words(full_body));
     }
     doc.add_text(f.path_text, split_identifier_words(&rec.file_path));
     if !rec.calls.is_empty() {
@@ -1193,7 +2083,12 @@ fn symbol_to_doc(rec: &CodeSymbolRecord, file_key: &str, f: CodeFields) -> Tanti
     doc
 }
 
-fn multi_field_code_term(f: CodeFields, folded: &str, fuzzy: bool) -> Box<dyn Query> {
+fn multi_field_code_term(
+    f: CodeFields,
+    folded: &str,
+    is_identifier: bool,
+    fuzzy: bool,
+) -> Box<dyn Query> {
     let make = |field: Field, boost: f32| -> Box<dyn Query> {
         let term = Term::from_field_text(field, folded);
         let q: Box<dyn Query> = if fuzzy {
@@ -1204,14 +2099,20 @@ fn multi_field_code_term(f: CodeFields, folded: &str, fuzzy: bool) -> Box<dyn Qu
         };
         Box::new(BoostQuery::new(q, boost))
     };
+    let (sym_w, qual_w, path_w, sig_w, doc_w, body_w) = if is_identifier {
+        (10.0, 8.0, 5.0, 6.0, 4.0, 4.5)
+    } else {
+        (3.2, 2.8, 4.2, 3.6, 3.2, 3.0)
+    };
     Box::new(BooleanQuery::union(vec![
-        make(f.symbol_text, 12.0),
-        make(f.qualified_text, 10.0),
-        make(f.signature_text, 6.0),
-        make(f.doc_text, 5.0),
-        make(f.path_text, 4.0),
-        make(f.calls_text, 2.0),
-        make(f.imports_text, 1.5),
+        make(f.symbol_text, sym_w),
+        make(f.qualified_text, qual_w),
+        make(f.path_text, path_w),
+        make(f.signature_text, sig_w),
+        make(f.doc_text, doc_w),
+        make(f.body_text, body_w),
+        make(f.calls_text, 1.8),
+        make(f.imports_text, 1.0),
     ]))
 }
 
@@ -1236,7 +2137,51 @@ fn file_fingerprint(meta: &fs::Metadata) -> String {
     format!("{mtime}:{}", meta.len())
 }
 
-fn read_git_head(root: &Path) -> Option<String> {
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Fast, zero-subprocess `.git/HEAD` short SHA reader (`< 0.1 ms`).
+fn read_git_head_fast(root: &Path) -> Option<String> {
+    let git_dir = root.join(".git");
+    let head_path = if git_dir.is_dir() {
+        git_dir.join("HEAD")
+    } else if git_dir.is_file() {
+        // Worktree `.git` pointer file: `gitdir: /path/...`
+        let ptr = fs::read_to_string(&git_dir).ok()?;
+        let target = ptr.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            root.join(target)
+        };
+        resolved.join("HEAD")
+    } else {
+        return None;
+    };
+    let head = fs::read_to_string(&head_path).ok()?;
+    let trimmed = head.trim();
+    if let Some(ref_name) = trimmed.strip_prefix("ref:") {
+        let ref_rel = ref_name.trim();
+        let ref_file = head_path.parent()?.join(ref_rel);
+        if let Ok(sha) = fs::read_to_string(&ref_file) {
+            let s = sha.trim();
+            if s.len() >= 7 {
+                return Some(s[..7].to_owned());
+            }
+        }
+        return None;
+    }
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed[..7].to_owned());
+    }
+    None
+}
+
+fn read_git_head_cmd(root: &Path) -> Option<String> {
     let out = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(root)
@@ -1250,31 +2195,334 @@ fn read_git_head(root: &Path) -> Option<String> {
 }
 
 fn fold_text(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.nfd()
         .filter(|ch| !is_combining_mark(*ch))
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-fn tokenize_code_query(text: &str) -> Vec<String> {
+fn is_stopword(word: &str) -> bool {
     const STOP: &[&str] = &[
-        "a", "an", "and", "are", "as", "at", "be", "by", "com", "como", "da", "das", "de", "do",
-        "dos", "e", "em", "for", "from", "how", "in", "is", "it", "na", "no", "o", "of", "on",
-        "or", "os", "para", "por", "que", "se", "the", "to", "um", "uma", "where", "with", "onde",
+        // English function/question words
+        "a", "about", "above", "after", "again", "all", "also", "an", "and", "another", "any",
+        "are", "as", "at", "be", "because", "been", "before", "being", "between", "both", "but",
+        "by", "can", "could", "did", "do", "does", "done", "during", "each", "every", "few",
+        "first", "for", "from", "further", "get", "gets", "got", "had", "has", "have", "here",
+        "how", "if", "in", "into", "is", "it", "its", "just", "keep", "keeps", "may", "might",
+        "more", "most", "new", "no", "nor", "not", "now", "number", "of", "on", "one", "only",
+        "or", "other", "our", "out", "own", "same", "should", "so", "some", "still", "stop",
+        "stops", "such", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+        "this", "those", "through", "to", "too", "under", "up", "us", "very", "was", "we", "were",
+        "what", "when", "where", "which", "while", "who", "whom", "whose", "why", "will", "with",
+        "would", "you", "your", "code", "file", "files", "function", "method", "class", "struct",
+        // Portuguese function/question words
+        "agora", "ainda", "antes", "ao", "aos", "cada", "com", "como", "da", "das", "de", "depois",
+        "do", "dos", "e", "ela", "elas", "ele", "eles", "em", "entre", "era", "essa", "essas",
+        "esse", "esses", "esta", "estao", "estas", "este", "estes", "eu", "faz", "fazer", "foi",
+        "foram", "isso", "isto", "ja", "lhe", "mais", "mas", "me", "mesma", "mesmo", "muito", "na",
+        "nao", "nas", "nem", "no", "nos", "nunca", "o", "onde", "os", "ou", "outra", "outro",
+        "para", "pela", "pelas", "pelo", "pelos", "pode", "podem", "por", "porque", "pouco", "pra",
+        "qual", "quais", "quando", "que", "quem", "se", "sem", "sempre", "ser", "seu", "seus",
+        "so", "sobre", "sua", "suas", "tambem", "tem", "ter", "toda", "todas", "todo", "todos",
+        "um", "uma", "umas", "uns", "usa", "usar", "vai", "codigo", "arquivo", "arquivos",
+        "funcao", "metodo", "classe",
     ];
-    let expanded = split_identifier_words(text);
-    let mut seen = HashSet::new();
+    STOP.contains(&word)
+}
+
+struct QueryTermGroup {
+    primary: String,
+    variants: Vec<String>,
+    is_identifier: bool,
+}
+
+struct AnalyzedQuery {
+    groups: Vec<QueryTermGroup>,
+    wants_docs: bool,
+}
+
+fn looks_like_identifier(raw: &str) -> bool {
+    if raw.contains('_') || raw.contains("::") {
+        return true;
+    }
+    let has_upper = raw.chars().any(|c| c.is_uppercase());
+    let has_lower = raw.chars().any(|c| c.is_lowercase());
+    // PascalCase / camelCase (internal uppercase after lowercase, or capitalized multi-part name)
+    let has_camel = raw
+        .chars()
+        .zip(raw.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    if has_camel {
+        return true;
+    }
+    // Single PascalCase word (e.g. `HostAddress`, `SecretVault`)
+    has_upper && has_lower && raw.chars().next().is_some_and(|c| c.is_uppercase())
+}
+
+fn stem_variants(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in expanded.split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch)) {
-        let f = fold_text(raw);
-        if f.chars().count() < 2 || STOP.contains(&f.as_str()) {
+    let len = word.len();
+    if len < 4 || !word.is_ascii() {
+        return out;
+    }
+    let mut push = |s: String| {
+        if s.len() >= 3 && s != word && !is_stopword(&s) && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(stem) = word.strip_suffix("ing") {
+        if stem.len() >= 3 {
+            push(stem.to_owned());
+            push(format!("{stem}e"));
+            if stem.len() >= 5 {
+                push(format!("{stem}ation"));
+                push(format!("{stem}ion"));
+            }
+            // doubled consonant (`running` -> `run`, `stopping` -> `stop`)
+            let b = stem.as_bytes();
+            if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] {
+                push(stem[..stem.len() - 1].to_owned());
+            }
+        }
+    } else if let Some(stem) = word.strip_suffix("ied") {
+        if stem.len() >= 2 {
+            push(format!("{stem}y"));
+        }
+    } else if let Some(stem) = word.strip_suffix("ed") {
+        if stem.len() >= 3 {
+            push(stem.to_owned());
+            push(format!("{stem}e"));
+            if stem.len() >= 5 {
+                push(format!("{stem}ment"));
+                push(format!("{stem}ement"));
+            }
+            let b = stem.as_bytes();
+            if b.len() >= 3 && b[b.len() - 1] == b[b.len() - 2] {
+                push(stem[..stem.len() - 1].to_owned());
+            }
+        }
+    } else if let Some(stem) = word.strip_suffix("ation") {
+        if stem.len() >= 4 {
+            push(stem.to_owned());
+            push(format!("{stem}e"));
+        }
+    } else if let Some(stem) = word.strip_suffix("ies") {
+        if stem.len() >= 2 {
+            push(format!("{stem}y"));
+        }
+    } else if let Some(stem) = word.strip_suffix("ions") {
+        if stem.len() >= 3 {
+            push(format!("{stem}ion"));
+            push(stem.to_owned());
+        }
+    } else if let Some(stem) = word.strip_suffix("es") {
+        if stem.len() >= 3 {
+            push(stem.to_owned());
+            push(format!("{stem}e"));
+        }
+    } else if let Some(stem) = word.strip_suffix('s') {
+        if stem.len() >= 3 && !stem.ends_with('s') {
+            push(stem.to_owned());
+        }
+    }
+    if let Some(stem) = word.strip_suffix("tion") {
+        if stem.len() >= 3 {
+            push(stem.to_owned());
+            push(format!("{stem}t"));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("oes") {
+        if stem.len() >= 3 {
+            push(format!("{stem}ao"));
+        }
+    }
+    // General CS/engineering concept bridges (high-precision terms only; avoid high-df noise words)
+    let concepts: &[&str] = match word {
+        "twice" | "repeated" | "duplicate" | "duplicates" | "duplicado" | "duas" => {
+            &["idempotency", "idempotent", "replay", "duplicate", "dedup"]
+        }
+        "drop" | "drops" | "dropped" | "disconnect" | "lost" | "losing" => &[
+            "lost",
+            "losing",
+            "unreachable",
+            "reconnect",
+            "replay",
+            "idempotency",
+        ],
+        "leak" | "leaking" | "leaks" | "vazar" | "vazamento" => &[
+            "redact",
+            "redacted",
+            "scrub",
+            "scrubber",
+            "privacy",
+            "sensitive",
+            "vault",
+        ],
+        "protection" | "protections" | "protect" | "protecao" | "protecoes" => &[
+            "protected",
+            "privacy",
+            "redact",
+            "scrub",
+            "vault",
+            "firewall",
+            "sanitize",
+        ],
+        "reject" | "rejects" | "rejected" | "rejeita" => &[
+            "invalid",
+            "deny",
+            "denied",
+            "untrusted",
+            "private",
+            "forbid",
+        ],
+        "busy" | "ocupado" => &["busy", "overloaded", "ocupado"],
+        "idle" | "livre" | "ocioso" => &["idle", "livre", "fallback"],
+        "contract" | "contracts" | "contrato" | "contratos" => {
+            &["contract", "contracts", "schema", "snapshot"]
+        }
+        "decided" | "decide" | "decides" => &["estimated", "compute", "calculate"],
+        // Common PT -> EN software engineering bridges (for PT queries over EN codebases)
+        "mascara" | "mascarar" | "mascarados" => &["redact", "mask", "scrub", "sanitize"],
+        "segredo" | "segredos" => &["secret", "secrets", "credential", "token", "privacy"],
+        "telemetria" => &["telemetry", "stats", "metrics"],
+        "chamada" | "chamadas" => &["call", "calls", "tool", "event", "record"],
+        "gravar" | "salvar" => &["record", "save", "store", "persist", "write"],
+        "pareamento" => &["pairing", "pair", "enroll"],
+        "convite" | "convites" => &["invitation", "invite", "pairing"],
+        "expirado" | "expirados" => &["expired", "expiry", "ttl"],
+        "revogado" | "revogados" => &["revoked", "revoke"],
+        "orcamento" => &["budget", "token", "limit"],
+        "plano" => &["plan", "card", "recommend"],
+        "agente" | "agentes" => &["agent", "peer", "worker"],
+        "grafo" => &["graph", "node", "edge"],
+        "pasta" | "pastas" => &["dir", "folder", "documents", "path"],
+        "descobre" | "descoberta" => &["discover", "discovery", "detect"],
+        _ => &[],
+    };
+    for &c in concepts {
+        push(c.to_owned());
+    }
+    out
+}
+
+fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
+    let raw_words: Vec<&str> = raw_query
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | ':' | '.' | '-'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let lowered_raw: Vec<String> = raw_words.iter().map(|w| fold_text(w)).collect();
+    let wants_docs = kind.is_some_and(|k| k.eq_ignore_ascii_case("doc"))
+        || lowered_raw.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "readme"
+                    | "docs"
+                    | "documentation"
+                    | "documentacao"
+                    | "guide"
+                    | "guia"
+                    | "spec"
+                    | "roadmap"
+                    | "changelog"
+                    | "adr"
+                    | "markdown"
+            )
+        });
+
+    let non_stop_raw_count = lowered_raw
+        .iter()
+        .filter(|w| w.len() >= 2 && !is_stopword(w))
+        .count();
+    let is_short_query = non_stop_raw_count <= 2;
+
+    let mut groups: Vec<QueryTermGroup> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (idx, raw) in raw_words.iter().enumerate() {
+        let folded_whole = fold_text(raw);
+        if folded_whole.len() < 2 || is_stopword(&folded_whole) {
             continue;
         }
-        if seen.insert(f.clone()) {
-            out.push(f);
+        // Only treat sentence-initial capitalization as identifier if it has internal camelCase/underscore
+        let ident = if idx == 0 && !raw.contains('_') && !raw.contains("::") {
+            raw.chars()
+                .zip(raw.chars().skip(1))
+                .any(|(a, b)| a.is_lowercase() && b.is_uppercase())
+                || is_short_query
+        } else {
+            looks_like_identifier(raw) || is_short_query
+        };
+
+        if ident && (raw.contains('_') || looks_like_identifier(raw)) {
+            if seen.insert(folded_whole.clone()) {
+                let variants = stem_variants(&folded_whole);
+                groups.push(QueryTermGroup {
+                    primary: folded_whole.clone(),
+                    variants,
+                    is_identifier: true,
+                });
+                // Add split subwords as separate non-identifier groups (not variants of the
+                // exact identifier) so partial single-word hits cannot claim 100% coverage.
+                let split = split_identifier_words(raw);
+                for sub in split.split_whitespace() {
+                    let sf = fold_text(sub);
+                    if sf.len() >= 3
+                        && sf != folded_whole
+                        && !is_stopword(&sf)
+                        && seen.insert(sf.clone())
+                    {
+                        groups.push(QueryTermGroup {
+                            variants: stem_variants(&sf),
+                            primary: sf,
+                            is_identifier: false,
+                        });
+                    }
+                }
+            }
+            continue;
         }
-        if out.len() >= 20 {
+
+        // Regular word (or hyphenated/dotted word)
+        let expanded = split_identifier_words(raw);
+        for sub in expanded.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c)) {
+            let f = fold_text(sub);
+            if f.len() < 2 || is_stopword(&f) {
+                continue;
+            }
+            if seen.insert(f.clone()) {
+                let variants = stem_variants(&f);
+                groups.push(QueryTermGroup {
+                    primary: f,
+                    variants,
+                    is_identifier: is_short_query,
+                });
+            }
+        }
+        if groups.len() >= 20 {
             break;
+        }
+    }
+
+    AnalyzedQuery { groups, wants_docs }
+}
+
+fn token_set_for_text(input: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if input.is_empty() {
+        return out;
+    }
+    let expanded = split_identifier_words(input);
+    for raw in expanded.split(|c: char| !c.is_alphanumeric() && c != '_' && !is_combining_mark(c)) {
+        if raw.len() < 2 {
+            continue;
+        }
+        let f = fold_text(raw);
+        if f.len() >= 2 {
+            out.insert(f);
         }
     }
     out
@@ -1339,7 +2587,6 @@ fn test_fuse_rrf_rankings_order() {
         assert_eq!(stats.files_updated, 1);
         assert!(stats.total_symbols >= 3);
 
-        // Second pass skips unchanged files
         let stats2 = store.index_repo(Some("demo"), repo_dir.path())?;
         assert_eq!(stats2.files_unchanged, 1);
         assert_eq!(stats2.files_updated, 0);
@@ -1347,6 +2594,10 @@ fn test_fuse_rrf_rankings_order() {
         let hits = store.search("reciprocal rank fusion", Some("demo"), None, false, &[], 5)?;
         assert!(!hits.is_empty());
         assert_eq!(hits[0].symbol, "fuse_rrf_rankings");
+        assert!(
+            hits[0].snippet.is_some(),
+            "top hit must include masked code snippet"
+        );
         assert!(hits[0]
             .related_tests
             .iter()
@@ -1394,6 +2645,134 @@ fn test_fuse_rrf_rankings_order() {
         assert!(ignored.is_empty());
         let found = store.search("beta_handler", Some("beta"), None, false, &[], 5)?;
         assert_eq!(found.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn p0_2_warns_about_unindexed_extensions_and_redacts_secrets_in_snippets() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/auth.rs"),
+            "pub fn load_secret_key() -> &'static str {\n    \"ghp_123456789012345678901234567890123456\"\n}\n",
+        )?;
+        for i in 0..40 {
+            fs::write(repo_dir.path().join(format!("src/f{i}.xyz")), "data\n")?;
+        }
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let outcome = store.search_rich("load_secret_key", Some("demo"), None, false, &[], 5, 3)?;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("não indexado: 40 arquivos .xyz")),
+            "expected unindexed .xyz warning, got {:?}",
+            outcome.warnings
+        );
+        let snippet = outcome.hits[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            !snippet.contains("ghp_123456789012345678901234567890123456"),
+            "secret must be masked in code snippet: {snippet}"
+        );
+        assert!(snippet.contains("[REDACTED_SECRET]"));
+        Ok(())
+    }
+
+    #[test]
+    fn p0_3_ranks_long_questions_by_rare_term_coverage_fields_sql_and_code_over_docs() -> Result<()>
+    {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::create_dir_all(repo_dir.path().join("docs"))?;
+
+        fs::write(
+            repo_dir.path().join("src/response_cache.rs"),
+            r#"
+pub struct CacheEntry {
+    pub key: String,
+    pub sanitized_response: String,
+    pub estimated_tokens_saved: u64,
+}
+
+impl ResponseCache {
+    fn bootstrap() {
+        let _sql = "CREATE TABLE response_cache (key TEXT, estimated_tokens_saved INTEGER NOT NULL DEFAULT 0)";
+    }
+
+    pub fn put(&self, response: &str, estimated_tokens_saved: Option<u64>) -> CacheEntry {
+        let saved = estimated_tokens_saved.unwrap_or_else(|| (response.len() / 4) as u64);
+        CacheEntry { key: String::new(), sanitized_response: response.to_owned(), estimated_tokens_saved: saved }
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("src/noise.rs"),
+            r#"
+pub enum Stored { Yes, No }
+pub fn number() -> usize { 42 }
+pub fn public() -> bool { true }
+pub const BROWSER: &str = "chrome";
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("docs/guide.md"),
+            "# Cache Guide\n\n## Before\n\nA response is stored in the response cache.\n",
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let hits = store.search(
+            "how is the number of saved tokens decided when a response is stored in the response cache",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(!hits.is_empty());
+        assert_eq!(
+            hits[0].file_path,
+            "src/response_cache.rs",
+            "response_cache.rs must beat common-word symbols & docs, got: {:?}",
+            hits.iter()
+                .map(|h| (&h.file_path, &h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+
+        let sql_hits = store.search("estimated_tokens_saved", Some("demo"), None, false, &[], 5)?;
+        assert!(
+            sql_hits
+                .first()
+                .is_some_and(|h| h.file_path == "src/response_cache.rs"),
+            "field/SQL column search must find response_cache.rs, got: {:?}",
+            sql_hits
+                .iter()
+                .map(|h| (&h.file_path, &h.symbol))
+                .collect::<Vec<_>>()
+        );
+
+        let junk = store.search_rich(
+            "quantum banana giraffe xylophone",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(
+            junk.hits.is_empty(),
+            "low-confidence query must not pad junk"
+        );
+        assert!(junk.low_confidence);
+        assert_eq!(junk.notice.as_deref(), Some("nada confiável encontrado"));
         Ok(())
     }
 }

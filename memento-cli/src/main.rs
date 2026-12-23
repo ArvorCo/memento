@@ -392,6 +392,24 @@ async fn main() -> Result<()> {
                     "search": {
                         "options": ["--vault", "--path", "--limit", "--json"]
                     },
+                    "preflight": {
+                        "options": ["--repo", "--budget", "--no-code", "--no-vault", "--verbose", "--json"]
+                    },
+                    "diagnose": {
+                        "options": ["--repo", "--limit", "--json"]
+                    },
+                    "remember": {
+                        "options": ["--title", "--content", "--repo", "--command", "--error-sig", "--file", "--symbol", "--decision-id", "--tags", "--fingerprint", "--json"]
+                    },
+                    "handoff": {
+                        "options": ["--title", "--content", "--repo", "--tags", "--json"]
+                    },
+                    "ops": {
+                        "subcommands": ["list", "search", "stats"]
+                    },
+                    "status": {
+                        "options": ["--no-start", "--json"]
+                    },
                     "onboard": {
                         "options": [
                             "--preset", "--vault-root", "--projects-root",
@@ -402,7 +420,7 @@ async fn main() -> Result<()> {
                         "subcommands": ["index", "search", "stats"]
                     },
                     "code": {
-                        "subcommands": ["index", "search", "graph", "stats"]
+                        "subcommands": ["index", "search", "graph", "repos"]
                     },
                     "capabilities": {
                         "options": ["--json"]
