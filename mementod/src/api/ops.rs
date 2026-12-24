@@ -1119,6 +1119,8 @@ pub struct CodeSearchResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<libmemento::code_memory::CodeSearchTimings>,
     pub took_ms: f64,
 }
@@ -1165,6 +1167,7 @@ pub async fn code_search_post(
         warnings: outcome.warnings,
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
+        translated_query: outcome.translated_query,
         timings: outcome.timings,
         took_ms,
     };

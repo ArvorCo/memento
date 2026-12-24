@@ -44,9 +44,10 @@ const RANK1_SNIPPET_LINES: usize = 40;
 const RANK2_SNIPPET_LINES: usize = 40;
 const RANK3_SNIPPET_LINES: usize = 40;
 const RANK_LONG_FN_LINES: [usize; 3] = [9, 6, 5];
-const RANK_LONG_FN_CHARS: [usize; 3] = [440, 230, 180];
+const RANK_LONG_FN_CHARS: [usize; 3] = [720, 480, 380];
 const TAIL_SNIPPET_LINES: usize = 3;
-const TAIL_SNIPPET_CHARS: usize = 165;
+const TAIL_SNIPPET_CHARS: usize = 360;
+const MAX_SNIPPET_LINE_WIDTH: usize = 160;
 const AUTO_REFRESH_BUDGET_MS: u64 = 1_800;
 
 const SKIP_DIRS: &[&str] = &[
@@ -247,6 +248,8 @@ pub struct CodeSearchOutcome {
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translated_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<CodeSearchTimings>,
 }
@@ -1262,6 +1265,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -1288,6 +1292,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -1393,6 +1398,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -1717,6 +1723,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -2193,6 +2200,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -2657,6 +2665,7 @@ impl CodeStore {
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
         }
@@ -2697,7 +2706,7 @@ impl CodeStore {
 
         let t_snip = Instant::now();
         let mut hits = Vec::with_capacity(prepared.len());
-        let mut remaining_snip_budget: usize = 1_350;
+        let mut remaining_snip_budget: usize = 2_200;
         let total_hits = prepared.len();
         for (rank, (c, repo_root, callers, related_tests)) in prepared.into_iter().enumerate() {
             let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
@@ -2706,21 +2715,21 @@ impl CodeStore {
             // P1-3 dynamic budget:
             // - Top 3: ANY function <= 40 lines is ALWAYS shown COMPLETE (no middle skipping).
             // - Larger (> 40 lines) functions & ranks #4-#6 adapt to remaining_snip_budget so
-            //   total response size stays compact (~<= 2,700 chars) without truncating <=40-line top-3!
+            //   total response size stays compact while keeping lines <= 160 chars intact.
             let (max_lines, max_chars, tail_mode) = if rank < 3 {
                 if span_lines <= 40 {
                     match rank {
-                        0 => (RANK1_SNIPPET_LINES, 2_400, false),
-                        1 => (RANK2_SNIPPET_LINES, 2_000, false),
-                        _ => (RANK3_SNIPPET_LINES, 1_800, false),
+                        0 => (RANK1_SNIPPET_LINES, 3_600, false),
+                        1 => (RANK2_SNIPPET_LINES, 3_000, false),
+                        _ => (RANK3_SNIPPET_LINES, 2_600, false),
                     }
                 } else {
-                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(140));
+                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(260));
                     (RANK_LONG_FN_LINES[rank], cap, false)
                 }
             } else {
                 let tail_slots = total_hits.saturating_sub(rank).max(1);
-                let per_slot = (remaining_snip_budget / tail_slots).clamp(130, TAIL_SNIPPET_CHARS);
+                let per_slot = (remaining_snip_budget / tail_slots).clamp(220, TAIL_SNIPPET_CHARS);
                 (TAIL_SNIPPET_LINES, per_slot, true)
             };
 
@@ -2778,6 +2787,7 @@ impl CodeStore {
             warnings,
             low_confidence: false,
             notice: None,
+            translated_query,
             timings: opts.include_timings.then_some(timings),
         })
     }
@@ -3127,19 +3137,11 @@ fn read_masked_snippet(
         .unwrap_or(0);
 
     let effective_max_chars = if complete_fn {
-        max_chars.max(2_400)
+        max_chars.max(3_600)
     } else {
         max_chars
     };
-    let line_width_cap = if tail_mode {
-        64
-    } else if complete_fn {
-        80
-    } else if max_chars >= 400 {
-        84
-    } else {
-        72
-    };
+    let line_width_cap = MAX_SNIPPET_LINE_WIDTH;
 
     let mut out = String::new();
     let mut prev_idx: Option<usize> = None;
@@ -5673,6 +5675,83 @@ pub fn scrub_outbound_secrets(payload: &str) -> String {
     }
 
     #[test]
+    fn tdd_snippet_lines_up_to_160_chars_are_not_truncated() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        let long_line_148 = "    let account_deletion_status = verify_account_deletion_guard(account_id, storage_key, ledger_root, require_double_confirmation_before_erase_now);";
+        assert!(
+            long_line_148.trim_start().chars().count() <= 160
+                && long_line_148.trim_start().chars().count() >= 130,
+            "test line must be 130..=160 chars, got {}",
+            long_line_148.trim_start().chars().count()
+        );
+
+        // 1) Short complete function (rank 1)
+        let short_fn = format!(
+            "pub fn delete_account_primary(account_id: &str, storage_key: &str, ledger_root: &str) -> bool {{\n{long_line_148}\n    account_deletion_status\n}}\n"
+        );
+        fs::write(repo_dir.path().join("src/delete_short.rs"), short_fn)?;
+
+        // 2) Long >45-line function (windowed snippet)
+        let mut long_fn = String::from(
+            "pub fn delete_account_workflow(account_id: &str, storage_key: &str, ledger_root: &str) -> bool {\n",
+        );
+        for i in 1..=22 {
+            long_fn.push_str(&format!("    let pre_step_{i} = {i};\n"));
+        }
+        long_fn.push_str(long_line_148);
+        long_fn.push('\n');
+        for i in 1..=22 {
+            long_fn.push_str(&format!("    let post_step_{i} = {i};\n"));
+        }
+        long_fn.push_str("    account_deletion_status\n}\n");
+        fs::write(repo_dir.path().join("src/delete_long.rs"), long_fn)?;
+
+        // 3) Four additional files so rank #4..#6 enter `tail_mode`
+        for idx in 1..=4 {
+            let tail_fn = format!(
+                "pub fn delete_account_helper_{idx}(account_id: &str, storage_key: &str, ledger_root: &str) -> bool {{\n{long_line_148}\n    account_deletion_status\n}}\n"
+            );
+            fs::write(
+                repo_dir.path().join(format!("src/delete_tail_{idx}.rs")),
+                tail_fn,
+            )?;
+        }
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out = store.search_rich(
+            "verify_account_deletion_guard require_double_confirmation_before_erase_now",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            6,
+        )?;
+        assert_eq!(out.hits.len(), 6);
+        for (rank, hit) in out.hits.iter().enumerate() {
+            let snip = hit.snippet.as_deref().unwrap_or("");
+            assert!(
+                snip.contains("require_double_confirmation_before_erase_now"),
+                "rank #{} ({}) truncated line <= 160 chars:\n{snip}",
+                rank + 1,
+                hit.file_path
+            );
+            assert!(
+                !snip.contains('…'),
+                "rank #{} ({}) should not emit ellipsis on lines <= 160 chars:\n{snip}",
+                rank + 1,
+                hit.file_path
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tdd_p1_3_top3_under_40_lines_complete_and_ranks_4_to_6_have_short_snippets() -> Result<()> {
         let store_dir = tempdir()?;
         let repo_dir = tempdir()?;
@@ -5829,6 +5908,11 @@ pub fn scrub_outbound_secrets(payload: &str) -> String {
                 ..CodeSearchOptions::default()
             },
         )?;
+        assert_eq!(
+            with_tr.translated_query.as_deref(),
+            Some("where is the maximum number of notes drawn in the vault graph defined"),
+            "translated_query should be exposed in CodeSearchOutcome when translation ran"
+        );
         assert_eq!(
             with_tr.hits.first().map(|h| h.file_path.as_str()),
             Some("src/graph_limit.swift"),

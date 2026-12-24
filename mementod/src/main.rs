@@ -29,7 +29,7 @@ mod text_utils;
 #[command(
     name = "mementod",
     about = "Memento daemon — background service managing .memento files",
-    version
+    version = env!("MEMENTO_BUILD_VERSION")
 )]
 struct Cli {
     /// Optional HTTP port (in addition to Unix socket)

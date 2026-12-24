@@ -45,6 +45,21 @@ pub trait QueryTranslator: Send + Sync {
     fn translate_to_english(&self, query: &str) -> Result<Option<String>>;
 }
 
+fn latin_detector() -> &'static whatlang::Detector {
+    static DETECTOR: OnceLock<whatlang::Detector> = OnceLock::new();
+    DETECTOR.get_or_init(|| {
+        whatlang::Detector::with_allowlist(vec![
+            Lang::Eng,
+            Lang::Por,
+            Lang::Spa,
+            Lang::Fra,
+            Lang::Ita,
+            Lang::Deu,
+            Lang::Nld,
+        ])
+    })
+}
+
 /// Fast language gate: returns `true` only when `query` appears to be non-English natural prose.
 /// English queries and pure code-identifier queries return `false` in <0.01 ms.
 pub fn needs_translation(query: &str) -> bool {
@@ -83,26 +98,573 @@ pub fn needs_translation(query: &str) -> bool {
 
     // Two or more clear non-English function words (e.g. "como funciona ... antes")
     // unambiguously mark non-English prose even without diacritics.
-    if count_non_english_function_words(&prose_words) >= 2 {
+    let fn_hits = count_non_english_function_words(&prose_words);
+    if fn_hits >= 2 {
         return true;
     }
 
-    // Use `whatlang` statistical trigram language detection over ASCII prose.
-    if let Some(info) = whatlang::detect(&prose) {
-        if info.lang() != Lang::Eng && (info.is_reliable() || info.confidence() >= 0.25) {
-            return true;
+    // Clear unaccented Romance/Germanic orthographic or morphological markers
+    // (e.g. "excluir", "sessao", "senha", "usuario", "pareamento", "atualizar").
+    if has_non_english_morph_marker(&prose_words) {
+        return true;
+    }
+
+    // If every prose word in a short ASCII query is a common English word (and there are no
+    // non-English function words or morphological markers), keep it English even when `whatlang`
+    // gives noisy high confidence on 2-word technical phrases (e.g. "drop connection" -> Fra 0.61).
+    if fn_hits == 0 && all_common_english_words(&prose_words) {
+        return false;
+    }
+
+    // Use allowlisted Latin `whatlang` trigram detection (avoids micro-language noise like
+    // Welsh/Latvian/Finnish on 2-word ASCII queries) over major Latin languages.
+    if let Some(info) = latin_detector().detect(&prose) {
+        if info.lang() != Lang::Eng {
+            if info.is_reliable() || info.confidence() >= 0.25 || fn_hits >= 1 {
+                return true;
+            }
+            // On very short 2-3 word ASCII queries, `whatlang` scales confidence below 0.25
+            // even for unambiguous Portuguese/Spanish/Italian queries (e.g. "apagar conta",
+            // "buscar notas", "limpar cache", "borrar cuenta").
+            if matches!(info.lang(), Lang::Por | Lang::Spa | Lang::Ita) {
+                return true;
+            }
+            return false;
         }
         // Short unaccented Romance/Germanic questions can occasionally return low-confidence `Eng`.
-        if info.lang() == Lang::Eng
-            && info.confidence() < 0.45
-            && count_non_english_function_words(&prose_words) >= 1
-        {
+        if info.confidence() < 0.45 && fn_hits >= 1 {
             return true;
         }
         return false;
     }
 
-    count_non_english_function_words(&prose_words) >= 1
+    fn_hits >= 1
+}
+
+fn has_non_english_morph_marker(words: &[&str]) -> bool {
+    for w in words {
+        let lw = w.to_ascii_lowercase();
+        if lw.len() < 4 || !lw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        // Portuguese digraphs `nh` / `lh` (excluding English prefixes `unh-`, `inh-`, `enh-`,
+        // `manh-`, and compound `*-host`).
+        if lw.contains("nh")
+            && !lw.starts_with("unh")
+            && !lw.starts_with("inh")
+            && !lw.starts_with("enh")
+            && !lw.contains("manh")
+        {
+            return true;
+        }
+        if lw.contains("lh") && !lw.ends_with("host") && !lw.contains("hill") {
+            return true;
+        }
+        // Unaccented Romance/Germanic suffixes rare or absent in English code/prose.
+        let suffixes = [
+            "cao", "sao", "coes", "soes", "ario", "orio", "eiro", "eira", "mento", "dade", "agem",
+            "avel", "ivel", "izar", "uir", "ando", "endo", "indo", "ados", "adas", "idos", "idas",
+            "cion", "idad", "miento", "heit", "keit", "schaft",
+        ];
+        if suffixes
+            .iter()
+            .any(|s| lw.len() > s.len() + 1 && lw.ends_with(s))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn all_common_english_words(words: &[&str]) -> bool {
+    words.iter().all(|w| {
+        let lw = w.to_ascii_lowercase();
+        matches!(
+            lw.as_str(),
+            "a" | "an"
+                | "the"
+                | "in"
+                | "on"
+                | "at"
+                | "to"
+                | "for"
+                | "of"
+                | "by"
+                | "with"
+                | "from"
+                | "is"
+                | "are"
+                | "was"
+                | "be"
+                | "do"
+                | "does"
+                | "how"
+                | "what"
+                | "when"
+                | "where"
+                | "why"
+                | "who"
+                | "which"
+                | "get"
+                | "set"
+                | "put"
+                | "add"
+                | "run"
+                | "use"
+                | "new"
+                | "old"
+                | "max"
+                | "min"
+                | "all"
+                | "not"
+                | "no"
+                | "id"
+                | "key"
+                | "url"
+                | "api"
+                | "cli"
+                | "ttl"
+                | "log"
+                | "file"
+                | "code"
+                | "data"
+                | "node"
+                | "port"
+                | "host"
+                | "path"
+                | "line"
+                | "list"
+                | "note"
+                | "plan"
+                | "user"
+                | "open"
+                | "save"
+                | "load"
+                | "send"
+                | "read"
+                | "sync"
+                | "drop"
+                | "leak"
+                | "idle"
+                | "busy"
+                | "find"
+                | "sort"
+                | "hash"
+                | "json"
+                | "rust"
+                | "name"
+                | "type"
+                | "kind"
+                | "size"
+                | "time"
+                | "rate"
+                | "lock"
+                | "auth"
+                | "pair"
+                | "test"
+                | "mock"
+                | "init"
+                | "stop"
+                | "kill"
+                | "wait"
+                | "copy"
+                | "move"
+                | "edit"
+                | "diff"
+                | "pull"
+                | "push"
+                | "tree"
+                | "root"
+                | "head"
+                | "tail"
+                | "next"
+                | "prev"
+                | "last"
+                | "full"
+                | "fast"
+                | "slow"
+                | "true"
+                | "false"
+                | "none"
+                | "null"
+                | "zero"
+                | "cache"
+                | "clear"
+                | "clean"
+                | "close"
+                | "check"
+                | "count"
+                | "build"
+                | "graph"
+                | "index"
+                | "limit"
+                | "match"
+                | "merge"
+                | "parse"
+                | "query"
+                | "retry"
+                | "route"
+                | "score"
+                | "state"
+                | "store"
+                | "token"
+                | "vault"
+                | "write"
+                | "agent"
+                | "error"
+                | "event"
+                | "field"
+                | "frame"
+                | "input"
+                | "label"
+                | "layer"
+                | "level"
+                | "local"
+                | "model"
+                | "notes"
+                | "nodes"
+                | "owner"
+                | "patch"
+                | "phase"
+                | "queue"
+                | "range"
+                | "reply"
+                | "reset"
+                | "saved"
+                | "scope"
+                | "share"
+                | "short"
+                | "slice"
+                | "space"
+                | "split"
+                | "stack"
+                | "stale"
+                | "start"
+                | "stats"
+                | "table"
+                | "title"
+                | "trace"
+                | "track"
+                | "trust"
+                | "value"
+                | "watch"
+                | "width"
+                | "world"
+                | "account"
+                | "address"
+                | "archive"
+                | "backend"
+                | "balance"
+                | "boolean"
+                | "browser"
+                | "budget"
+                | "channel"
+                | "cleanup"
+                | "command"
+                | "compact"
+                | "compile"
+                | "compute"
+                | "config"
+                | "connect"
+                | "content"
+                | "context"
+                | "control"
+                | "convert"
+                | "counter"
+                | "create"
+                | "current"
+                | "default"
+                | "delete"
+                | "destroy"
+                | "disable"
+                | "display"
+                | "element"
+                | "enabled"
+                | "encrypt"
+                | "execute"
+                | "expired"
+                | "extract"
+                | "failure"
+                | "feature"
+                | "fetcher"
+                | "filters"
+                | "forward"
+                | "gateway"
+                | "handler"
+                | "headers"
+                | "helpers"
+                | "history"
+                | "hygiene"
+                | "ignored"
+                | "imports"
+                | "inbound"
+                | "include"
+                | "initial"
+                | "inspect"
+                | "install"
+                | "invalid"
+                | "invoice"
+                | "journal"
+                | "keyword"
+                | "latency"
+                | "layout"
+                | "library"
+                | "license"
+                | "logging"
+                | "machine"
+                | "manager"
+                | "mapping"
+                | "matches"
+                | "maximum"
+                | "members"
+                | "memory"
+                | "message"
+                | "metrics"
+                | "migrate"
+                | "minimum"
+                | "missing"
+                | "modules"
+                | "monitor"
+                | "network"
+                | "nothing"
+                | "numbers"
+                | "objects"
+                | "offline"
+                | "options"
+                | "orphans"
+                | "outcome"
+                | "outputs"
+                | "overlay"
+                | "package"
+                | "padding"
+                | "pairing"
+                | "parents"
+                | "parsers"
+                | "pattern"
+                | "payload"
+                | "pending"
+                | "percent"
+                | "persist"
+                | "planner"
+                | "plugins"
+                | "pointer"
+                | "polling"
+                | "preview"
+                | "primary"
+                | "privacy"
+                | "private"
+                | "process"
+                | "profile"
+                | "project"
+                | "prompts"
+                | "publish"
+                | "queries"
+                | "ranking"
+                | "readers"
+                | "rebuild"
+                | "receive"
+                | "records"
+                | "recover"
+                | "refresh"
+                | "release"
+                | "removes"
+                | "renders"
+                | "replace"
+                | "replica"
+                | "reports"
+                | "request"
+                | "require"
+                | "resolve"
+                | "respect"
+                | "respond"
+                | "restore"
+                | "results"
+                | "retries"
+                | "returns"
+                | "reverse"
+                | "routing"
+                | "runtime"
+                | "sandbox"
+                | "scanner"
+                | "schemas"
+                | "scoring"
+                | "screens"
+                | "scripts"
+                | "search"
+                | "secrets"
+                | "section"
+                | "segment"
+                | "selects"
+                | "senders"
+                | "servers"
+                | "service"
+                | "session"
+                | "setting"
+                | "shading"
+                | "shallow"
+                | "sharing"
+                | "shorten"
+                | "sidebar"
+                | "signals"
+                | "similar"
+                | "skipped"
+                | "snippet"
+                | "sockets"
+                | "sorting"
+                | "sources"
+                | "spatial"
+                | "special"
+                | "staging"
+                | "started"
+                | "startup"
+                | "station"
+                | "storage"
+                | "streams"
+                | "strings"
+                | "structs"
+                | "subject"
+                | "submits"
+                | "summary"
+                | "support"
+                | "surface"
+                | "symbols"
+                | "syncing"
+                | "systems"
+                | "targets"
+                | "testing"
+                | "threads"
+                | "timeout"
+                | "timings"
+                | "toggles"
+                | "tooling"
+                | "tracker"
+                | "traffic"
+                | "trigger"
+                | "trusted"
+                | "unknown"
+                | "updates"
+                | "upgrade"
+                | "uploads"
+                | "utility"
+                | "validat"
+                | "version"
+                | "visible"
+                | "warning"
+                | "watcher"
+                | "weights"
+                | "windows"
+                | "workers"
+                | "wrapper"
+                | "writers"
+                | "writing"
+                | "response"
+                | "tokens"
+                | "secret"
+                | "number"
+                | "public"
+                | "connection"
+                | "invitation"
+                | "remove"
+                | "update"
+                | "rename"
+                | "select"
+                | "filter"
+                | "render"
+                | "format"
+                | "decode"
+                | "encode"
+                | "verify"
+                | "cancel"
+                | "handle"
+                | "submit"
+                | "reject"
+                | "accept"
+                | "detect"
+                | "expire"
+                | "record"
+                | "return"
+                | "insert"
+                | "append"
+                | "expand"
+                | "reduce"
+                | "modify"
+                | "notify"
+                | "listen"
+                | "stream"
+                | "export"
+                | "import"
+                | "backup"
+                | "status"
+                | "window"
+                | "thread"
+                | "socket"
+                | "client"
+                | "server"
+                | "schema"
+                | "parser"
+                | "vector"
+                | "weight"
+                | "result"
+                | "method"
+                | "struct"
+                | "symbol"
+                | "module"
+                | "helper"
+                | "runner"
+                | "worker"
+                | "reader"
+                | "writer"
+                | "loader"
+                | "sender"
+                | "driver"
+                | "engine"
+                | "system"
+                | "string"
+                | "buffer"
+                | "cursor"
+                | "offset"
+                | "length"
+                | "height"
+                | "column"
+                | "folder"
+                | "target"
+                | "source"
+                | "output"
+                | "prefix"
+                | "suffix"
+                | "header"
+                | "footer"
+                | "button"
+                | "dialog"
+                | "screen"
+                | "banner"
+                | "policy"
+                | "counts"
+                | "limits"
+                | "errors"
+                | "events"
+                | "fields"
+                | "frames"
+                | "inputs"
+                | "labels"
+                | "layers"
+                | "levels"
+                | "models"
+                | "owners"
+                | "phases"
+                | "queues"
+                | "ranges"
+                | "routes"
+                | "scores"
+                | "states"
+                | "stores"
+                | "tables"
+                | "titles"
+                | "traces"
+                | "values"
+                | "agents"
+        )
+    })
 }
 
 fn count_non_english_function_words(words: &[&str]) -> usize {
@@ -141,6 +703,30 @@ fn count_non_english_function_words(words: &[&str]) -> usize {
                 | "pourquoi"
                 | "warum"
                 | "welche"
+                | "nao"
+                | "uma"
+                | "dos"
+                | "das"
+                | "nos"
+                | "com"
+                | "que"
+                | "por"
+                | "los"
+                | "las"
+                | "una"
+                | "la"
+                | "le"
+                | "les"
+                | "une"
+                | "des"
+                | "sur"
+                | "avec"
+                | "pour"
+                | "dans"
+                | "der"
+                | "und"
+                | "mit"
+                | "nicht"
         ) {
             hits += 1;
         }
@@ -549,21 +1135,24 @@ fn is_likely_romance(query: &str) -> bool {
     }) {
         return false;
     }
-    if let Some(info) = whatlang::detect(query) {
-        if matches!(
-            info.lang(),
-            Lang::Por | Lang::Spa | Lang::Fra | Lang::Ita | Lang::Cat | Lang::Ron
-        ) {
+    if let Some(info) = latin_detector().detect(query) {
+        if matches!(info.lang(), Lang::Por | Lang::Spa | Lang::Fra | Lang::Ita) {
             return true;
         }
-        if matches!(
-            info.lang(),
-            Lang::Deu | Lang::Nld | Lang::Swe | Lang::Pol | Lang::Tur
-        ) {
+        if matches!(info.lang(), Lang::Deu | Lang::Nld) {
+            let words: Vec<&str> = query.split_whitespace().collect();
+            if has_non_english_morph_marker(&words)
+                && !query.split_whitespace().any(|w| {
+                    let lw = w.to_ascii_lowercase();
+                    lw.ends_with("heit") || lw.ends_with("keit") || lw.ends_with("schaft")
+                })
+            {
+                return true;
+            }
             return false;
         }
     }
-    // Check PT/ES/FR diacritics or function words
+    // Check PT/ES/FR diacritics, function words, or Romance morphology
     query.chars().any(|c| {
         matches!(
             c,
@@ -574,7 +1163,7 @@ fn is_likely_romance(query: &str) -> bool {
             w.to_ascii_lowercase().as_str(),
             "como" | "onde" | "quais" | "qual" | "quando" | "para" | "donde" | "cuando" | "comment"
         )
-    })
+    }) || has_non_english_morph_marker(&query.split_whitespace().collect::<Vec<_>>())
 }
 
 impl QueryTranslator for OnnxMarianTranslator {
@@ -743,11 +1332,85 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn tdd_short_non_english_queries_trigger_translation() {
+        let should_translate = [
+            "apagar conta",
+            "excluir conta",
+            "limpar cache",
+            "buscar notas",
+            "trocar senha",
+            "criar usuario",
+            "fechar sessao",
+            "borrar cuenta",
+            "fermer la session",
+            "supprimer compte",
+            "como apagar conta",
+        ];
+        let should_stay_english = [
+            "delete account",
+            "response cache put",
+            "saved tokens",
+            "rate limit",
+            "host address",
+            "vault graph",
+            "secret vault",
+            "cache ttl",
+            "ResponseCache::put",
+            "PlanCardEngine",
+            "clear cache",
+            "search notes",
+            "create user",
+            "open file",
+            "parse json",
+            "graph layout",
+            "search index",
+            "token budget",
+            "retry request",
+            "pairing code",
+            "sync vault",
+            "max nodes",
+            "build plan",
+            "drop connection",
+        ];
+
+        let latin_detector = whatlang::Detector::with_allowlist(vec![
+            Lang::Eng,
+            Lang::Por,
+            Lang::Spa,
+            Lang::Fra,
+            Lang::Ita,
+            Lang::Deu,
+            Lang::Nld,
+        ]);
+        let mut failures = Vec::new();
+        for q in should_translate {
+            let det = latin_detector.detect(q);
+            eprintln!("PT/NON-EN {q:?} -> allowlist={det:?}");
+            if !needs_translation(q) {
+                failures.push(format!(
+                    "expected needs_translation({q:?}) == true, got false (allowlist={det:?})"
+                ));
+            }
+        }
+        for q in should_stay_english {
+            let det = latin_detector.detect(q);
+            eprintln!("EN/CODE   {q:?} -> allowlist={det:?}");
+            if needs_translation(q) {
+                failures.push(format!(
+                    "expected needs_translation({q:?}) == false, got true (allowlist={det:?})"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
     #[ignore = "live local MarianMT translator quality + latency benchmark"]
     fn live_marian_translator_pt_to_en() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
         let tr = OnnxMarianTranslator::new(cache_dir);
         let queries = [
+            "apagar conta",
             "como são calculadas as posições das notas no grafo",
             "quais agentes instalados o onboarding encontra neste computador",
             "por quanto tempo uma resposta em cache vale antes de expirar",

@@ -153,8 +153,12 @@ fn p3_9_version_bumped_and_capabilities_json_exposed() {
         .clone();
     let ver_str = String::from_utf8_lossy(&ver_out);
     assert!(
-        !ver_str.contains("0.3.0"),
-        "version must be bumped past 0.3.0, got: {ver_str}"
+        !ver_str.contains("0.3.0") && !ver_str.contains("0.4.0"),
+        "version must be bumped past 0.4.0, got: {ver_str}"
+    );
+    assert!(
+        ver_str.contains('(') && ver_str.contains(')'),
+        "version must include git commit hash, got: {ver_str}"
     );
 
     let cap_out = memento_bin()
@@ -167,6 +171,21 @@ fn p3_9_version_bumped_and_capabilities_json_exposed() {
     let caps: Value = serde_json::from_slice(&cap_out).unwrap();
     assert_eq!(caps["schemaVersion"], 2);
     assert_ne!(caps["version"].as_str(), Some("0.3.0"));
+    assert_ne!(caps["version"].as_str(), Some("0.4.0"));
+    assert!(
+        caps["gitCommit"]
+            .as_str()
+            .is_some_and(|s| s.len() >= 7 && s != "unknown"),
+        "capabilities --json must expose gitCommit, got: {}",
+        caps["gitCommit"]
+    );
+    assert!(
+        caps["buildVersion"]
+            .as_str()
+            .is_some_and(|s| s.contains(caps["version"].as_str().unwrap())),
+        "capabilities --json must expose buildVersion, got: {}",
+        caps["buildVersion"]
+    );
     let graph_opts: HashSet<&str> = caps["commands"]["graph"]["options"]
         .as_array()
         .unwrap()

@@ -10,7 +10,7 @@ mod vault;
 #[command(
     name = "memento",
     about = "Memento CLI — semantic memory for AI agents",
-    version = env!("CARGO_PKG_VERSION"),
+    version = env!("MEMENTO_BUILD_VERSION"),
 )]
 struct Cli {
     #[command(subcommand)]
@@ -373,6 +373,8 @@ async fn main() -> Result<()> {
         Commands::Capabilities { json } => {
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
+                "buildVersion": env!("MEMENTO_BUILD_VERSION"),
+                "gitCommit": env!("MEMENTO_GIT_COMMIT"),
                 "schemaVersion": libmemento::vault_graph::SCHEMA_VERSION,
                 "schemaId": libmemento::vault_graph::SCHEMA_ID,
                 "commands": {
@@ -445,7 +447,7 @@ async fn main() -> Result<()> {
             } else {
                 println!(
                     "memento {} (vault-graph schema v{})",
-                    env!("CARGO_PKG_VERSION"),
+                    env!("MEMENTO_BUILD_VERSION"),
                     libmemento::vault_graph::SCHEMA_VERSION
                 );
                 println!("Run `memento capabilities --json` for full machine-readable contract.");
