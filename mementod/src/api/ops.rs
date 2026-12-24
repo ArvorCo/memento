@@ -22,8 +22,8 @@ use libmemento::ops_memory::{
     RememberInput, ToolCacheEntry,
 };
 use libmemento::session_memory::{
-    SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionSearchRequest, SessionStats,
-    SessionStore,
+    SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionListRequest, SessionSearchRequest,
+    SessionStats, SessionStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,15 +67,40 @@ fn bad_req(msg: impl Into<String>) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, msg.into())
 }
 
+/// Accept either a short repository name OR an absolute/tilde path to an indexed repository
+/// (or a subdirectory inside it) across all operational, code, and session endpoints.
+fn normalize_repo_opt(code: &CodeStore, repo: Option<String>) -> Option<String> {
+    repo.and_then(|r| {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(
+            code.resolve_repo_name(trimmed)
+                .unwrap_or_else(|| trimmed.to_owned()),
+        )
+    })
+}
+
+fn normalize_repo_str(code: &CodeStore, repo: String) -> String {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() {
+        return "global".to_owned();
+    }
+    code.resolve_repo_name(trimmed)
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 // ---------------------------------------------------------------------------
 // POST /ops/remember
 // ---------------------------------------------------------------------------
 
 pub async fn remember_post(
     layer: Option<Extension<OpsLayer>>,
-    Json(input): Json<RememberInput>,
+    Json(mut input): Json<RememberInput>,
 ) -> Result<Json<OpsRecord>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    input.repo = normalize_repo_opt(&layer.code, input.repo);
     let ops = Arc::clone(&layer.ops);
     tokio::task::spawn_blocking(move || ops.remember(input))
         .await
@@ -91,9 +116,10 @@ pub async fn remember_post(
 pub async fn search_post(
     State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<OpsSearchRequest>,
+    Json(mut req): Json<OpsSearchRequest>,
 ) -> Result<Json<Vec<OpsHit>>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
     let semantic_terms = if req.query.trim().is_empty() {
         Vec::new()
     } else {
@@ -127,9 +153,10 @@ fn default_list_limit() -> usize {
 
 pub async fn list_post(
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<OpsListRequest>,
+    Json(mut req): Json<OpsListRequest>,
 ) -> Result<Json<Vec<OpsRecord>>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
     let ops = Arc::clone(&layer.ops);
     tokio::task::spawn_blocking(move || ops.list(req.kind, req.repo.as_deref(), req.limit))
         .await
@@ -183,13 +210,14 @@ pub struct DiagnoseResponse {
 pub async fn diagnose_post(
     State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<DiagnoseRequest>,
+    Json(mut req): Json<DiagnoseRequest>,
 ) -> Result<Json<DiagnoseResponse>, (StatusCode, String)> {
     let started = Instant::now();
     let layer = require_layer(layer)?;
     if req.error.trim().is_empty() {
         return Err(bad_req("error text cannot be empty"));
     }
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
     let semantic_terms = mgr.semantic_expansion_terms(&req.error, 8).await;
 
     let ops = Arc::clone(&layer.ops);
@@ -305,9 +333,10 @@ fn default_cache_ttl() -> i64 {
 
 pub async fn cache_get_post(
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<CacheGetRequest>,
+    Json(mut req): Json<CacheGetRequest>,
 ) -> Result<Json<CacheGetResponse>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    req.repo = normalize_repo_str(&layer.code, req.repo);
     let ops = Arc::clone(&layer.ops);
     let entry = tokio::task::spawn_blocking(move || {
         ops.cache()
@@ -324,9 +353,10 @@ pub async fn cache_get_post(
 
 pub async fn cache_put_post(
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<CachePutRequest>,
+    Json(mut req): Json<CachePutRequest>,
 ) -> Result<Json<ToolCacheEntry>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    req.repo = normalize_repo_str(&layer.code, req.repo);
     let ops = Arc::clone(&layer.ops);
     let entry = tokio::task::spawn_blocking(move || {
         ops.cache().put(
@@ -423,7 +453,7 @@ pub async fn preflight_post(
     State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
     hybrid: Option<Extension<Hybrid>>,
-    Json(req): Json<PreflightRequest>,
+    Json(mut req): Json<PreflightRequest>,
 ) -> Result<Json<PreflightResponse>, (StatusCode, String)> {
     let started = Instant::now();
     let layer = require_layer(layer)?;
@@ -431,6 +461,7 @@ pub async fn preflight_post(
     if task.is_empty() {
         return Err(bad_req("task cannot be empty"));
     }
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
     let budget_tokens = req.token_budget.clamp(300, 8_000);
     let verbose = req.verbose;
 
@@ -1323,10 +1354,11 @@ pub struct SessionSearchResponse {
 pub async fn sessions_search_post(
     State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
-    Json(req): Json<SessionSearchRequest>,
+    Json(mut req): Json<SessionSearchRequest>,
 ) -> Result<Json<SessionSearchResponse>, (StatusCode, String)> {
     let started = Instant::now();
     let layer = require_layer(layer)?;
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
     let semantic_terms = if req.query.trim().is_empty() {
         Vec::new()
     } else {
@@ -1339,6 +1371,37 @@ pub async fn sessions_search_post(
         .map_err(internal_err)?;
     Ok(Json(SessionSearchResponse {
         hits,
+        took_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionHit>,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_days: Option<u64>,
+    pub took_ms: f64,
+}
+
+pub async fn sessions_list_post(
+    layer: Option<Extension<OpsLayer>>,
+    Json(mut req): Json<SessionListRequest>,
+) -> Result<Json<SessionListResponse>, (StatusCode, String)> {
+    let started = Instant::now();
+    let layer = require_layer(layer)?;
+    req.repo = normalize_repo_opt(&layer.code, req.repo);
+    let recent_days = req.recent_days;
+    let sessions_store = Arc::clone(&layer.sessions);
+    let sessions = tokio::task::spawn_blocking(move || sessions_store.list_recent(&req))
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map_err(internal_err)?;
+    let count = sessions.len();
+    Ok(Json(SessionListResponse {
+        sessions,
+        count,
+        recent_days,
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))
 }

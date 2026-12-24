@@ -674,8 +674,12 @@ impl ServerHandler for MementoMcp {
 
 fn format_compact_code_search(val: &Value) -> String {
     let mut out = String::new();
+    let mut warned_low_conf = false;
     if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
         for w in warnings.iter().filter_map(Value::as_str) {
+            if w.to_lowercase().contains("baixa confiança") {
+                warned_low_conf = true;
+            }
             out.push_str(&format!("> Aviso: {w}\n"));
         }
     }
@@ -692,6 +696,30 @@ fn format_compact_code_search(val: &Value) -> String {
         out.push_str(notice);
         return out;
     }
+    if val
+        .get("low_confidence")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && !warned_low_conf
+    {
+        let notice = val
+            .get("notice")
+            .and_then(Value::as_str)
+            .unwrap_or("baixa confiança: exibindo os melhores candidatos encontrados");
+        out.push_str(&format!("> Aviso: {notice}\n"));
+    }
+
+    // Invert `norm = raw / (raw + 0.55)` so relative cutoffs reflect true pre-normalization score ratios.
+    let unnorm = |norm: f64| -> f64 {
+        let clamped = norm.clamp(0.0, 0.99);
+        clamped / (1.0 - clamped).max(0.01)
+    };
+    let top1_raw = hits
+        .first()
+        .and_then(|h| h["score"].as_f64())
+        .map(unnorm)
+        .unwrap_or(1.0)
+        .max(1e-6);
 
     // Group hits by file_path (preserving first-seen order) so multiple functions from the same
     // file share a single file header and save tokens.
@@ -717,22 +745,28 @@ fn format_compact_code_search(val: &Value) -> String {
             let qn = h["qualified_name"].as_str().unwrap_or("");
             let kind = h["kind"].as_str().unwrap_or("");
             let lang = h["lang"].as_str().unwrap_or("");
+            let sc_raw = unnorm(h["score"].as_f64().unwrap_or(0.0));
+            let show_snip = idx < 3 || sc_raw >= top1_raw * 0.82;
             out.push_str(&format!("{}. {path}:L{l1}-L{l2} `{qn}` ({kind})", idx + 1));
-            if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
-                let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
-                if !ts.is_empty() {
-                    out.push_str(&format!(" | tests: {}", ts.join(", ")));
+            if show_snip {
+                if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
+                    let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
+                    if !ts.is_empty() {
+                        out.push_str(&format!(" | tests: {}", ts.join(", ")));
+                    }
                 }
             }
             out.push('\n');
-            if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
-                out.push_str(&format!("```{lang}\n{snip}\n```\n"));
-            } else if let Some(sig) = h
-                .get("signature")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                out.push_str(&format!("  sig: {sig}\n"));
+            if show_snip {
+                if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
+                    out.push_str(&format!("```{lang}\n{snip}\n```\n"));
+                } else if let Some(sig) = h
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("  sig: {sig}\n"));
+                }
             }
             if let Some(others) = h.get("other_symbols").and_then(Value::as_array) {
                 let os: Vec<&str> = others.iter().filter_map(Value::as_str).collect();
@@ -743,28 +777,42 @@ fn format_compact_code_search(val: &Value) -> String {
         } else {
             out.push_str(&format!("### {path}\n"));
             let mut file_others: Vec<&str> = Vec::new();
+            let file_best_raw = entries
+                .first()
+                .and_then(|(_, h)| h["score"].as_f64())
+                .map(unnorm)
+                .unwrap_or(top1_raw)
+                .max(1e-6);
             for &(idx, h) in entries {
                 let l1 = h["line_start"].as_u64().unwrap_or(0);
                 let l2 = h["line_end"].as_u64().unwrap_or(0);
                 let qn = h["qualified_name"].as_str().unwrap_or("");
                 let kind = h["kind"].as_str().unwrap_or("");
                 let lang = h["lang"].as_str().unwrap_or("");
+                let sc_raw = unnorm(h["score"].as_f64().unwrap_or(0.0));
+                let show_snip =
+                    idx < 3 || sc_raw >= file_best_raw * 0.80 || sc_raw >= top1_raw * 0.82;
                 out.push_str(&format!("{}. L{l1}-L{l2} `{qn}` ({kind})", idx + 1));
-                if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
-                    let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
-                    if !ts.is_empty() {
-                        out.push_str(&format!(" | tests: {}", ts.join(", ")));
+                if show_snip {
+                    if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
+                        let ts: Vec<&str> =
+                            tests.iter().take(2).filter_map(Value::as_str).collect();
+                        if !ts.is_empty() {
+                            out.push_str(&format!(" | tests: {}", ts.join(", ")));
+                        }
                     }
                 }
                 out.push('\n');
-                if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
-                    out.push_str(&format!("```{lang}\n{snip}\n```\n"));
-                } else if let Some(sig) = h
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    out.push_str(&format!("  sig: {sig}\n"));
+                if show_snip {
+                    if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
+                        out.push_str(&format!("```{lang}\n{snip}\n```\n"));
+                    } else if let Some(sig) = h
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push_str(&format!("  sig: {sig}\n"));
+                    }
                 }
                 if let Some(others) = h.get("other_symbols").and_then(Value::as_array) {
                     for s in others.iter().filter_map(Value::as_str) {

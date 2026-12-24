@@ -43,10 +43,10 @@ const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
 const RANK1_SNIPPET_LINES: usize = 40;
 const RANK2_SNIPPET_LINES: usize = 40;
 const RANK3_SNIPPET_LINES: usize = 40;
-const RANK_LONG_FN_LINES: [usize; 3] = [10, 6, 5];
-const RANK_LONG_FN_CHARS: [usize; 3] = [680, 420, 340];
-const TAIL_SNIPPET_LINES: usize = 4;
-const TAIL_SNIPPET_CHARS: usize = 280;
+const RANK_LONG_FN_LINES: [usize; 3] = [12, 6, 5];
+const RANK_LONG_FN_CHARS: [usize; 3] = [900, 480, 400];
+const TAIL_SNIPPET_LINES: usize = 3;
+const TAIL_SNIPPET_CHARS: usize = 520;
 const MAX_SNIPPET_LINE_WIDTH: usize = 160;
 const AUTO_REFRESH_BUDGET_MS: u64 = 1_800;
 
@@ -888,6 +888,14 @@ impl CodeStore {
         Ok(out_stats)
     }
 
+    /// Resolve either a repository name (case-insensitive) OR an absolute path / subdirectory
+    /// belonging to an indexed repository back to its canonical repository name.
+    pub fn resolve_repo_name(&self, repo_or_path: &str) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        let key = resolve_repo_key(&guard.repos, repo_or_path)?;
+        guard.repos.get(&key).map(|m| m.repo.clone())
+    }
+
     /// P0-3: Before answering a search/graph query, inspect `(mtime, size)` of indexed repo(s),
     /// immediately remove deleted files, and incrementally re-index changed/added files within
     /// `budget`. If more files changed than fit inside `budget`, return `"índice desatualizado: N arquivos"`.
@@ -897,10 +905,7 @@ impl CodeStore {
         budget: Duration,
     ) -> Result<Vec<String>> {
         let started = Instant::now();
-        let wanted = repo_filter
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
+        let wanted_raw = repo_filter.map(str::trim).filter(|s| !s.is_empty());
 
         type RefreshTarget = (
             String,
@@ -923,6 +928,9 @@ impl CodeStore {
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+            let wanted = wanted_raw.map(|raw| {
+                resolve_repo_key(&guard.repos, raw).unwrap_or_else(|| raw.to_lowercase())
+            });
             guard
                 .repos
                 .iter()
@@ -1331,7 +1339,7 @@ impl CodeStore {
         let repo_ci_filter = repo
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
+            .map(|raw| resolve_repo_key(&guard.repos, raw).unwrap_or_else(|| raw.to_lowercase()));
         let kind_ci_filter = kind
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2210,10 +2218,16 @@ impl CodeStore {
                 && (best.exact_ident_match || best.exact_symbol_name_match || best_cov_any >= 0.22)
         };
         let raw_word_count = query.split_whitespace().count();
-        let is_identifier_only_query = !analyzed.groups.is_empty()
-            && (raw_word_count <= 2 || analyzed.groups.len() <= 2)
-            && analyzed.groups.iter().all(|g| g.is_identifier)
-            && !wants_behavior;
+        let trimmed_q = query.trim();
+        let single_code_token = raw_word_count == 1
+            && (trimmed_q.contains('_')
+                || trimmed_q.contains("::")
+                || trimmed_q.chars().any(|c| c.is_ascii_uppercase()));
+        let is_identifier_only_query = single_code_token
+            || (!analyzed.groups.is_empty()
+                && (raw_word_count <= 2 || analyzed.groups.len() <= 2)
+                && analyzed.groups.iter().all(|g| g.is_identifier)
+                && !wants_behavior);
         let min_dense_sim = self.embedder.min_dense_sim();
         let best_dense_sim = top_dense_sim.max(top_dense_en_sim);
         let best_dense_margin = dense_margin.max(dense_en_margin);
@@ -2222,16 +2236,28 @@ impl CodeStore {
             && best_dense_sim >= min_dense_sim
             && ((dense_top.len() < 2 && dense_en_top.len() < 2) || best_dense_margin >= 0.014);
 
+        let mut low_confidence_fallback = false;
         if !lex_ok && !dense_ok && !opts.vectors_only {
-            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
-            return Ok(CodeSearchOutcome {
-                hits: Vec::new(),
-                warnings,
-                low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
-                translated_query,
-                timings: opts.include_timings.then_some(timings),
-            });
+            let has_any_signal = !is_identifier_only_query
+                && (best.matched_count > 0
+                    || best.en_matched_count > 0
+                    || (dense_active && best_dense_sim >= min_dense_sim));
+            if !has_any_signal {
+                timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+                return Ok(CodeSearchOutcome {
+                    hits: Vec::new(),
+                    warnings,
+                    low_confidence: true,
+                    notice: Some("nada confiável encontrado".to_owned()),
+                    translated_query,
+                    timings: opts.include_timings.then_some(timings),
+                });
+            }
+            low_confidence_fallback = true;
+            warnings.push(
+                "baixa confiança: busca principal sem correspondência forte; exibindo melhores candidatos"
+                    .to_owned(),
+            );
         }
 
         // Gather combined IDF-squared grouped query terms (original + translated EN) for snippet
@@ -2467,34 +2493,147 @@ impl CodeStore {
             timings.rerank_ms = t_rerank.elapsed().as_secs_f64() * 1000.0;
         }
 
-        // P0-1 Function-first selection:
-        // - Order strictly by function score, NOT one-per-file.
-        // - In the top-6 snippet window, allow up to 3 non-overlapping functions from the same file
-        //   (grouped under one file header by renderers to save tokens) and skip overlapping
-        //   container/child spans so two snippet slots are never wasted on the same lines.
-        // - When `limit > 6` (e.g. `--limit 50`), do NOT apply any per-file cap or `rel_cutoff`
-        //   before completing `limit`, so relevant sibling functions are never discarded.
-        // - For any file in the top-6 window that has additional relevant candidate functions,
-        //   record compact `"symbol (Lstart-Lend)"` entries in `other_symbols` on that file's
-        //   first hit.
+        // Item 2 + Item 5 + P0-1 balanced selection:
+        // - Top-3 slots preserve 3 DISTINCT files (1 best function per file) so noisy siblings
+        //   from one file never evict files #2 and #3 out of the Top-3 (restores 0.4.1 Top-3 file
+        //   diversity while keeping callee & cross-language promotion intact).
+        // - If fewer than 3 distinct files match, close same-file siblings fill the remaining
+        //   Top-3 slots immediately (up to 3 per file).
+        // - Slots #4..#6 rank strictly by function score across remaining distinct files AND
+        //   non-overlapping close-scoring same-file siblings (up to 3 total per file in top-6,
+        //   grouped under one file header in renderers to save tokens).
+        // - Any remaining non-overlapping relevant siblings in top-6 files are listed concisely
+        //   in `other_symbols` (`name (Lstart-Lend)`).
+        // - When `limit > 6` (e.g. `--limit 50`), NO per-file cap and NO `rel_cutoff` are applied
+        //   before completing `limit`.
         let top_window = limit.min(6);
+        let top3_window = limit.min(3);
         let max_final = cands[0].final_score.max(1e-6);
         let top6_rel_cutoff = if did_rerank { 0.08 } else { 0.24 };
 
         let mut selected: Vec<Candidate> = Vec::with_capacity(limit);
-        let mut deferred: Vec<Candidate> = Vec::new();
-        let mut tail_pool: Vec<Candidate> = Vec::new();
+        let mut same_file_siblings: Vec<Candidate> = Vec::new();
+        let mut overlapping_deferred: Vec<Candidate> = Vec::new();
+        let mut other_file_pool: Vec<Candidate> = Vec::new();
         let mut file_counts: HashMap<(String, String), usize> = HashMap::new();
         let mut file_spans: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
+        let mut file_primary_score: HashMap<(String, String), f64> = HashMap::new();
 
+        // Pass 1: select up to `top3_window` distinct files (1 best function per file).
         for c in cands {
-            if selected.len() < top_window {
-                if limit <= 6
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            if selected.len() < top3_window {
+                if !low_confidence_fallback
+                    && limit <= 6
                     && !selected.is_empty()
                     && c.final_score < max_final * top6_rel_cutoff
                     && !c.exact_ident_match
                 {
-                    deferred.push(c);
+                    if file_primary_score.contains_key(&fk) {
+                        let spans = file_spans.entry(fk).or_default();
+                        if spans
+                            .iter()
+                            .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s)
+                        {
+                            overlapping_deferred.push(c);
+                        } else {
+                            same_file_siblings.push(c);
+                        }
+                    } else {
+                        other_file_pool.push(c);
+                    }
+                    continue;
+                }
+                if file_primary_score.contains_key(&fk) {
+                    let spans = file_spans.entry(fk).or_default();
+                    if spans
+                        .iter()
+                        .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s)
+                    {
+                        overlapping_deferred.push(c);
+                    } else {
+                        same_file_siblings.push(c);
+                    }
+                    continue;
+                }
+                file_primary_score.insert(fk.clone(), c.final_score);
+                file_spans
+                    .entry(fk.clone())
+                    .or_default()
+                    .push((c.rec.line_start, c.rec.line_end));
+                *file_counts.entry(fk).or_default() += 1;
+                selected.push(c);
+            } else if file_primary_score.contains_key(&fk) {
+                let spans = file_spans.entry(fk).or_default();
+                if spans
+                    .iter()
+                    .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s)
+                {
+                    overlapping_deferred.push(c);
+                } else {
+                    same_file_siblings.push(c);
+                }
+            } else {
+                other_file_pool.push(c);
+            }
+        }
+
+        // If fewer than `top3_window` distinct files matched (e.g. single-file repo/query),
+        // promote non-overlapping same-file siblings into the remaining Top-3 slots immediately.
+        let mut leftover_siblings: Vec<Candidate> = Vec::new();
+        for c in same_file_siblings {
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            let spans = file_spans.entry(fk.clone()).or_default();
+            let overlaps = spans
+                .iter()
+                .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s);
+            let cnt = file_counts.get(&fk).copied().unwrap_or(0);
+            if selected.len() < top3_window && !overlaps && cnt < 3 {
+                spans.push((c.rec.line_start, c.rec.line_end));
+                *file_counts.entry(fk).or_default() += 1;
+                selected.push(c);
+            } else if overlaps {
+                overlapping_deferred.push(c);
+            } else {
+                leftover_siblings.push(c);
+            }
+        }
+
+        // Pass 2: fill slots #4..#6 (`top_window`) strictly by function score across remaining
+        // distinct files AND close-scoring same-file siblings (up to 3 functions total per file).
+        let mut slot46_pool: Vec<Candidate> =
+            Vec::with_capacity(other_file_pool.len() + leftover_siblings.len());
+        slot46_pool.extend(other_file_pool);
+        slot46_pool.extend(leftover_siblings);
+        slot46_pool.sort_by(|a, b| {
+            let boost_of = |cand: &Candidate| {
+                let fk = (cand.rec.repo.to_lowercase(), cand.rec.file_path.clone());
+                if let Some(&prim) = file_primary_score.get(&fk) {
+                    if cand.final_score >= prim * 0.78 {
+                        cand.final_score * 1.03
+                    } else {
+                        cand.final_score
+                    }
+                } else {
+                    cand.final_score
+                }
+            };
+            boost_of(b)
+                .total_cmp(&boost_of(a))
+                .then_with(|| a.rec.file_path.cmp(&b.rec.file_path))
+                .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
+        });
+
+        let mut tail_pool: Vec<Candidate> = Vec::new();
+        for c in slot46_pool {
+            if selected.len() < top_window {
+                if !low_confidence_fallback
+                    && limit <= 6
+                    && !selected.is_empty()
+                    && c.final_score < max_final * top6_rel_cutoff
+                    && !c.exact_ident_match
+                {
+                    tail_pool.push(c);
                     continue;
                 }
                 let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
@@ -2502,9 +2641,9 @@ impl CodeStore {
                 let overlaps = spans
                     .iter()
                     .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s);
-                let count = file_counts.get(&fk).copied().unwrap_or(0);
-                if overlaps || count >= 3 {
-                    deferred.push(c);
+                let cnt = file_counts.get(&fk).copied().unwrap_or(0);
+                if overlaps || cnt >= 3 {
+                    tail_pool.push(c);
                     continue;
                 }
                 spans.push((c.rec.line_start, c.rec.line_end));
@@ -2514,6 +2653,7 @@ impl CodeStore {
                 tail_pool.push(c);
             }
         }
+        let deferred = overlapping_deferred;
 
         // P0-3b: If hit #1 or #2 directly calls a distinctive cross-file symbol (`df <= 3`, e.g.
         // `PairingInvitation` calling `HostAddress`) that landed in `selected[3..]` or
@@ -2632,6 +2772,32 @@ impl CodeStore {
                     }
                     promoted_callee = true;
                 }
+            }
+        }
+
+        // Promote a constant from hit #1's file into slot 3 ONLY when the query explicitly asks
+        // for a constant/limit/TTL (preserves DEFAULT_TTL_SECONDS + ResponseCache::put).
+        if !promoted_callee && wants_const && selected.len() >= 3 {
+            let top0_fk = (
+                selected[0].rec.repo.to_lowercase(),
+                selected[0].rec.file_path.clone(),
+            );
+            let rank3_score = selected[2].final_score;
+            if let Some(sel_idx) = selected
+                .iter()
+                .enumerate()
+                .skip(3)
+                .find(|(_, c)| {
+                    c.rec.repo.to_lowercase() == top0_fk.0
+                        && c.rec.file_path == top0_fk.1
+                        && c.rec.kind == "const"
+                        && c.final_score >= rank3_score * 0.90
+                })
+                .map(|(i, _)| i)
+            {
+                let promoted = selected.remove(sel_idx);
+                selected.insert(2, promoted);
+                promoted_callee = true;
             }
         }
 
@@ -2806,31 +2972,67 @@ impl CodeStore {
 
         let t_snip = Instant::now();
         let mut hits = Vec::with_capacity(prepared.len());
-        let mut remaining_snip_budget: usize = 1_650;
+        let mut remaining_snip_budget: usize = 1_600;
+        let top1_score = prepared
+            .first()
+            .map(|p| p.0.final_score)
+            .unwrap_or(1.0)
+            .max(1e-6);
         let total_hits = prepared.len();
         for (rank, (c, repo_root, callers, related_tests)) in prepared.into_iter().enumerate() {
             let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
             let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
+            let rel_to_top1 = c.final_score / top1_score;
+            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+            let is_close_sibling = rank >= 3
+                && file_primary_score
+                    .get(&fk)
+                    .is_some_and(|&prim| c.final_score >= prim * 0.80);
 
-            // P1-3 dynamic budget:
-            // - Top 3: ANY function <= 40 lines is ALWAYS shown COMPLETE (no middle skipping).
-            // - Larger (> 40 lines) functions & ranks #4-#6 adapt to remaining_snip_budget so
-            //   total response size stays compact while keeping lines <= 160 chars intact.
-            let (max_lines, max_chars, tail_mode) = if rank < 3 {
+            // Item 3 + P1-3 score-proportional snippet budget:
+            // - #1 (and truly close contenders at #2/#3): functions <= 40 lines stay 100% COMPLETE.
+            // - Weaker hits show progressively fewer focused lines (centered on answering lines)
+            //   so total response size stays <= 0.4.1 while never truncating lines <= 160 chars.
+            let (max_lines, max_chars, tail_mode) = if rank == 0 {
                 if span_lines <= 40 {
-                    match rank {
-                        0 => (RANK1_SNIPPET_LINES, 3_600, false),
-                        1 => (RANK2_SNIPPET_LINES, 3_000, false),
-                        _ => (RANK3_SNIPPET_LINES, 2_600, false),
-                    }
+                    (RANK1_SNIPPET_LINES, 3_600, false)
                 } else {
-                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(220));
-                    (RANK_LONG_FN_LINES[rank], cap, false)
+                    (RANK_LONG_FN_LINES[0], RANK_LONG_FN_CHARS[0], false)
                 }
-            } else {
+            } else if rank == 1 {
+                if rel_to_top1 >= 0.80 {
+                    if span_lines <= 40 {
+                        (RANK2_SNIPPET_LINES, 2_400, false)
+                    } else {
+                        let cap = RANK_LONG_FN_CHARS[1].min(remaining_snip_budget.max(360));
+                        (RANK_LONG_FN_LINES[1], cap, false)
+                    }
+                } else if rel_to_top1 >= 0.65 {
+                    (8, 600, true)
+                } else {
+                    (4, 380, true)
+                }
+            } else if rank == 2 {
+                if rel_to_top1 >= 0.85 {
+                    if span_lines <= 40 {
+                        (RANK3_SNIPPET_LINES, 1_800, false)
+                    } else {
+                        let cap = RANK_LONG_FN_CHARS[2].min(remaining_snip_budget.max(360));
+                        (RANK_LONG_FN_LINES[2], cap, false)
+                    }
+                } else if rel_to_top1 >= 0.68 {
+                    (6, 480, true)
+                } else {
+                    (3, 380, true)
+                }
+            } else if is_close_sibling {
+                (5, 520, true)
+            } else if rel_to_top1 >= 0.80 {
                 let tail_slots = total_hits.saturating_sub(rank).max(1);
-                let per_slot = (remaining_snip_budget / tail_slots).clamp(260, TAIL_SNIPPET_CHARS);
+                let per_slot = (remaining_snip_budget / tail_slots).clamp(360, TAIL_SNIPPET_CHARS);
                 (TAIL_SNIPPET_LINES, per_slot, true)
+            } else {
+                (2, 360, true)
             };
 
             let (snippet, signature, doc) = if rank < effective_snippet_k {
@@ -2894,8 +3096,9 @@ impl CodeStore {
         Ok(CodeSearchOutcome {
             hits,
             warnings,
-            low_confidence: false,
-            notice: None,
+            low_confidence: low_confidence_fallback,
+            notice: low_confidence_fallback
+                .then(|| "baixa confiança: exibindo os melhores candidatos encontrados".to_owned()),
             translated_query,
             timings: opts.include_timings.then_some(timings),
         })
@@ -2920,7 +3123,7 @@ impl CodeStore {
         let repo_filter = repo
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_lowercase);
+            .map(|raw| resolve_repo_key(&guard.repos, raw).unwrap_or_else(|| raw.to_lowercase()));
 
         let definitions = query_exact_field(
             &searcher,
@@ -3121,7 +3324,9 @@ fn read_masked_snippet(
             selected_lines.extend(start0..=head_end);
         }
 
-        let remaining = max_lines.saturating_sub(selected_lines.len()).max(3);
+        let remaining = max_lines
+            .saturating_sub(selected_lines.len())
+            .max(max_lines.min(2));
         let body_start = if tail_mode || sig_end >= end0 {
             start0
         } else {
@@ -3288,11 +3493,69 @@ fn read_masked_snippet(
     Some(redacted.trim_end().to_owned())
 }
 
+fn normalize_path_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn resolve_repo_key(repos: &HashMap<String, RepoMeta>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if repos.contains_key(&lower) {
+        return Some(lower);
+    }
+    let norm = normalize_path_str(trimmed);
+    let cand_path = Path::new(&norm);
+    let cand_canon = fs::canonicalize(cand_path).ok();
+
+    let mut best_sub: Option<(usize, String)> = None;
+    for (key, meta) in repos {
+        let root_norm = normalize_path_str(&meta.root);
+        let root_path = Path::new(&root_norm);
+        if norm == root_norm {
+            return Some(key.clone());
+        }
+        if let Some(ref cc) = cand_canon {
+            if let Ok(rc) = fs::canonicalize(root_path) {
+                if cc == &rc {
+                    return Some(key.clone());
+                }
+                if cc.starts_with(&rc) {
+                    let len = rc.as_os_str().len();
+                    if best_sub.as_ref().is_none_or(|(bl, _)| len > *bl) {
+                        best_sub = Some((len, key.clone()));
+                    }
+                    continue;
+                }
+            }
+        }
+        if cand_path.starts_with(root_path) {
+            let len = root_norm.len();
+            if best_sub.as_ref().is_none_or(|(bl, _)| len > *bl) {
+                best_sub = Some((len, key.clone()));
+            }
+        }
+    }
+    best_sub.map(|(_, k)| k)
+}
+
 fn collect_repo_warnings(repos: &HashMap<String, RepoMeta>, repo: Option<&str>) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(wanted) = repo.map(str::trim).filter(|s| !s.is_empty()) {
-        let key = wanted.to_lowercase();
-        let Some(meta) = repos.get(&key) else {
+        let resolved = resolve_repo_key(repos, wanted);
+        let Some(meta) = resolved.as_deref().and_then(|k| repos.get(k)) else {
             warnings.push(format!(
                 "repo '{wanted}' não indexado (rode memento code index <caminho>)"
             ));
@@ -5891,6 +6154,279 @@ pub fn scrub_outbound_secrets(payload: &str) -> String {
             exact_ui_q.iter().take(3).any(|h| h.file_path == "src/l10n.rs"),
             "exact UI phrase search must still find src/l10n.rs via dedicated string_literals BM25 field, got {:?}",
             exact_ui_q.iter().map(|h| (&h.file_path, &h.symbol, h.score)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_item1_repo_accepts_absolute_path_and_subdir() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/cache.rs"),
+            "pub fn compute_ttl_budget(secs: u64) -> u64 { secs.min(3600) }\n",
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("myrepo"), repo_dir.path())?;
+
+        let abs_root = repo_dir.path().canonicalize()?.display().to_string();
+        let abs_trailing = format!("{abs_root}/");
+        let abs_sub = repo_dir
+            .path()
+            .join("src")
+            .canonicalize()?
+            .display()
+            .to_string();
+
+        for repo_arg in [
+            "myrepo",
+            abs_root.as_str(),
+            abs_trailing.as_str(),
+            abs_sub.as_str(),
+        ] {
+            assert_eq!(
+                store.resolve_repo_name(repo_arg).as_deref(),
+                Some("myrepo"),
+                "resolve_repo_name({repo_arg:?}) must resolve to `myrepo`"
+            );
+            let out =
+                store.search_rich("compute_ttl_budget", Some(repo_arg), None, false, &[], 5, 3)?;
+            assert!(
+                out.warnings.is_empty(),
+                "searching with repo={repo_arg:?} must not emit 'não indexado' warning, got {:?}",
+                out.warnings
+            );
+            assert_eq!(
+                out.hits.first().map(|h| h.symbol.as_str()),
+                Some("compute_ttl_budget"),
+                "searching with repo={repo_arg:?} must return hit"
+            );
+            let g = store.graph("compute_ttl_budget", Some(repo_arg))?;
+            assert!(
+                !g.definitions.is_empty(),
+                "graph with repo={repo_arg:?} must resolve definitions"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_item2_and_item5_top3_keeps_distinct_files_and_surfaces_close_same_file_siblings(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        // File A has 3 high-scoring functions (would fill all 3 slots of top-3 without distinct-file protection!)
+        fs::write(
+            repo_dir.path().join("src/minimax_config.rs"),
+            r#"
+/// Apply minimax api host url provider configuration.
+pub fn apply_minimax_provider_config(url: &str) -> String {
+    format!("https://{url}")
+}
+
+/// Apply minimax api host url fallback configuration.
+pub fn apply_minimax_fallback_config(url: &str) -> String {
+    format!("https://{url}/v1")
+}
+
+/// Apply minimax api host url default configuration.
+pub fn apply_minimax_default_config(url: &str) -> String {
+    format!("https://{url}/default")
+}
+"#,
+        )?;
+        // File B & File C are distinct files that MUST stay inside Top-3!
+        fs::write(
+            repo_dir.path().join("src/minimax_vlm.rs"),
+            r#"
+/// Normalize minimax api host url with https prefix.
+pub fn coerce_api_host(raw: &str) -> String {
+    if raw.starts_with("https://") { raw.to_owned() } else { format!("https://{raw}") }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("src/minimax_client.rs"),
+            r#"
+/// Create minimax api host url client.
+pub fn build_minimax_client(url: &str) -> String {
+    url.trim().to_owned()
+}
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out6 =
+            store.search_rich("minimax api host url", Some("demo"), None, false, &[], 6, 6)?;
+        let top3_files: HashSet<&str> = out6
+            .hits
+            .iter()
+            .take(3)
+            .map(|h| h.file_path.as_str())
+            .collect();
+        assert_eq!(
+            top3_files.len(),
+            3,
+            "Item 2: top-3 must preserve 3 distinct files instead of letting one file's siblings evict files #2/#3, got {:?}",
+            out6.hits
+                .iter()
+                .take(3)
+                .map(|h| (&h.file_path, &h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+        // Item 5: close-scoring sibling from src/minimax_config.rs must STILL appear in top-6 with snippet!
+        let config_hits_top6: Vec<&CodeHit> = out6
+            .hits
+            .iter()
+            .filter(|h| h.file_path == "src/minimax_config.rs")
+            .collect();
+        assert!(
+            config_hits_top6.len() >= 2,
+            "Item 5: close-scoring sibling in src/minimax_config.rs must appear in top-6, got {:?}",
+            out6.hits
+                .iter()
+                .map(|h| (&h.file_path, &h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            config_hits_top6[1]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            "Item 5: close-scoring sibling must carry snippet"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_item3_weaker_hits_get_fewer_lines_while_top_hit_stays_complete() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        // #1: strong 22-line match (must stay 100% complete)
+        let mut strong = String::from(
+            "/// Exact ledger allocation quorum verification.\npub fn verify_ledger_allocation_quorum(id: &str) -> bool {\n",
+        );
+        for i in 1..=18 {
+            strong.push_str(&format!("    let quorum_step_{i} = id.len() + {i};\n"));
+        }
+        strong.push_str(
+            "    let answer_final_quorum = quorum_step_18 > 0;\n    answer_final_quorum\n}\n",
+        );
+        fs::write(repo_dir.path().join("src/quorum.rs"), strong)?;
+
+        // #2..#6: much weaker 30-line files sharing only one generic word ("ledger")
+        for idx in 1..=5 {
+            let mut weak = format!("pub fn helper_ledger_format_{idx}(x: usize) -> usize {{\n");
+            for i in 1..=26 {
+                weak.push_str(&format!("    let line_{i} = x + {i};\n"));
+            }
+            weak.push_str("    line_26\n}\n");
+            fs::write(repo_dir.path().join(format!("src/weak_{idx}.rs")), weak)?;
+        }
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out = store.search_rich(
+            "how does verify ledger allocation quorum check final quorum",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            6,
+        )?;
+        assert!(!out.hits.is_empty());
+        let top1 = out.hits[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            top1.contains("answer_final_quorum") && !top1.contains("..."),
+            "top #1 (22 lines <= 40) must remain complete:\n{top1}"
+        );
+        // Weak hits (#3..#6) must be tightly bounded (<= 4 lines each) so response stays lean
+        for (idx, h) in out.hits.iter().enumerate().skip(2) {
+            if let Some(snip) = h.snippet.as_deref() {
+                let code_lines = snip
+                    .lines()
+                    .filter(|l| !l.trim().is_empty() && l.trim() != "...")
+                    .count();
+                assert!(
+                    code_lines <= 4,
+                    "weak hit #{} ({}) should show <= 4 lines, got {code_lines}:\n{snip}",
+                    idx + 1,
+                    h.file_path
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_item4_long_query_low_confidence_returns_best_candidates_with_warning_not_empty(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/socket_guard.rs"),
+            "pub fn cleanup_stale_socket(path: &str) -> bool {\n    !path.is_empty()\n}\n",
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // Long 12-word English query where only ONE word ("socket") matches -> lex_ok is false,
+        // dense is disabled -> previously returned hits=[]! Must return best candidate + low_confidence warning!
+        let out = store.search_rich(
+            "when background daemon starts up and discovers leftover ipc socket from previous crash",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            3,
+        )?;
+        assert!(
+            !out.hits.is_empty(),
+            "Item 4: low-confidence fallback must return best candidates instead of empty hits"
+        );
+        assert!(
+            out.low_confidence,
+            "Item 4: fallback must set low_confidence=true"
+        );
+        assert!(
+            out.notice
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains("baixa confiança")),
+            "Item 4: fallback must emit low-confidence notice, got {:?}",
+            out.notice
         );
         Ok(())
     }

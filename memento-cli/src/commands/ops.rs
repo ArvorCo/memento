@@ -258,6 +258,27 @@ pub enum SessionsSubcommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// List recent agent & bot sessions (newest first, with archived/working status)
+    List {
+        /// Only include sessions active within the last N days
+        #[arg(long)]
+        recent: Option<u64>,
+        /// Filter by repository name or absolute path
+        #[arg(long)]
+        repo: Option<String>,
+        /// Filter by agent runtime (hermes, t3, aginus, entire, claude, codex, droid, pi, openclaw)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Exclude archived sessions
+        #[arg(long, default_value_t = false)]
+        hide_archived: bool,
+        /// Max sessions to return
+        #[arg(short, long, default_value_t = 50)]
+        limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
     /// Show indexed agent & bot session statistics
     Stats {
         /// Emit raw daemon JSON
@@ -1038,14 +1059,22 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                     .as_str()
                     .and_then(|s| s.get(..10))
                     .unwrap_or("");
+                let mut badges = String::new();
+                if hit["working"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [working]");
+                }
+                if hit["archived"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [archived]");
+                }
                 println!(
-                    "  {}. [{}|{}] {} ({}){} score={:.2}",
+                    "  {}. [{}|{}] {} ({}){}{} score={:.2}",
                     idx + 1,
                     hit["agent"].as_str().unwrap_or(""),
                     hit["repo"].as_str().unwrap_or(""),
                     hit["title"].as_str().unwrap_or(""),
                     date,
                     cp,
+                    badges,
                     hit["score"].as_f64().unwrap_or(0.0),
                 );
                 println!("     {}", hit["summary"].as_str().unwrap_or(""));
@@ -1053,6 +1082,54 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                     let list: Vec<&str> = files.iter().take(5).filter_map(Value::as_str).collect();
                     println!("     files: {}", list.join(", "));
                 }
+            }
+            Ok(())
+        }
+        SessionsSubcommand::List {
+            recent,
+            repo,
+            agent,
+            hide_archived,
+            limit,
+            json: as_json,
+        } => {
+            let payload = json!({
+                "recent_days": recent,
+                "repo": repo,
+                "agent": agent,
+                "include_archived": !hide_archived,
+                "limit": limit,
+            });
+            let raw = client::post("/sessions/list", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            let took = val["took_ms"].as_f64().unwrap_or(0.0);
+            let sessions = val["sessions"].as_array().cloned().unwrap_or_default();
+            println!("Recent Sessions ({}, {:.2} ms):", sessions.len(), took);
+            for (idx, s) in sessions.iter().enumerate() {
+                let date = s["timestamp_iso"]
+                    .as_str()
+                    .and_then(|d| d.get(..16))
+                    .unwrap_or("");
+                let mut badges = String::new();
+                if s["working"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [working]");
+                }
+                if s["archived"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [archived]");
+                }
+                println!(
+                    "  {}. [{}|{}] {} ({}){}",
+                    idx + 1,
+                    s["agent"].as_str().unwrap_or(""),
+                    s["repo"].as_str().unwrap_or(""),
+                    s["title"].as_str().unwrap_or(""),
+                    date,
+                    badges,
+                );
             }
             Ok(())
         }

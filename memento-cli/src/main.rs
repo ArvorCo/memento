@@ -419,7 +419,7 @@ async fn main() -> Result<()> {
                         ]
                     },
                     "sessions": {
-                        "subcommands": ["index", "search", "stats"]
+                        "subcommands": ["index", "search", "list", "stats"]
                     },
                     "code": {
                         "subcommands": ["index", "search", "graph", "repos"]

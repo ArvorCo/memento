@@ -10,7 +10,7 @@
 //! All parsers redact secrets via `ops_memory::redact_secrets` and bound extracted
 //! text so multi-gigabyte raw JSONL logs distill down to compact, high-signal traces.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,10 @@ pub struct SessionRecord {
     pub timestamp_iso: String,
     pub turn_count: usize,
     pub redacted: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub working: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -361,7 +365,10 @@ pub fn parse_codex_jsonl(
     } else {
         first_user
     };
-    Ok(Some(finalize_record(
+    let archived = path
+        .components()
+        .any(|c| c.as_os_str() == "archived_sessions");
+    let mut rec = finalize_record(
         format!("codex::{session_id}"),
         session_id,
         "codex".to_owned(),
@@ -373,7 +380,9 @@ pub fn parse_codex_jsonl(
         branch,
         files_touched.into_iter().take(40).collect(),
         latest_ts,
-    )))
+    );
+    rec.archived = archived;
+    Ok(Some(rec))
 }
 
 /// Parse a Factory Droid `.jsonl` session file.
@@ -506,10 +515,18 @@ pub fn parse_openclaw_markdown(path: &Path, agent_name: &str) -> Result<Option<S
     collect_path_mentions(trimmed, &mut files_touched);
     let ts = meta_unix_secs(&meta);
 
+    let (id_prefix, agent_label) = if agent_name.eq_ignore_ascii_case("antigravity") {
+        ("antigravity".to_owned(), "antigravity".to_owned())
+    } else {
+        (
+            format!("openclaw::{agent_name}"),
+            format!("openclaw/{agent_name}"),
+        )
+    };
     Ok(Some(finalize_record(
-        format!("openclaw::{agent_name}::{session_id}"),
+        format!("{id_prefix}::{session_id}"),
         session_id,
-        format!("openclaw/{agent_name}"),
+        agent_label,
         "vault".to_owned(),
         title,
         vec![truncate_chars(trimmed, MAX_DISTILLED_CHARS)],
@@ -672,12 +689,28 @@ pub fn parse_t3_sqlite(
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
-    let sql = r#"
+    let thread_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_threads");
+    let has_archived_at = thread_cols.iter().any(|c| c == "archived_at");
+    let has_runs = !sqlite_table_columns(db_path, "orchestration_v2_projection_runs").is_empty();
+    let archived_expr = if has_archived_at {
+        "CASE WHEN t.archived_at IS NOT NULL THEN 1 ELSE 0 END"
+    } else {
+        "0"
+    };
+    let working_expr = if has_runs {
+        "CASE WHEN EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND r.status = 'running') THEN 1 ELSE 0 END"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        r#"
 SELECT
   t.thread_id,
   COALESCE(t.title, '') AS title,
   COALESCE(t.default_provider, 't3') AS provider,
   COALESCE(t.updated_at, t.created_at, '') AS updated_at,
+  {archived_expr} AS is_archived,
+  {working_expr} AS is_working,
   COALESCE(p.title, '') AS project_title,
   COALESCE(p.workspace_root, '') AS workspace_root,
   m.role,
@@ -689,8 +722,9 @@ WHERE t.deleted_at IS NULL
   AND m.streaming = 0
   AND m.role IN ('user', 'assistant')
 ORDER BY t.thread_id, m.created_at;
-"#;
-    let Some(rows) = run_sqlite_json(db_path, sql)? else {
+"#
+    );
+    let Some(rows) = run_sqlite_json(db_path, &sql)? else {
         return Ok(Vec::new());
     };
 
@@ -699,6 +733,8 @@ ORDER BY t.thread_id, m.created_at;
         provider: String,
         repo: String,
         updated_at: i64,
+        archived: bool,
+        working: bool,
         turns: Vec<String>,
         files: BTreeSet<String>,
         chars: usize,
@@ -737,6 +773,9 @@ ORDER BY t.thread_id, m.created_at;
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0);
+            let archived = row.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let working =
+                !archived && row.get("is_working").and_then(Value::as_i64).unwrap_or(0) != 0;
             Acc {
                 title: row
                     .get("title")
@@ -750,6 +789,8 @@ ORDER BY t.thread_id, m.created_at;
                     .to_owned(),
                 repo,
                 updated_at: ts,
+                archived,
+                working,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
                 chars: 0,
@@ -774,7 +815,7 @@ ORDER BY t.thread_id, m.created_at;
         } else {
             acc.title
         };
-        out.push(finalize_record(
+        let mut rec = finalize_record(
             format!("t3::{tid}"),
             tid.clone(),
             format!("t3/{}", acc.provider),
@@ -786,35 +827,88 @@ ORDER BY t.thread_id, m.created_at;
             None,
             acc.files.into_iter().take(40).collect(),
             acc.updated_at,
-        ));
+        );
+        rec.archived = acc.archived;
+        rec.working = acc.working;
+        out.push(rec);
     }
     Ok(out)
 }
 
-/// Parse **Hermes** native SQLite sessions read-only from `~/.hermes/state.db`.
+/// Parse **Hermes** native SQLite sessions read-only from `~/.hermes/state.db` or
+/// `~/.hermes/profiles/<profile>/state.db` (adapting cleanly to older/newer Hermes schemas).
 pub fn parse_hermes_sqlite(
     db_path: &Path,
+    profile: Option<&str>,
     known_repos: &HashMap<String, String>,
 ) -> Result<Vec<SessionRecord>> {
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
-    let sql = r#"
+    let cols = sqlite_table_columns(db_path, "sessions");
+    if cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has = |name: &str| cols.iter().any(|c| c == name);
+    let title_expr = match (has("title"), has("display_name")) {
+        (true, true) => "COALESCE(s.title, s.display_name, '')",
+        (true, false) => "COALESCE(s.title, '')",
+        (false, true) => "COALESCE(s.display_name, '')",
+        (false, false) => "''",
+    };
+    let repo_expr = match (has("git_repo_root"), has("cwd")) {
+        (true, true) => "COALESCE(s.git_repo_root, s.cwd, '')",
+        (true, false) => "COALESCE(s.git_repo_root, '')",
+        (false, true) => "COALESCE(s.cwd, '')",
+        (false, false) => "''",
+    };
+    let branch_expr = if has("git_branch") {
+        "COALESCE(s.git_branch, '')"
+    } else {
+        "''"
+    };
+    let ts_expr = if has("last_activity_at") {
+        "CAST(COALESCE(s.last_activity_at, s.started_at, 0) AS INTEGER)"
+    } else {
+        "CAST(COALESCE(s.started_at, 0) AS INTEGER)"
+    };
+    let archived_expr = match (has("archived"), has("auto_archived")) {
+        (true, true) => "CASE WHEN COALESCE(s.archived, 0) != 0 OR COALESCE(s.auto_archived, 0) != 0 THEN 1 ELSE 0 END",
+        (true, false) => "CASE WHEN COALESCE(s.archived, 0) != 0 THEN 1 ELSE 0 END",
+        (false, true) => "CASE WHEN COALESCE(s.auto_archived, 0) != 0 THEN 1 ELSE 0 END",
+        (false, false) => "0",
+    };
+    let ended_null_expr = if has("ended_at") {
+        "CASE WHEN s.ended_at IS NULL THEN 1 ELSE 0 END"
+    } else {
+        "0"
+    };
+    let src_expr = if has("source") {
+        "COALESCE(s.source, 'hermes')"
+    } else {
+        "'hermes'"
+    };
+
+    let sql = format!(
+        r#"
 SELECT
   s.id AS session_id,
-  COALESCE(s.source, 'hermes') AS src,
-  COALESCE(s.title, s.display_name, '') AS title,
-  COALESCE(s.git_repo_root, s.cwd, '') AS repo_path,
-  COALESCE(s.git_branch, '') AS branch,
-  CAST(COALESCE(s.last_activity_at, s.started_at, 0) AS INTEGER) AS updated_at,
+  {src_expr} AS src,
+  {title_expr} AS title,
+  {repo_expr} AS repo_path,
+  {branch_expr} AS branch,
+  {ts_expr} AS updated_at,
+  {archived_expr} AS is_archived,
+  {ended_null_expr} AS is_open,
   COALESCE(m.role, '') AS role,
   COALESCE(m.content, '') AS msg_text
 FROM sessions s
 JOIN messages m ON m.session_id = s.id
 WHERE m.role IN ('user', 'assistant')
 ORDER BY s.id, m.id;
-"#;
-    let Some(rows) = run_sqlite_json(db_path, sql)? else {
+"#
+    );
+    let Some(rows) = run_sqlite_json(db_path, &sql)? else {
         return Ok(Vec::new());
     };
 
@@ -824,6 +918,8 @@ ORDER BY s.id, m.id;
         repo: String,
         branch: Option<String>,
         updated_at: i64,
+        archived: bool,
+        is_open: bool,
         turns: Vec<String>,
         files: BTreeSet<String>,
         chars: usize,
@@ -858,6 +954,8 @@ ORDER BY s.id, m.id;
             } else {
                 raw_ts
             };
+            let archived = row.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let is_open = row.get("is_open").and_then(Value::as_i64).unwrap_or(0) != 0;
             Acc {
                 src: row
                     .get("src")
@@ -872,6 +970,8 @@ ORDER BY s.id, m.id;
                 repo,
                 branch: b,
                 updated_at: ts,
+                archived,
+                is_open,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
                 chars: 0,
@@ -889,20 +989,31 @@ ORDER BY s.id, m.id;
         }
     }
 
+    let now_ts = Utc::now().timestamp();
     let mut out = Vec::with_capacity(by_session.len());
     for (sid, acc) in by_session {
         if acc.turns.is_empty() {
             continue;
         }
         let title = if acc.title.trim().is_empty() {
-            format!("Hermes session {sid}")
+            match profile {
+                Some(p) => format!("Hermes {p} session {sid}"),
+                None => format!("Hermes session {sid}"),
+            }
         } else {
             acc.title
         };
-        out.push(finalize_record(
-            format!("hermes::{sid}"),
+        let (rec_id, agent_label) = match profile {
+            Some(p) => (format!("hermes::{p}::{sid}"), format!("hermes/{p}")),
+            None => (format!("hermes::{sid}"), format!("hermes/{}", acc.src)),
+        };
+        // Hermes CLI sessions leave `ended_at IS NULL` even when closed; mark `working` only
+        // when open, not archived, and active within the last 15 minutes.
+        let working = !acc.archived && acc.is_open && (now_ts - acc.updated_at).abs() <= 900;
+        let mut rec = finalize_record(
+            rec_id,
             sid.clone(),
-            format!("hermes/{}", acc.src),
+            agent_label,
             acc.repo,
             truncate_chars(&title, 140),
             acc.turns,
@@ -911,14 +1022,18 @@ ORDER BY s.id, m.id;
             acc.branch,
             acc.files.into_iter().take(40).collect(),
             acc.updated_at,
-        ));
+        );
+        rec.archived = acc.archived;
+        rec.working = working;
+        out.push(rec);
     }
     Ok(out)
 }
 
 /// Parse **OpenClaw** native SQLite agent sessions (`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`).
-/// Reads the plain `session_transcript_fts_content` backing table directly (works even when system `sqlite3`
-/// lacks the `fts5` loadable module) and joins `session_nodes` for labels/display names.
+/// Combines `session_nodes` metadata (`archived_at`, `status`, `display_name`),
+/// `session_transcript_fts_content` backing rows, `transcript_events` JSON messages, and
+/// `session_windows` previews so sessions are indexed even when FTS is empty.
 pub fn parse_openclaw_sqlite(
     db_path: &Path,
     agent_name: &str,
@@ -927,79 +1042,314 @@ pub fn parse_openclaw_sqlite(
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
-    let sql = r#"
-SELECT
-  f.c1 AS session_id,
-  COALESCE(f.c3, '') AS role,
-  CAST(COALESCE(f.c4, 0) AS INTEGER) AS ts,
-  COALESCE(f.c0, '') AS msg_text,
-  COALESCE(n.display_name, n.label, '') AS title,
-  COALESCE(n.project_id, '') AS project_id
-FROM session_transcript_fts_content f
-LEFT JOIN session_nodes n ON n.current_session_id = f.c1
-WHERE f.c1 IS NOT NULL AND f.c0 IS NOT NULL
-ORDER BY f.c1, f.c4;
-"#;
-    let Some(rows) = run_sqlite_json(db_path, sql)? else {
-        return Ok(Vec::new());
-    };
+
+    struct NodeMeta {
+        title: String,
+        repo: String,
+        archived: bool,
+        working: bool,
+        updated_at: i64,
+    }
+    let mut node_meta: HashMap<String, NodeMeta> = HashMap::new();
+    let node_cols = sqlite_table_columns(db_path, "session_nodes");
+    if !node_cols.is_empty() {
+        let has = |c: &str| node_cols.iter().any(|x| x == c);
+        let title_expr = match (has("display_name"), has("label")) {
+            (true, true) => "COALESCE(display_name, label, '')",
+            (true, false) => "COALESCE(display_name, '')",
+            (false, true) => "COALESCE(label, '')",
+            (false, false) => "''",
+        };
+        let proj_expr = if has("project_id") {
+            "COALESCE(project_id, '')"
+        } else {
+            "''"
+        };
+        let status_expr = if has("status") {
+            "COALESCE(status, '')"
+        } else {
+            "''"
+        };
+        let arch_expr = if has("archived_at") {
+            "CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END"
+        } else {
+            "0"
+        };
+        let ts_expr = match (has("last_activity_at"), has("updated_at")) {
+            (true, true) => "CAST(COALESCE(last_activity_at, updated_at, 0) AS INTEGER)",
+            (false, true) => "CAST(COALESCE(updated_at, 0) AS INTEGER)",
+            (true, false) => "CAST(COALESCE(last_activity_at, 0) AS INTEGER)",
+            (false, false) => "0",
+        };
+        let sql_nodes = format!(
+            "SELECT current_session_id AS session_id, {title_expr} AS title, {proj_expr} AS project_id, {status_expr} AS status, {arch_expr} AS is_archived, {ts_expr} AS updated_at FROM session_nodes WHERE current_session_id IS NOT NULL;"
+        );
+        if let Some(rows) = run_sqlite_json(db_path, &sql_nodes)? {
+            for r in rows {
+                let Some(sid) = r.get("session_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let proj = r.get("project_id").and_then(Value::as_str).unwrap_or("");
+                let repo = if !proj.is_empty() {
+                    infer_repo_from_path(proj, known_repos)
+                } else {
+                    "vault".to_owned()
+                };
+                let status = r
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let archived = r.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
+                let working = !archived
+                    && matches!(
+                        status.as_str(),
+                        "running" | "working" | "active" | "in_progress" | "streaming"
+                    );
+                let raw_ts = r.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                let ts = if raw_ts > 10_000_000_000 {
+                    raw_ts / 1000
+                } else {
+                    raw_ts
+                };
+                node_meta.insert(
+                    sid.to_owned(),
+                    NodeMeta {
+                        title: r
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        repo,
+                        archived,
+                        working,
+                        updated_at: ts,
+                    },
+                );
+            }
+        }
+    }
 
     struct Acc {
         title: String,
         repo: String,
+        archived: bool,
+        working: bool,
         latest_ts: i64,
         turns: Vec<String>,
         files: BTreeSet<String>,
         chars: usize,
     }
     let mut by_session: HashMap<String, Acc> = HashMap::new();
-
-    for row in rows {
-        let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let role = row.get("role").and_then(Value::as_str).unwrap_or("");
-        let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
-        let clean = clean_turn_text(msg);
-        if clean.is_empty() {
-            continue;
-        }
-        let raw_ts = row.get("ts").and_then(Value::as_i64).unwrap_or(0);
-        let ts = if raw_ts > 10_000_000_000 {
-            raw_ts / 1000
-        } else {
-            raw_ts
-        };
-        let acc = by_session.entry(sid.to_owned()).or_insert_with(|| {
-            let proj = row.get("project_id").and_then(Value::as_str).unwrap_or("");
-            let repo = if !proj.is_empty() {
-                infer_repo_from_path(proj, known_repos)
-            } else {
-                "vault".to_owned()
-            };
+    let make_acc = |sid: &str, ts: i64, meta_map: &HashMap<String, NodeMeta>| -> Acc {
+        if let Some(m) = meta_map.get(sid) {
             Acc {
-                title: row
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                repo,
+                title: m.title.clone(),
+                repo: m.repo.clone(),
+                archived: m.archived,
+                working: m.working,
+                latest_ts: ts.max(m.updated_at),
+                turns: Vec::new(),
+                files: BTreeSet::new(),
+                chars: 0,
+            }
+        } else {
+            Acc {
+                title: String::new(),
+                repo: "vault".to_owned(),
+                archived: false,
+                working: false,
                 latest_ts: ts,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
                 chars: 0,
             }
-        });
-        acc.latest_ts = acc.latest_ts.max(ts);
-        if acc.title.is_empty() && role == "user" {
-            acc.title = truncate_chars(&clean, 140);
         }
-        collect_path_mentions(&clean, &mut acc.files);
-        if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
-            let tag = if role == "user" { "U" } else { "A" };
-            let clipped = truncate_chars(&clean, 500);
-            acc.chars += clipped.len();
-            acc.turns.push(format!("{tag}: {clipped}"));
+    };
+
+    // Pass 1: plain FTS backing table (fast, unzstd-ed)
+    if !sqlite_table_columns(db_path, "session_transcript_fts_content").is_empty() {
+        let sql_fts = r#"
+SELECT
+  c1 AS session_id,
+  COALESCE(c3, '') AS role,
+  CAST(COALESCE(c4, 0) AS INTEGER) AS ts,
+  COALESCE(c0, '') AS msg_text
+FROM session_transcript_fts_content
+WHERE c1 IS NOT NULL AND c0 IS NOT NULL
+ORDER BY c1, c4;
+"#;
+        if let Some(rows) = run_sqlite_json(db_path, sql_fts)? {
+            for row in rows {
+                let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+                let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
+                let clean = clean_turn_text(msg);
+                if clean.is_empty() {
+                    continue;
+                }
+                let raw_ts = row.get("ts").and_then(Value::as_i64).unwrap_or(0);
+                let ts = if raw_ts > 10_000_000_000 {
+                    raw_ts / 1000
+                } else {
+                    raw_ts
+                };
+                let acc = by_session
+                    .entry(sid.to_owned())
+                    .or_insert_with(|| make_acc(sid, ts, &node_meta));
+                acc.latest_ts = acc.latest_ts.max(ts);
+                if acc.title.is_empty() && role == "user" {
+                    acc.title = truncate_chars(&clean, 140);
+                }
+                collect_path_mentions(&clean, &mut acc.files);
+                if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
+                    let tag = if role == "user" { "U" } else { "A" };
+                    let clipped = truncate_chars(&clean, 500);
+                    acc.chars += clipped.len();
+                    acc.turns.push(format!("{tag}: {clipped}"));
+                }
+            }
+        }
+    }
+
+    // Pass 2: `transcript_events` JSON messages for sessions that weren't in FTS
+    let ev_cols = sqlite_table_columns(db_path, "transcript_events");
+    if ev_cols.iter().any(|c| c == "event_json") && ev_cols.iter().any(|c| c == "message_role") {
+        let sql_ev = r#"
+SELECT
+  session_id,
+  COALESCE(message_role, '') AS role,
+  CAST(COALESCE(created_at, 0) AS INTEGER) AS ts,
+  event_json
+FROM transcript_events
+WHERE event_json IS NOT NULL
+  AND message_role IN ('user', 'assistant')
+ORDER BY session_id, seq;
+"#;
+        let already_have_fts: HashSet<String> = by_session.keys().cloned().collect();
+        if let Some(rows) = run_sqlite_json(db_path, sql_ev)? {
+            for row in rows {
+                let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if already_have_fts.contains(sid) {
+                    continue;
+                }
+                let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+                let raw_json = row.get("event_json").and_then(Value::as_str).unwrap_or("");
+                let Ok(ev_val) = serde_json::from_str::<Value>(raw_json) else {
+                    continue;
+                };
+                let msg_val = ev_val.get("message").unwrap_or(&ev_val);
+                let (text, touched) = extract_anthropic_message_content(msg_val);
+                let clean = clean_turn_text(&text);
+                if clean.is_empty() {
+                    continue;
+                }
+                let raw_ts = row.get("ts").and_then(Value::as_i64).unwrap_or(0);
+                let ts = if raw_ts > 10_000_000_000 {
+                    raw_ts / 1000
+                } else {
+                    raw_ts
+                };
+                let acc = by_session
+                    .entry(sid.to_owned())
+                    .or_insert_with(|| make_acc(sid, ts, &node_meta));
+                acc.latest_ts = acc.latest_ts.max(ts);
+                for f in touched {
+                    acc.files.insert(f);
+                }
+                if acc.title.is_empty() && role == "user" {
+                    acc.title = truncate_chars(&clean, 140);
+                }
+                collect_path_mentions(&clean, &mut acc.files);
+                if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
+                    let tag = if role == "user" { "U" } else { "A" };
+                    let clipped = truncate_chars(&clean, 500);
+                    acc.chars += clipped.len();
+                    acc.turns.push(format!("{tag}: {clipped}"));
+                }
+            }
+        }
+    }
+
+    // Pass 3: `session_windows` preview fallback for sessions whose events were zstd-compressed/archived
+    let win_cols = sqlite_table_columns(db_path, "session_windows");
+    if win_cols.iter().any(|c| c == "row_transcript_json") {
+        let sql_win = r#"
+SELECT
+  session_id,
+  COALESCE(display_name, session_key, '') AS title,
+  COALESCE(status, '') AS status,
+  CAST(COALESCE(updated_at, created_at, 0) AS INTEGER) AS ts,
+  COALESCE(row_transcript_json, '') AS preview_json
+FROM session_windows
+WHERE session_id IS NOT NULL;
+"#;
+        if let Some(rows) = run_sqlite_json(db_path, sql_win)? {
+            for row in rows {
+                let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if by_session.contains_key(sid) {
+                    continue;
+                }
+                let raw_prev = row
+                    .get("preview_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let preview = serde_json::from_str::<Value>(raw_prev)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("lastMessagePreview")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                v.get("lastAssistantMessage")
+                                    .and_then(|m| m.get("text"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let clean = clean_turn_text(&preview);
+                let title_raw = row.get("title").and_then(Value::as_str).unwrap_or("");
+                if clean.is_empty() && title_raw.trim().is_empty() {
+                    continue;
+                }
+                let raw_ts = row.get("ts").and_then(Value::as_i64).unwrap_or(0);
+                let ts = if raw_ts > 10_000_000_000 {
+                    raw_ts / 1000
+                } else {
+                    raw_ts
+                };
+                let mut acc = make_acc(sid, ts, &node_meta);
+                if acc.title.is_empty() {
+                    acc.title = title_raw.to_owned();
+                }
+                let status = row
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !acc.archived
+                    && matches!(
+                        status.as_str(),
+                        "running" | "working" | "active" | "in_progress" | "streaming"
+                    )
+                {
+                    acc.working = true;
+                }
+                let turn_text = if clean.is_empty() {
+                    title_raw.to_owned()
+                } else {
+                    clean
+                };
+                acc.turns
+                    .push(format!("A: {}", truncate_chars(&turn_text, 400)));
+                by_session.insert(sid.to_owned(), acc);
+            }
         }
     }
 
@@ -1013,7 +1363,7 @@ ORDER BY f.c1, f.c4;
         } else {
             acc.title
         };
-        out.push(finalize_record(
+        let mut rec = finalize_record(
             format!("openclaw-sqlite::{agent_name}::{sid}"),
             sid.clone(),
             format!("openclaw/{agent_name}"),
@@ -1025,7 +1375,10 @@ ORDER BY f.c1, f.c4;
             None,
             acc.files.into_iter().take(30).collect(),
             acc.latest_ts,
-        ));
+        );
+        rec.archived = acc.archived;
+        rec.working = acc.working;
+        out.push(rec);
     }
     Ok(out)
 }
@@ -1035,20 +1388,29 @@ pub fn parse_aginus_sqlite(db_path: &Path) -> Result<Vec<SessionRecord>> {
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
-    let sql = r#"
+    let cols = sqlite_table_columns(db_path, "sessions");
+    let status_expr = if cols.iter().any(|c| c == "status") {
+        "COALESCE(s.status, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        r#"
 SELECT
   s.id AS session_id,
   COALESCE(s.bot_id, 'aginus') AS bot_id,
   COALESCE(s.title, '') AS title,
   COALESCE(s.summary, '') AS summary,
+  {status_expr} AS status,
   CAST(COALESCE(s.updated_at, s.created_at, 0) AS INTEGER) AS updated_at,
   COALESCE(m.role, '') AS role,
   COALESCE(m.content, '') AS msg_text
 FROM sessions s
 LEFT JOIN messages m ON m.session_id = s.id
 ORDER BY s.id, m.created_at;
-"#;
-    let Some(rows) = run_sqlite_json(db_path, sql)? else {
+"#
+    );
+    let Some(rows) = run_sqlite_json(db_path, &sql)? else {
         return Ok(Vec::new());
     };
 
@@ -1056,6 +1418,8 @@ ORDER BY s.id, m.created_at;
         bot_id: String,
         title: String,
         summary: String,
+        archived: bool,
+        working: bool,
         updated_at: i64,
         turns: Vec<String>,
         files: BTreeSet<String>,
@@ -1067,26 +1431,41 @@ ORDER BY s.id, m.created_at;
         let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
             continue;
         };
-        let acc = by_session.entry(sid.to_owned()).or_insert_with(|| Acc {
-            bot_id: row
-                .get("bot_id")
-                .and_then(Value::as_str)
-                .unwrap_or("aginus")
-                .to_owned(),
-            title: row
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(sid)
-                .to_owned(),
-            summary: row
-                .get("summary")
+        let acc = by_session.entry(sid.to_owned()).or_insert_with(|| {
+            let status = row
+                .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_owned(),
-            updated_at: row.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
-            turns: Vec::new(),
-            files: BTreeSet::new(),
-            chars: 0,
+                .to_ascii_lowercase();
+            let archived = matches!(status.as_str(), "archived" | "deleted" | "closed");
+            let working = !archived
+                && matches!(
+                    status.as_str(),
+                    "running" | "working" | "streaming" | "in_progress"
+                );
+            Acc {
+                bot_id: row
+                    .get("bot_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("aginus")
+                    .to_owned(),
+                title: row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(sid)
+                    .to_owned(),
+                summary: row
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                archived,
+                working,
+                updated_at: row.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
+                turns: Vec::new(),
+                files: BTreeSet::new(),
+                chars: 0,
+            }
         });
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
@@ -1118,7 +1497,7 @@ ORDER BY s.id, m.created_at;
         } else {
             acc.updated_at
         };
-        out.push(finalize_record(
+        let mut rec = finalize_record(
             format!("aginus::{}::{sid}", acc.bot_id),
             sid.clone(),
             format!("aginus/{}", acc.bot_id),
@@ -1130,9 +1509,23 @@ ORDER BY s.id, m.created_at;
             None,
             acc.files.into_iter().take(30).collect(),
             ts,
-        ));
+        );
+        rec.archived = acc.archived;
+        rec.working = acc.working;
+        out.push(rec);
     }
     Ok(out)
+}
+
+fn sqlite_table_columns(db_path: &Path, table: &str) -> Vec<String> {
+    let sql = format!("PRAGMA table_info({table});");
+    run_sqlite_json(db_path, &sql)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
 }
 
 fn run_sqlite_json(db_path: &Path, sql: &str) -> Result<Option<Vec<Value>>> {
@@ -1265,6 +1658,8 @@ fn finalize_record(
         timestamp_iso,
         turn_count,
         redacted: r1 || r2,
+        archived: false,
+        working: false,
     }
 }
 

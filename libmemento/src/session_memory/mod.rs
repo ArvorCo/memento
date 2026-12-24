@@ -77,6 +77,40 @@ fn default_session_limit() -> usize {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionListRequest {
+    #[serde(default)]
+    pub recent_days: Option<u64>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub include_archived: bool,
+    #[serde(default = "default_session_list_limit")]
+    pub limit: usize,
+}
+
+impl Default for SessionListRequest {
+    fn default() -> Self {
+        Self {
+            recent_days: None,
+            repo: None,
+            agent: None,
+            include_archived: true,
+            limit: default_session_list_limit(),
+        }
+    }
+}
+
+fn default_true_val() -> bool {
+    true
+}
+
+fn default_session_list_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionHit {
     pub id: String,
     pub session_id: String,
@@ -91,6 +125,8 @@ pub struct SessionHit {
     pub timestamp: i64,
     pub timestamp_iso: String,
     pub turn_count: usize,
+    pub archived: bool,
+    pub working: bool,
     pub score: f64,
 }
 
@@ -257,7 +293,7 @@ impl SessionStore {
     }
 
     /// Incrementally index all discovered agent & bot sessions on this machine
-    /// (T3 Code, Aginus, Entire, Claude Code, Codex, Droid, OpenClaw) in ONE batched Tantivy commit.
+    /// (Hermes + profiles, T3 Code, Aginus, Entire, Claude Code, Codex, Droid, OpenClaw) in ONE batched Tantivy commit.
     pub fn index_all(&self, cfg: &SessionDiscoverConfig) -> Result<SessionIndexStats> {
         let Some(home) = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -265,6 +301,14 @@ impl SessionStore {
         else {
             return Ok(SessionIndexStats::default());
         };
+        self.index_all_in_home(cfg, &home)
+    }
+
+    pub fn index_all_in_home(
+        &self,
+        cfg: &SessionDiscoverConfig,
+        home: &Path,
+    ) -> Result<SessionIndexStats> {
         let known_repos = collect_known_repos(&cfg.project_roots);
 
         let prev_fp = {
@@ -274,6 +318,21 @@ impl SessionStore {
                 .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
             guard.meta.fingerprints.clone()
         };
+
+        // Track stale keys that should be purged (e.g. previously indexed private `wa_*` OpenClaw
+        // agents or Antigravity artifacts mistakenly indexed under `openclaw`).
+        let explicit_antigravity = cfg
+            .sources
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("antigravity"));
+        let purge_keys: Vec<String> = prev_fp
+            .keys()
+            .filter(|k| {
+                is_private_openclaw_source_key(k)
+                    || (!explicit_antigravity && k.starts_with("antigravity::"))
+            })
+            .cloned()
+            .collect();
 
         enum PendingJob {
             T3Sqlite {
@@ -321,6 +380,7 @@ impl SessionStore {
             },
             HermesSqlite {
                 key: String,
+                profile: Option<String>,
                 path: PathBuf,
                 stamp: String,
             },
@@ -330,25 +390,46 @@ impl SessionStore {
         let mut sources_scanned = 0usize;
         let mut sources_unchanged = 0usize;
 
-        // 0. Hermes (`~/.hermes/state.db`)
+        // 0. Hermes (`~/.hermes/state.db` AND `~/.hermes/profiles/<profile>/state.db`)
         if cfg.allows("hermes") {
-            let hermes_db = home.join(".hermes/state.db");
-            if let Ok(m) = fs::metadata(&hermes_db) {
-                sources_scanned += 1;
-                let key = format!("hermes::{}", hermes_db.display());
-                let wal_stamp = fs::metadata(home.join(".hermes/state.db-wal"))
-                    .ok()
-                    .map(|wm| parsers::file_stamp(&wm))
-                    .unwrap_or_default();
-                let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
-                if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
-                    sources_unchanged += 1;
-                } else {
-                    jobs.push(PendingJob::HermesSqlite {
-                        key,
-                        path: hermes_db,
-                        stamp,
-                    });
+            let mut hermes_targets: Vec<(Option<String>, PathBuf)> =
+                vec![(None, home.join(".hermes/state.db"))];
+            let profiles_dir = home.join(".hermes/profiles");
+            if let Ok(entries) = fs::read_dir(&profiles_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let Some(profile_name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if profile_name.starts_with('.') {
+                        continue;
+                    }
+                    hermes_targets.push((Some(profile_name), p.join("state.db")));
+                }
+            }
+            for (profile, hermes_db) in hermes_targets {
+                if let Ok(m) = fs::metadata(&hermes_db) {
+                    sources_scanned += 1;
+                    let key = format!("hermes::{}", hermes_db.display());
+                    let wal_path = PathBuf::from(format!("{}-wal", hermes_db.display()));
+                    let wal_stamp = fs::metadata(&wal_path)
+                        .ok()
+                        .map(|wm| parsers::file_stamp(&wm))
+                        .unwrap_or_default();
+                    let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
+                    if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                        sources_unchanged += 1;
+                    } else {
+                        jobs.push(PendingJob::HermesSqlite {
+                            key,
+                            profile,
+                            path: hermes_db,
+                            stamp,
+                        });
+                    }
                 }
             }
         }
@@ -364,7 +445,7 @@ impl SessionStore {
                     .ok()
                     .map(|wm| parsers::file_stamp(&wm))
                     .unwrap_or_default();
-                let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
                 if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                     sources_unchanged += 1;
                 } else {
@@ -621,8 +702,8 @@ impl SessionStore {
             }
         }
 
-        // 7. OpenClaw agents (`~/.openclaw/agents/<agent>/qmd/sessions/*.md` & `*/sessions/*.jsonl`)
-        //    + Antigravity standalone brain sessions (`~/.gemini/antigravity/brain/*/*.md`)
+        // 7. OpenClaw agents (`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`,
+        //    `qmd/sessions/*.md`, `sessions/*.jsonl`) — explicitly excluding private `wa_*` agents!
         if cfg.allows("openclaw") {
             let oc_root = home.join(".openclaw/agents");
             if oc_root.is_dir() {
@@ -632,6 +713,11 @@ impl SessionStore {
                         else {
                             continue;
                         };
+                        if agent_name.starts_with('.')
+                            || agent_name.to_ascii_lowercase().starts_with("wa_")
+                        {
+                            continue;
+                        }
                         let oc_db = agent_dir.path().join("agent/openclaw-agent.sqlite");
                         if let Ok(m) = fs::metadata(&oc_db) {
                             sources_scanned += 1;
@@ -641,7 +727,7 @@ impl SessionStore {
                                 .ok()
                                 .map(|wm| parsers::file_stamp(&wm))
                                 .unwrap_or_default();
-                            let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                            let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
                             if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                                 sources_unchanged += 1;
                             } else {
@@ -700,7 +786,10 @@ impl SessionStore {
                 }
             }
         }
-        if cfg.allows("antigravity") {
+        // Only index standalone Antigravity brain markdown artifacts when explicitly opted in
+        // (real Antigravity sessions are already indexed via T3 SQLite, and brain `.md` artifacts
+        // otherwise pollute OpenClaw/session searches).
+        if explicit_antigravity {
             let ag_root = home.join(".gemini/antigravity/brain");
             if ag_root.is_dir() {
                 for entry in walkdir::WalkDir::new(&ag_root)
@@ -737,7 +826,7 @@ impl SessionStore {
         }
 
         let sources_updated = jobs.len();
-        if sources_updated == 0 {
+        if sources_updated == 0 && purge_keys.is_empty() {
             let guard = self
                 .inner
                 .lock()
@@ -835,9 +924,18 @@ impl SessionStore {
                                     .unwrap_or_default();
                                 local.push((key.clone(), stamp.clone(), recs));
                             }
-                            PendingJob::HermesSqlite { key, path, stamp } => {
-                                let recs = parsers::parse_hermes_sqlite(path, repos_ref)
-                                    .unwrap_or_default();
+                            PendingJob::HermesSqlite {
+                                key,
+                                profile,
+                                path,
+                                stamp,
+                            } => {
+                                let recs = parsers::parse_hermes_sqlite(
+                                    path,
+                                    profile.as_deref(),
+                                    repos_ref,
+                                )
+                                .unwrap_or_default();
                                 local.push((key.clone(), stamp.clone(), recs));
                             }
                         }
@@ -854,6 +952,11 @@ impl SessionStore {
             .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
         let fields = guard.fields;
         let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 32_000_000)?;
+        for stale_key in &purge_keys {
+            writer.delete_term(Term::from_field_text(fields.source_key, stale_key));
+            guard.meta.fingerprints.remove(stale_key);
+            guard.meta.source_counts.remove(stale_key);
+        }
         let mut sessions_indexed = 0usize;
 
         for batch in parsed_batches {
@@ -1092,6 +1195,8 @@ impl SessionStore {
                 timestamp: rec.timestamp,
                 timestamp_iso: rec.timestamp_iso,
                 turn_count: rec.turn_count,
+                archived: rec.archived,
+                working: rec.working,
                 score,
             });
         }
@@ -1108,6 +1213,110 @@ impl SessionStore {
         hits.truncate(limit);
         Ok(hits)
     }
+
+    /// List sessions ordered by most recent timestamp (for sidebar UIs like Aginus),
+    /// with optional `--recent <days>`, `--repo`, `--agent`, and `include_archived` filters.
+    pub fn list_recent(&self, req: &SessionListRequest) -> Result<Vec<SessionHit>> {
+        let limit = req.limit.clamp(1, 500);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+        if guard.meta.source_counts.values().sum::<usize>() == 0 {
+            return Ok(Vec::new());
+        }
+
+        let fields = guard.fields;
+        let searcher = guard.reader.searcher();
+        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        if let Some(repo) = req.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            musts.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.repo_ci, &repo.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+        if let Some(agent) = req
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            musts.push((
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.agent_ci, &agent.to_lowercase()),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        }
+
+        let q: Box<dyn Query> = if musts.is_empty() {
+            Box::new(AllQuery)
+        } else {
+            Box::new(BooleanQuery::new(musts))
+        };
+
+        let fetch_limit = limit.saturating_mul(4).max(200);
+        let top = searcher.search(
+            q.as_ref(),
+            &TopDocs::with_limit(fetch_limit)
+                .order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
+        )?;
+        let min_ts = req
+            .recent_days
+            .map(|days| chrono::Utc::now().timestamp() - (days as i64).saturating_mul(86_400));
+
+        let mut out = Vec::with_capacity(limit.min(top.len()));
+        for (_ts_val, addr) in top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
+                continue;
+            };
+            if min_ts.is_some_and(|cut| rec.timestamp < cut) {
+                continue;
+            }
+            if !req.include_archived && rec.archived {
+                continue;
+            }
+            out.push(SessionHit {
+                id: rec.id,
+                session_id: rec.session_id,
+                agent: rec.agent,
+                repo: rec.repo,
+                title: rec.title,
+                summary: rec.summary,
+                source_path: rec.source_path,
+                checkpoint_id: rec.checkpoint_id,
+                branch: rec.branch,
+                files_touched: rec.files_touched,
+                timestamp: rec.timestamp,
+                timestamp_iso: rec.timestamp_iso,
+                turn_count: rec.turn_count,
+                archived: rec.archived,
+                working: rec.working,
+                score: 1.0,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+        Ok(out)
+    }
+}
+
+fn is_private_openclaw_source_key(key: &str) -> bool {
+    if !key.starts_with("openclaw::") {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    lower.contains("/agents/wa_") || lower.contains("\\agents\\wa_")
 }
 
 fn create_fresh_index(index_dir: &Path) -> Result<(Index, SessionFields)> {
@@ -1129,11 +1338,15 @@ fn session_to_doc(rec: &SessionRecord, source_key: &str, f: SessionFields) -> Ta
     let mut doc = TantivyDocument::new();
     doc.add_text(f.id, &rec.id);
     doc.add_text(f.source_key, source_key);
-    // Index both exact agent (`t3/antigravity`) and base agent (`t3`) so `--agent t3` matches!
+    // Index full agent (`hermes/apollo`), base (`hermes`), and profile (`apollo`) in `agent_ci`
+    // so both `--agent openclaw` and queries like "OpenClaw" or "apollo" match directly!
     let lower_agent = rec.agent.to_lowercase();
     doc.add_text(f.agent_ci, &lower_agent);
-    if let Some((base, _)) = lower_agent.split_once('/') {
+    if let Some((base, sub)) = lower_agent.split_once('/') {
         doc.add_text(f.agent_ci, base);
+        if !sub.is_empty() {
+            doc.add_text(f.agent_ci, sub);
+        }
     }
     doc.add_text(f.repo_ci, rec.repo.to_lowercase());
     doc.add_i64(f.timestamp, rec.timestamp);
@@ -1167,6 +1380,13 @@ fn multi_field_session_term(f: SessionFields, folded: &str, fuzzy: bool) -> Box<
         Box::new(BoostQuery::new(q, boost))
     };
     Box::new(BooleanQuery::union(vec![
+        Box::new(BoostQuery::new(
+            Box::new(TermQuery::new(
+                Term::from_field_text(f.agent_ci, folded),
+                IndexRecordOption::Basic,
+            )),
+            14.0,
+        )),
         make(f.title_text, 8.0),
         make(f.files_text, 6.0),
         make(f.body_text, 3.0),
@@ -1260,6 +1480,175 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn tdd_item6_and_7_hermes_profiles_openclaw_skip_wa_archived_working_and_list_recent(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+
+        // 1) Hermes profile with archived & auto_archived columns + a legacy profile WITHOUT auto_archived
+        let hermes_apollo = fake_home.path().join(".hermes/profiles/apollo");
+        fs::create_dir_all(&hermes_apollo)?;
+        let apollo_db = hermes_apollo.join("state.db");
+        let now_ts = chrono::Utc::now().timestamp();
+        let old_ts = now_ts - 30 * 86_400; // 30 days ago
+        let recent_ts = now_ts - 300; // 5 minutes ago
+        let init_apollo = format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, display_name TEXT, cwd TEXT, git_repo_root TEXT, git_branch TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0, auto_archived INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('h-recent', 'cli', 'Apollo active deploy', NULL, '/tmp/memento', '/tmp/memento', 'main', {recent_ts}, NULL, {recent_ts}, 0, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-recent', 'user', 'Deploy Hermes profile apollo', {recent_ts});
+             INSERT INTO sessions VALUES ('h-arch', 'telegram', 'Apollo archived chat', NULL, '/tmp/memento', '/tmp/memento', 'main', {old_ts}, {old_ts}, {old_ts}, 1, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-arch', 'user', 'Old archived apollo thread', {old_ts});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&apollo_db.display().to_string(), &init_apollo])
+            .status()?
+            .success());
+
+        let hermes_legacy = fake_home.path().join(".hermes/profiles/legacy");
+        fs::create_dir_all(&hermes_legacy)?;
+        let legacy_db = hermes_legacy.join("state.db");
+        let init_legacy = format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, display_name TEXT, cwd TEXT, git_repo_root TEXT, git_branch TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('h-leg', 'cli', 'Legacy profile check', NULL, '/tmp/aginus', '/tmp/aginus', 'main', {recent_ts}, {recent_ts}, {recent_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-leg', 'user', 'Check legacy hermes schema without auto_archived', {recent_ts});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&legacy_db.display().to_string(), &init_legacy])
+            .status()?
+            .success());
+
+        // 2) OpenClaw non-wa agent with BOTH FTS and transcript_events-only sessions, plus a private wa_* agent
+        let oc_eleven = fake_home.path().join(".openclaw/agents/eleven/agent");
+        fs::create_dir_all(&oc_eleven)?;
+        let eleven_db = oc_eleven.join("openclaw-agent.sqlite");
+        let recent_ms = recent_ts * 1000;
+        let init_eleven = format!(
+            "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, display_name TEXT, label TEXT, project_id TEXT, status TEXT, archived_at INTEGER, updated_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE session_transcript_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 REAL);
+             CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, created_at INTEGER, message_role TEXT);
+             INSERT INTO session_nodes VALUES ('agent:eleven:main', 'oc-s1', 'Eleven active ops', NULL, 'aginus', 'running', NULL, {recent_ms}, {recent_ms});
+             INSERT INTO session_transcript_fts_content VALUES (1, 'Monitor OpenClaw pipeline status', 'oc-s1', 'm1', 'user', {recent_ms});
+             INSERT INTO session_nodes VALUES ('agent:eleven:old', 'oc-s2', 'Eleven archived ev', NULL, 'aginus', 'done', {recent_ms}, {recent_ms}, {recent_ms});
+             INSERT INTO transcript_events VALUES ('oc-s2', 1, '{{\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"OpenClaw transcript event only body\"}}]}}}}', {recent_ms}, 'user');"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&eleven_db.display().to_string(), &init_eleven])
+            .status()?
+            .success());
+
+        let oc_wa = fake_home.path().join(".openclaw/agents/wa_551199999/agent");
+        fs::create_dir_all(&oc_wa)?;
+        let wa_db = oc_wa.join("openclaw-agent.sqlite");
+        let init_wa = format!(
+            "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, display_name TEXT, label TEXT, project_id TEXT, status TEXT, archived_at INTEGER, updated_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE session_transcript_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 REAL);
+             INSERT INTO session_nodes VALUES ('agent:wa:1', 'wa-priv-1', 'Private WhatsApp', NULL, '', 'done', NULL, {recent_ms}, {recent_ms});
+             INSERT INTO session_transcript_fts_content VALUES (1, 'Private secret whatsapp message', 'wa-priv-1', 'm1', 'user', {recent_ms});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&wa_db.display().to_string(), &init_wa])
+            .status()?
+            .success());
+
+        // 3) Antigravity artifact mentioning "OpenClaw" — must NOT hijack OpenClaw search!
+        let ag_art = fake_home.path().join(".gemini/antigravity/brain/conv-1");
+        fs::create_dir_all(&ag_art)?;
+        fs::write(
+            ag_art.join("walkthrough.md"),
+            "# OpenClaw Integration Plan\n\nOpenClaw OpenClaw OpenClaw artifact notes.\n",
+        )?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let stats = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        assert!(
+            stats.total_sessions >= 5,
+            "expected Hermes profiles (3) + OpenClaw eleven (2) indexed, got {:?}",
+            stats
+        );
+
+        // Private wa_* agent MUST NOT be indexed
+        let wa_hits = store.search(
+            &SessionSearchRequest {
+                query: "Private secret whatsapp".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            wa_hits.is_empty(),
+            "Item 6: wa_* private agents must never be indexed, got {:?}",
+            wa_hits
+        );
+
+        // Searching "OpenClaw" must return actual OpenClaw sessions, NOT Antigravity artifacts!
+        let oc_hits = store.search(
+            &SessionSearchRequest {
+                query: "OpenClaw".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            !oc_hits.is_empty() && oc_hits[0].agent.starts_with("openclaw/"),
+            "Item 6: searching 'OpenClaw' must return OpenClaw sessions first, got {:?}",
+            oc_hits
+                .iter()
+                .map(|h| (&h.agent, &h.title, h.archived, h.working))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            oc_hits
+                .iter()
+                .any(|h| h.session_id == "oc-s1" && h.working && !h.archived),
+            "Item 7: oc-s1 must have working=true, archived=false"
+        );
+        assert!(
+            oc_hits.iter().any(|h| h.session_id == "oc-s2" && h.archived && !h.working),
+            "Item 7: oc-s2 (transcript_events only) must be indexed with archived=true, working=false"
+        );
+
+        // Hermes profiles (both apollo & legacy) must be searchable with archived/working flags
+        let hermes_hits = store.search(
+            &SessionSearchRequest {
+                query: "apollo".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            hermes_hits.iter().any(|h| h.session_id == "h-recent" && h.working && !h.archived),
+            "Item 6/7: Hermes apollo active session must have working=true, archived=false, got {:?}",
+            hermes_hits
+        );
+        assert!(
+            hermes_hits
+                .iter()
+                .any(|h| h.session_id == "h-arch" && h.archived && !h.working),
+            "Item 6/7: Hermes apollo archived session must have archived=true, working=false"
+        );
+
+        // Item 7: sessions list --recent 7 returns only recent sessions (excludes 30-day-old h-arch), newest first!
+        let recent = store.list_recent(&SessionListRequest {
+            recent_days: Some(7),
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            recent.iter().any(|h| h.session_id == "h-recent")
+                && recent.iter().any(|h| h.session_id == "oc-s1")
+                && !recent.iter().any(|h| h.session_id == "h-arch"),
+            "Item 7: list_recent(7) must include recent sessions and exclude 30-day-old h-arch, got {:?}",
+            recent.iter().map(|h| &h.session_id).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn indexes_and_searches_sessions_with_repo_agent_and_file_filters() -> Result<()> {
         let dir = tempdir()?;
         let store = SessionStore::open_or_create(dir.path())?;
@@ -1285,6 +1674,8 @@ mod tests {
                 timestamp_iso: "2026-12-23T00:00:00Z".to_owned(),
                 turn_count: 6,
                 redacted: false,
+                archived: false,
+                working: false,
             };
             let r2 = SessionRecord {
                 id: "entire::PNAD::abc123".to_owned(),
@@ -1303,6 +1694,8 @@ mod tests {
                 timestamp_iso: "2026-12-23T02:46:40Z".to_owned(),
                 turn_count: 4,
                 redacted: false,
+                archived: false,
+                working: false,
             };
             writer.add_document(session_to_doc(&r1, "t3::db", f))?;
             writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
