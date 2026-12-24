@@ -89,6 +89,11 @@ pub fn start_daemon() -> Result<()> {
 }
 
 pub async fn ensure_daemon_running(timeout: std::time::Duration) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let sock = memento_ipc::unix_socket_path(&data_dir());
+        memento_ipc::validate_unix_socket_path(&sock).map_err(anyhow::Error::msg)?;
+    }
     if wait_for_daemon_ready(std::time::Duration::from_millis(800))
         .await
         .is_ok()
@@ -102,7 +107,48 @@ pub async fn ensure_daemon_running(timeout: std::time::Duration) -> Result<()> {
 
     eprintln!("Starting mementod...");
     start_daemon()?;
-    wait_for_daemon_ready(timeout).await
+    wait_for_daemon_ready_after_start(timeout).await
+}
+
+async fn wait_for_daemon_ready_after_start(timeout: std::time::Duration) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut last_error = None;
+    let mut saw_pid = false;
+
+    while started.elapsed() < timeout {
+        match get("/health").await {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
+        let alive = daemon_process_is_alive();
+        if alive {
+            saw_pid = true;
+        } else if saw_pid || started.elapsed() >= std::time::Duration::from_secs(3) {
+            // Daemon exited early (e.g. bind failure or bad config) — fail immediately
+            // with log context instead of hanging for 90s.
+            let log_tail = read_daemon_log_tail();
+            if let Some(tail) = log_tail {
+                anyhow::bail!("mementod exited before becoming ready:\n{tail}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    match last_error {
+        Some(err) => Err(err).context("mementod did not become ready in time"),
+        None => Err(anyhow::anyhow!("mementod did not become ready in time")),
+    }
+}
+
+fn read_daemon_log_tail() -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir().join("mementod.log")).ok()?;
+    let lines: Vec<&str> = raw.lines().rev().take(8).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines.into_iter().rev().collect::<Vec<_>>().join("\n"))
 }
 
 fn daemon_process_is_alive() -> bool {
@@ -190,6 +236,7 @@ fn shell_quote(value: &str) -> String {
 #[cfg(unix)]
 async fn connect_stream() -> Result<UnixStream> {
     let socket = memento_ipc::unix_socket_path(&data_dir());
+    memento_ipc::validate_unix_socket_path(&socket).map_err(anyhow::Error::msg)?;
     UnixStream::connect(&socket)
         .await
         .with_context(|| format!("Cannot connect to mementod at {}", socket.display()))

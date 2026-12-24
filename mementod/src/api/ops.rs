@@ -1090,6 +1090,8 @@ pub struct CodeSearchRequest {
     #[serde(default = "default_code_limit")]
     pub limit: usize,
     #[serde(default)]
+    pub bm25_only: bool,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub client: Option<String>,
@@ -1124,7 +1126,7 @@ pub async fn code_search_post(
     let semantic_terms = mgr.semantic_expansion_terms(&req.query, 6).await;
     let code = Arc::clone(&layer.code);
     let outcome = tokio::task::spawn_blocking(move || {
-        code.search_rich(
+        code.search_rich_with_mode(
             &req.query,
             req.repo.as_deref(),
             req.kind.as_deref(),
@@ -1132,6 +1134,7 @@ pub async fn code_search_post(
             &semantic_terms,
             req.limit,
             3,
+            req.bm25_only,
         )
     })
     .await

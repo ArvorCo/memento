@@ -14,7 +14,7 @@ categories = ["text-processing", "data-structures"]
 
 [features]
 vault-search = ["dep:tantivy", "dep:unicode-normalization", "dep:whatlang"]
-code-memory = ["vault-search", "dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
+code-memory = ["vault-search", "dep:fastembed", "dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
 
 [dependencies]
 # Matrix / linear algebra
@@ -47,6 +47,7 @@ globset = "0.4"
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression", "columnar-zstd-compression", "zstd-compression", "stemmer"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 whatlang = { version = "0.18", optional = true }
+fastembed = { version = "8.1", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "hf-hub-native-tls", "fancy-regex"], optional = true }
 tree-sitter = { version = "0.25", optional = true }
 tree-sitter-rust = { version = "0.24", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }

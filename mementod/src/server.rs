@@ -83,6 +83,7 @@ pub fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 #[cfg(unix)]
 pub fn prepare_local_endpoint(data_dir: &Path) -> anyhow::Result<()> {
     let path = memento_ipc::unix_socket_path(data_dir);
+    memento_ipc::validate_unix_socket_path(&path).map_err(anyhow::Error::msg)?;
     // Also protect an already running daemon from an older version that did not lock.
     match std::os::unix::net::UnixStream::connect(&path) {
         Ok(_) => anyhow::bail!("another daemon already owns this socket"),
@@ -103,6 +104,7 @@ pub fn prepare_local_endpoint(_data_dir: &Path) -> anyhow::Result<()> {
 #[cfg(unix)]
 pub fn bind_local(data_dir: &Path) -> anyhow::Result<LocalListener> {
     let path = memento_ipc::unix_socket_path(data_dir);
+    memento_ipc::validate_unix_socket_path(&path).map_err(anyhow::Error::msg)?;
     Ok(LocalListener {
         inner: UnixListener::bind(&path)?,
         endpoint: path.display().to_string(),

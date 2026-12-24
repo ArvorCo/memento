@@ -1,18 +1,19 @@
 //! Structural Code Memory backed by Tree-sitter + multi-language AST extractors
 //! (Rust, TypeScript/TSX, JavaScript/JSX, Python, Swift, Kotlin, Go, Java, C/C++, Ruby,
-//! C#, PHP, SQL, Shell, Markdown) and a zero-RAM mmap Tantivy index with IDF-weighted
-//! rare-term coverage reranking, unindexed/stale warnings, and masked code snippets.
+//! C#, PHP, SQL, Shell, Markdown), zero-RAM mmap Tantivy whole-word BM25, and local
+//! multilingual ONNX embeddings (`fastembed`) fused via Reciprocal Rank Fusion (RRF),
+//! with automatic mtime/size staleness refresh and semantic/lexical masked snippets.
 
+pub mod embedder;
 pub mod extra_langs;
 pub mod parser;
-mod pt_en;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,8 +38,13 @@ use parser::{extract_file_symbols, CodeLang};
 const TOKENIZER_NAME: &str = "code_folded";
 const META_FILENAME: &str = "repo_meta.json";
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
-const MAX_SNIPPET_LINES: usize = 28;
-const MAX_SNIPPET_CHARS: usize = 1_100;
+const RANK1_SNIPPET_LINES: usize = 42;
+const RANK1_SNIPPET_CHARS: usize = 1_650;
+const RANK2_SNIPPET_LINES: usize = 15;
+const RANK2_SNIPPET_CHARS: usize = 700;
+const RANK3_SNIPPET_LINES: usize = 12;
+const RANK3_SNIPPET_CHARS: usize = 520;
+const AUTO_REFRESH_BUDGET_MS: u64 = 1_800;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -332,10 +338,12 @@ struct CodeStoreInner {
     index: Index,
     reader: IndexReader,
     fields: CodeFields,
+    vectors: embedder::VectorStore,
 }
 
 pub struct CodeStore {
     dir: PathBuf,
+    embedder: Arc<dyn embedder::SemanticEmbedder>,
     inner: Mutex<CodeStoreInner>,
 }
 
@@ -362,6 +370,14 @@ struct ScannedRepo {
 
 impl CodeStore {
     pub fn open_or_create(dir: &Path) -> Result<Self> {
+        let embedder = embedder::default_embedder(dir);
+        Self::open_or_create_with_embedder(dir, embedder)
+    }
+
+    pub fn open_or_create_with_embedder(
+        dir: &Path,
+        embedder: Arc<dyn embedder::SemanticEmbedder>,
+    ) -> Result<Self> {
         fs::create_dir_all(dir)?;
         #[cfg(unix)]
         {
@@ -384,6 +400,7 @@ impl CodeStore {
         let (expected_schema, _) = build_schema();
         let expected_field_count = expected_schema.fields().count();
         let index_dir = dir.join("tantivy");
+        let mut schema_recreated = false;
         let (index, fields) = if index_dir.join("meta.json").is_file() {
             match Index::open_in_dir(&index_dir).ok().and_then(|idx| {
                 if idx.schema().fields().count() != expected_field_count {
@@ -397,8 +414,7 @@ impl CodeStore {
                     (idx, fields)
                 }
                 None => {
-                    // Schema upgrade (adds `body_text` + Swift/Kotlin/Go/Java/C/C++/Ruby):
-                    // recreate clean Tantivy index + meta so repos re-index cleanly.
+                    schema_recreated = true;
                     let _ = fs::remove_dir_all(&index_dir);
                     persisted.repos.clear();
                     let _ = persist_meta(dir, &persisted.repos);
@@ -410,6 +426,12 @@ impl CodeStore {
             create_fresh_index(&index_dir)?
         };
 
+        let mut vectors = embedder::VectorStore::load(dir, embedder.model_id());
+        if schema_recreated {
+            vectors.clear();
+            let _ = vectors.save(dir);
+        }
+
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -417,11 +439,13 @@ impl CodeStore {
 
         Ok(Self {
             dir: dir.to_path_buf(),
+            embedder,
             inner: Mutex::new(CodeStoreInner {
                 repos: persisted.repos,
                 index,
                 reader,
                 fields,
+                vectors,
             }),
         })
     }
@@ -526,7 +550,8 @@ impl CodeStore {
             return Ok(Vec::new());
         }
 
-        type PrevRepoMap = HashMap<String, (HashMap<String, String>, HashMap<String, usize>)>;
+        type PrevRepoMap = HashMap<String, (HashMap<String, String>, HashMap<String, usize>, bool)>;
+        let embed_enabled = self.embedder.is_enabled();
         let prev_map: PrevRepoMap = {
             let guard = self
                 .inner
@@ -536,9 +561,15 @@ impl CodeStore {
                 .repos
                 .iter()
                 .map(|(k, m)| {
+                    let has_vecs =
+                        !embed_enabled || m.symbol_count == 0 || guard.vectors.has_repo_vectors(k);
                     (
                         k.clone(),
-                        (m.fingerprints.clone(), m.file_symbol_counts.clone()),
+                        (
+                            m.fingerprints.clone(),
+                            m.file_symbol_counts.clone(),
+                            has_vecs,
+                        ),
                     )
                 })
                 .collect()
@@ -548,7 +579,13 @@ impl CodeStore {
         let mut work_items: Vec<(usize, PendingFile)> = Vec::new();
         for (repo, root) in targets {
             let repo_key = repo.to_lowercase();
-            let (prev_fp, prev_counts) = prev_map.get(&repo_key).cloned().unwrap_or_default();
+            let (mut prev_fp, mut prev_counts, has_vecs) =
+                prev_map.get(&repo_key).cloned().unwrap_or_default();
+            if !has_vecs {
+                // Backfill semantic vectors cleanly when upgrading an existing Tantivy-only index.
+                prev_fp.clear();
+                prev_counts.clear();
+            }
             let mut s = scan_repo_files(repo, repo_key, root, prev_fp, prev_counts);
             let idx = scanned.len();
             for pf in std::mem::take(&mut s.pending) {
@@ -651,7 +688,61 @@ impl CodeStore {
             }
         }
 
-        // Single batched Tantivy commit.
+        // Build semantic embeddings for all updated/added symbols outside the store lock.
+        let mut vector_entries_to_upsert: Vec<embedder::VectorEntry> = Vec::new();
+        if self.embedder.is_enabled() {
+            let mut pending_meta: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut pending_passages: Vec<String> = Vec::new();
+            for (repo_idx, files) in parsed_per_repo.iter().enumerate() {
+                let repo_key = &scanned[repo_idx].repo_key;
+                for (rel, _stamp, recs) in files {
+                    let fk = format!("{repo_key}::{rel}");
+                    for (rec, full_body) in recs {
+                        if rec.kind.eq_ignore_ascii_case("doc") {
+                            continue;
+                        }
+                        let passage = embedder::build_function_passage(
+                            &split_identifier_words(&rec.qualified_name),
+                            &split_identifier_words(&rec.file_path),
+                            &rec.kind,
+                            &rec.signature,
+                            &rec.doc,
+                            full_body,
+                        );
+                        pending_meta.push((
+                            rec.id.clone(),
+                            fk.clone(),
+                            repo_key.clone(),
+                            rec.kind.to_lowercase(),
+                            rec.is_test,
+                        ));
+                        pending_passages.push(passage);
+                    }
+                }
+            }
+            if !pending_passages.is_empty() {
+                for (chunk_meta, chunk_passages) in
+                    pending_meta.chunks(256).zip(pending_passages.chunks(256))
+                {
+                    if let Ok(vecs) = self.embedder.embed_passages(chunk_passages) {
+                        for ((id, file_key, repo_ci, kind, is_test), vector) in
+                            chunk_meta.iter().zip(vecs)
+                        {
+                            vector_entries_to_upsert.push(embedder::VectorEntry {
+                                id: id.clone(),
+                                file_key: file_key.clone(),
+                                repo_ci: repo_ci.clone(),
+                                kind: kind.clone(),
+                                is_test: *is_test,
+                                vector,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single batched Tantivy + VectorStore commit.
         let mut guard = self
             .inner
             .lock()
@@ -659,6 +750,7 @@ impl CodeStore {
         let fields = guard.fields;
         let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 32_000_000)?;
         let mut out_stats = Vec::with_capacity(scanned.len());
+        let mut deleted_vector_keys: HashSet<String> = HashSet::new();
 
         for (repo_idx, mut s) in scanned.into_iter().enumerate() {
             let files_deleted = s.deleted_files.len();
@@ -668,12 +760,14 @@ impl CodeStore {
             for del_rel in &s.deleted_files {
                 let fk = format!("{}::{del_rel}", s.repo_key);
                 writer.delete_term(Term::from_field_text(fields.file_key, &fk));
+                deleted_vector_keys.insert(fk);
                 file_symbol_counts.remove(del_rel);
             }
 
             for (rel, stamp, recs) in std::mem::take(&mut parsed_per_repo[repo_idx]) {
                 let fk = format!("{}::{rel}", s.repo_key);
                 writer.delete_term(Term::from_field_text(fields.file_key, &fk));
+                deleted_vector_keys.insert(fk.clone());
                 let count = recs.len();
                 for (rec, full_body) in recs {
                     writer.add_document(symbol_to_doc(&rec, &full_body, &fk, fields))?;
@@ -699,6 +793,7 @@ impl CodeStore {
                     },
                 );
             } else {
+                guard.vectors.delete_repo(&s.repo_key);
                 guard.repos.remove(&s.repo_key);
             }
 
@@ -718,9 +813,219 @@ impl CodeStore {
         writer.commit()?;
         drop(writer);
         guard.reader.reload()?;
+        if !deleted_vector_keys.is_empty() || !vector_entries_to_upsert.is_empty() {
+            guard.vectors.delete_file_keys(&deleted_vector_keys);
+            guard.vectors.upsert_entries(vector_entries_to_upsert);
+            let _ = guard.vectors.save(&self.dir);
+        }
         persist_meta(&self.dir, &guard.repos)?;
 
         Ok(out_stats)
+    }
+
+    /// P0-3: Before answering a search/graph query, inspect `(mtime, size)` of indexed repo(s),
+    /// immediately remove deleted files, and incrementally re-index changed/added files within
+    /// `budget`. If more files changed than fit inside `budget`, return `"índice desatualizado: N arquivos"`.
+    fn refresh_stale_repos(
+        &self,
+        repo_filter: Option<&str>,
+        budget: Duration,
+    ) -> Result<Vec<String>> {
+        let started = Instant::now();
+        let wanted = repo_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        type RefreshTarget = (
+            String,
+            String,
+            PathBuf,
+            HashMap<String, String>,
+            HashMap<String, usize>,
+        );
+        type PendingDoc = (String, String, String, Vec<(CodeSymbolRecord, String)>);
+        type UpdatedMeta = (
+            String,
+            HashMap<String, String>,
+            HashMap<String, usize>,
+            usize,
+            Option<String>,
+        );
+
+        let targets: Vec<RefreshTarget> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+            guard
+                .repos
+                .iter()
+                .filter(|(k, _)| wanted.as_ref().is_none_or(|w| w == *k))
+                .filter_map(|(k, m)| {
+                    let root = PathBuf::from(&m.root);
+                    if root.is_dir() {
+                        Some((
+                            m.repo.clone(),
+                            k.clone(),
+                            root,
+                            m.fingerprints.clone(),
+                            m.file_symbol_counts.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut stale_warnings: Vec<String> = Vec::new();
+        let mut any_commit = false;
+        let mut deleted_keys: HashSet<String> = HashSet::new();
+        let mut pending_docs: Vec<PendingDoc> = Vec::new();
+        let mut updated_metas: Vec<UpdatedMeta> = Vec::new();
+
+        for (repo, repo_key, root, prev_fp, mut sym_counts) in targets {
+            let scanned = scan_repo_files(
+                repo.clone(),
+                repo_key.clone(),
+                root.clone(),
+                prev_fp,
+                sym_counts.clone(),
+            );
+            if scanned.pending.is_empty() && scanned.deleted_files.is_empty() {
+                continue;
+            }
+            any_commit = true;
+            let mut next_fp = scanned.next_fingerprints;
+            for del_rel in &scanned.deleted_files {
+                deleted_keys.insert(format!("{repo_key}::{del_rel}"));
+                sym_counts.remove(del_rel);
+            }
+
+            let mut remaining_unindexed = 0usize;
+            for pf in scanned.pending {
+                if started.elapsed() >= budget && !pending_docs.is_empty() {
+                    remaining_unindexed += 1;
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&pf.abs) {
+                    let source = String::from_utf8_lossy(&bytes);
+                    if let Ok(syms) = extract_file_symbols(pf.lang, &pf.rel, &source) {
+                        let recs = to_records(&repo, &pf.rel, pf.lang, syms);
+                        sym_counts.insert(pf.rel.clone(), recs.len());
+                        next_fp.insert(pf.rel.clone(), pf.stamp.clone());
+                        deleted_keys.insert(format!("{repo_key}::{}", pf.rel));
+                        pending_docs.push((repo_key.clone(), pf.rel, pf.stamp, recs));
+                    }
+                }
+            }
+            if remaining_unindexed > 0 {
+                stale_warnings.push(format!(
+                    "índice desatualizado: {remaining_unindexed} arquivos"
+                ));
+            }
+            updated_metas.push((
+                repo_key,
+                next_fp,
+                sym_counts,
+                scanned.files_scanned,
+                scanned.git_head,
+            ));
+        }
+
+        if !any_commit {
+            return Ok(stale_warnings);
+        }
+
+        // Embed newly parsed symbols (outside store lock) if embedder is active and within budget
+        let mut new_vectors: Vec<embedder::VectorEntry> = Vec::new();
+        if self.embedder.is_enabled() && !pending_docs.is_empty() {
+            let mut metas = Vec::new();
+            let mut passages = Vec::new();
+            for (repo_key, rel, _stamp, recs) in &pending_docs {
+                let fk = format!("{repo_key}::{rel}");
+                for (rec, full_body) in recs {
+                    if rec.kind.eq_ignore_ascii_case("doc") {
+                        continue;
+                    }
+                    passages.push(embedder::build_function_passage(
+                        &split_identifier_words(&rec.qualified_name),
+                        &split_identifier_words(&rec.file_path),
+                        &rec.kind,
+                        &rec.signature,
+                        &rec.doc,
+                        full_body,
+                    ));
+                    metas.push((
+                        rec.id.clone(),
+                        fk.clone(),
+                        repo_key.clone(),
+                        rec.kind.to_lowercase(),
+                        rec.is_test,
+                    ));
+                }
+            }
+            if !passages.is_empty() {
+                if let Ok(vecs) = self.embedder.embed_passages(&passages) {
+                    for ((id, file_key, repo_ci, kind, is_test), vector) in
+                        metas.into_iter().zip(vecs)
+                    {
+                        new_vectors.push(embedder::VectorEntry {
+                            id,
+                            file_key,
+                            repo_ci,
+                            kind,
+                            is_test,
+                            vector,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+        let fields = guard.fields;
+        let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+        for fk in &deleted_keys {
+            writer.delete_term(Term::from_field_text(fields.file_key, fk));
+        }
+        for (repo_key, rel, _stamp, recs) in pending_docs {
+            let fk = format!("{repo_key}::{rel}");
+            for (rec, full_body) in recs {
+                writer.add_document(symbol_to_doc(&rec, &full_body, &fk, fields))?;
+            }
+        }
+        writer.commit()?;
+        drop(writer);
+        guard.reader.reload()?;
+
+        guard.vectors.delete_file_keys(&deleted_keys);
+        if !new_vectors.is_empty() {
+            guard.vectors.upsert_entries(new_vectors);
+        }
+        let _ = guard.vectors.save(&self.dir);
+
+        let now_ts = now_unix_secs();
+        for (repo_key, next_fp, sym_counts, files_scanned, git_head) in updated_metas {
+            if let Some(m) = guard.repos.get_mut(&repo_key) {
+                m.fingerprints = next_fp;
+                m.symbol_count = sym_counts.values().sum();
+                m.file_symbol_counts = sym_counts;
+                m.file_count = files_scanned;
+                m.git_head = git_head;
+                m.indexed_at = now_ts;
+            }
+        }
+        persist_meta(&self.dir, &guard.repos)?;
+        Ok(stale_warnings)
     }
 
     /// Backwards-compatible search returning ranked `Vec<CodeHit>` (top 3 with masked snippets).
@@ -753,12 +1058,57 @@ impl CodeStore {
         limit: usize,
         snippet_top_k: usize,
     ) -> Result<CodeSearchOutcome> {
+        self.search_rich_with_mode(
+            query,
+            repo,
+            kind,
+            include_tests,
+            semantic_terms,
+            limit,
+            snippet_top_k,
+            false,
+        )
+    }
+
+    /// Rich code search with optional `bm25_only` ablation mode (disables dense vector
+    /// retrieval & semantic windowing for this query so pure-BM25 baselines can be measured).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_rich_with_mode(
+        &self,
+        query: &str,
+        repo: Option<&str>,
+        kind: Option<&str>,
+        include_tests: bool,
+        semantic_terms: &[(String, f64)],
+        limit: usize,
+        snippet_top_k: usize,
+        bm25_only: bool,
+    ) -> Result<CodeSearchOutcome> {
         let limit = limit.clamp(1, 50);
+
+        // P0-3: Auto-refresh stale/added/deleted files before answering!
+        let mut stale_warnings = self
+            .refresh_stale_repos(repo, Duration::from_millis(AUTO_REFRESH_BUDGET_MS))
+            .unwrap_or_default();
+
+        // Embed raw query once (outside store mutex) for both RRF dense retrieval and
+        // multilingual semantic snippet windowing.
+        let query_vec: Option<Vec<f32>> = if !bm25_only && self.embedder.is_enabled() {
+            self.embedder.embed_query(query).ok().flatten()
+        } else {
+            None
+        };
+
         let guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
-        let warnings = collect_repo_warnings(&guard.repos, repo);
+        let mut warnings = collect_repo_warnings(&guard.repos, repo);
+        for sw in stale_warnings.drain(..) {
+            if !warnings.contains(&sw) {
+                warnings.push(sw);
+            }
+        }
         if guard.repos.is_empty() {
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
@@ -769,7 +1119,7 @@ impl CodeStore {
         }
 
         let analyzed = analyze_code_query(query, kind);
-        if analyzed.groups.is_empty() {
+        if analyzed.groups.is_empty() && query_vec.is_none() {
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
@@ -780,22 +1130,39 @@ impl CodeStore {
 
         let fields = guard.fields;
         let searcher = guard.reader.searcher();
-        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        let repo_ci_filter = repo
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let kind_ci_filter = kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
 
-        if let Some(r) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        if let Some(ref r) = repo_ci_filter {
             musts.push((
                 Occur::Must,
                 Box::new(TermQuery::new(
-                    Term::from_field_text(fields.repo_ci, &r.to_lowercase()),
+                    Term::from_field_text(fields.repo_ci, r),
                     IndexRecordOption::Basic,
                 )),
             ));
         }
-        if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ref k) = kind_ci_filter {
             musts.push((
                 Occur::Must,
                 Box::new(TermQuery::new(
-                    Term::from_field_text(fields.kind, &k.to_lowercase()),
+                    Term::from_field_text(fields.kind, k),
+                    IndexRecordOption::Basic,
+                )),
+            ));
+        } else if !analyzed.wants_docs {
+            // P1-6: In `search_code`, exclude Markdown docs unless explicitly requested.
+            musts.push((
+                Occur::MustNot,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.kind, "doc"),
                     IndexRecordOption::Basic,
                 )),
             ));
@@ -810,14 +1177,13 @@ impl CodeStore {
             ));
         }
 
-        // Stage 1: Build high-recall Tantivy query without letting common words trigger `symbol_exact`.
+        // Track 1: Whole-word BM25 (exact identifiers, camelCase/snake_case subwords, phrase slop=2)
         let mut token_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         let mut query_token_set: HashSet<String> = HashSet::new();
 
         for g in &analyzed.groups {
             query_token_set.insert(g.primary.clone());
             if g.is_identifier {
-                // Exact symbol match bonus ONLY when the token looks like a code identifier!
                 token_shoulds.push((
                     Occur::Should,
                     Box::new(BoostQuery::new(
@@ -839,7 +1205,7 @@ impl CodeStore {
                 ));
             }
 
-            // Layer 4 (query-time synonyms & stem variants — strictly LOWER weight than exact tokens)
+            // Regular English inflection variants only (zero manual glossary!)
             for v in &g.variants {
                 if v != &g.primary {
                     query_token_set.insert(v.clone());
@@ -847,13 +1213,12 @@ impl CodeStore {
                         Occur::Should,
                         Box::new(BoostQuery::new(
                             multi_field_code_term(fields, v, false, false),
-                            0.42,
+                            0.45,
                         )),
                     ));
                 }
             }
 
-            // Light fuzzy fallback only on longer identifier-like or short queries
             if (g.is_identifier || analyzed.groups.len() <= 2) && g.primary.chars().count() >= 6 {
                 token_shoulds.push((
                     Occur::Should,
@@ -865,8 +1230,6 @@ impl CodeStore {
             }
         }
 
-        // Code search stays strictly EXACT (camelCase/snake_case subwords + exact phrase slop=2
-        // + call graph — NO natural-language stemming or accent-folding cascades on source code!).
         let phrase_words: Vec<String> = analyzed
             .groups
             .iter()
@@ -874,7 +1237,6 @@ impl CodeStore {
             .map(|g| g.primary.clone())
             .collect();
         if phrase_words.len() >= 2 {
-            // Adjacent exact code/doc bigrams with tight phrase slop = 2 (OR / Should)
             for pair in phrase_words.windows(2).take(8) {
                 for (field, boost) in [
                     (fields.symbol_text, 6.0_f32),
@@ -894,7 +1256,6 @@ impl CodeStore {
                     ));
                 }
             }
-            // Full 3-word phrase with slop = 2 for tight multi-word needles
             if phrase_words.len() == 3 {
                 for (field, boost) in [(fields.doc_text, 9.5_f32), (fields.body_text, 8.0_f32)] {
                     let terms: Vec<(usize, Term)> = phrase_words
@@ -911,39 +1272,54 @@ impl CodeStore {
             }
         }
 
-        if token_shoulds.is_empty() {
-            return Ok(CodeSearchOutcome {
-                hits: Vec::new(),
-                warnings,
-                low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
-            });
-        }
-        musts.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
-
-        // Gentle eigenvector semantic rerank boost (SHOULD — never hijacks lexical query)
-        let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for (sem, w) in semantic_terms.iter().take(6) {
-            let folded = fold_text(sem);
-            if *w >= 0.45 && folded.chars().count() >= 3 && !query_token_set.contains(&folded) {
-                let boost = (*w as f32 * 0.25).clamp(0.08, 0.30);
-                sem_shoulds.push((
-                    Occur::Should,
-                    Box::new(BoostQuery::new(
-                        multi_field_code_term(fields, &folded, false, false),
-                        boost,
-                    )),
-                ));
+        let bm25_top = if !token_shoulds.is_empty() {
+            musts.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
+            let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for (sem, w) in semantic_terms.iter().take(6) {
+                let folded = fold_text(sem);
+                if *w >= 0.45 && folded.chars().count() >= 3 && !query_token_set.contains(&folded) {
+                    let boost = (*w as f32 * 0.25).clamp(0.08, 0.30);
+                    sem_shoulds.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            multi_field_code_term(fields, &folded, false, false),
+                            boost,
+                        )),
+                    ));
+                }
             }
-        }
-        if !sem_shoulds.is_empty() {
-            musts.push((Occur::Should, Box::new(BooleanQuery::new(sem_shoulds))));
-        }
+            if !sem_shoulds.is_empty() {
+                musts.push((Occur::Should, Box::new(BooleanQuery::new(sem_shoulds))));
+            }
+            let q = BooleanQuery::new(musts);
+            let recall_k = limit.saturating_mul(24).clamp(240, 360);
+            searcher.search(&q, &TopDocs::with_limit(recall_k).order_by_score())?
+        } else {
+            Vec::new()
+        };
 
-        let q = BooleanQuery::new(musts);
-        let recall_k = limit.saturating_mul(24).clamp(360, 420);
-        let top = searcher.search(&q, &TopDocs::with_limit(recall_k).order_by_score())?;
-        if top.is_empty() {
+        // Track 2: Exact cosine search over local multilingual ONNX function embeddings
+        let dense_top: Vec<(String, f32)> = if let Some(ref qv) = query_vec {
+            let include_docs = analyzed.wants_docs || kind_ci_filter.as_deref() == Some("doc");
+            guard.vectors.search(
+                qv,
+                repo_ci_filter.as_deref(),
+                kind_ci_filter.as_deref(),
+                include_tests,
+                include_docs,
+                140,
+            )
+        } else {
+            Vec::new()
+        };
+        let dense_active = !dense_top.is_empty();
+        let dense_rank_map: HashMap<String, (usize, f32)> = dense_top
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, sim))| (id.clone(), (idx + 1, *sim)))
+            .collect();
+
+        if bm25_top.is_empty() && dense_top.is_empty() {
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
@@ -952,7 +1328,7 @@ impl CodeStore {
             });
         }
 
-        // Stage 2: Corpus-IDF weighted rare-term coverage reranking across all fields + file cohesion
+        // Corpus IDF for whole-word BM25 lexical scoring
         let total_docs = (searcher.num_docs() as f64).max(1.0);
         let term_df = |t: &str| -> u64 {
             searcher
@@ -973,35 +1349,8 @@ impl CodeStore {
             .enumerate()
             .map(|(gi, g)| {
                 let primary_df = group_primary_dfs[gi];
-                // Include morphological inflections (same English root prefix >= 4 chars, e.g.
-                // `recommending` -> `recommend`, `stored` -> `store`) so rare `-ing`/`-ed`
-                // suffixes don't get artificially huge IDF compared to genuine rare domain words.
-                let morph_df = g
-                    .variants
-                    .iter()
-                    .filter(|v| {
-                        let shared = g
-                            .primary
-                            .bytes()
-                            .zip(v.bytes())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        shared >= 4 || (g.primary.len() >= 4 && v.starts_with(&g.primary[..3]))
-                    })
-                    .map(|v| term_df(v))
-                    .max()
-                    .unwrap_or(0);
-                let direct_df = primary_df.max(morph_df);
-                let df = if direct_df > 0 {
-                    direct_df
-                } else {
-                    g.variants
-                        .iter()
-                        .map(|v| term_df(v))
-                        .filter(|&d| d > 0)
-                        .min()
-                        .unwrap_or(0)
-                };
+                let morph_df = g.variants.iter().map(|v| term_df(v)).max().unwrap_or(0);
+                let df = primary_df.max(morph_df);
                 let base_idf = ((total_docs + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
                 if g.is_identifier {
                     base_idf * 1.45
@@ -1015,6 +1364,9 @@ impl CodeStore {
         struct Candidate {
             rec: CodeSymbolRecord,
             bm25: f64,
+            bm25_rank: usize,
+            dense_rank: usize,
+            dense_sim: f32,
             matched_mask: Vec<bool>,
             weighted_cov: f64,
             path_cov: f64,
@@ -1023,22 +1375,69 @@ impl CodeStore {
             matched_count: usize,
             exact_ident_match: bool,
             exact_symbol_name_match: bool,
+            lexical_score: f64,
             final_score: f64,
         }
 
-        let max_bm25 = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
-        let mut cands: Vec<Candidate> = Vec::with_capacity(top.len());
+        let max_bm25 = bm25_top
+            .first()
+            .map(|(s, _)| *s as f64)
+            .unwrap_or(1.0)
+            .max(1e-6);
 
-        // Track file-level union of matched query term groups so multi-symbol files
-        // (e.g. `CacheEntry` field + `bootstrap` SQL + `put` logic in `response_cache.rs`)
-        // reinforce each other naturally!
-        let mut file_union_mask: HashMap<(String, String), Vec<bool>> = HashMap::new();
+        // Collect unique records from Track 1 (BM25) + Track 2 (Dense top-140)
+        let mut raw_records: Vec<(CodeSymbolRecord, f32)> =
+            Vec::with_capacity(bm25_top.len() + dense_top.len());
+        let mut seen_ids: HashSet<String> = HashSet::new();
 
-        for (raw_bm25, addr) in top {
+        for (raw_bm25, addr) in bm25_top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(rec) = doc_to_record(&doc, fields) else {
                 continue;
             };
+            // P0-3 safety net: never return a file that no longer exists on disk
+            if let Some(meta) = guard.repos.get(&rec.repo.to_lowercase()) {
+                if !Path::new(&meta.root).join(&rec.file_path).exists() {
+                    continue;
+                }
+            }
+            if seen_ids.insert(rec.id.clone()) {
+                raw_records.push((rec, raw_bm25));
+            }
+        }
+
+        // Bring in Dense-only candidates (crucial for cross-lingual Portuguese queries with 0 English overlap!)
+        for (sym_id, _) in &dense_top {
+            if seen_ids.contains(sym_id) {
+                continue;
+            }
+            let id_q = TermQuery::new(
+                Term::from_field_text(fields.id, sym_id),
+                IndexRecordOption::Basic,
+            );
+            if let Ok(found) = searcher.search(&id_q, &TopDocs::with_limit(1).order_by_score()) {
+                if let Some((_, addr)) = found.first() {
+                    if let Ok(doc) = searcher.doc::<TantivyDocument>(*addr) {
+                        if let Some(rec) = doc_to_record(&doc, fields) {
+                            if let Some(meta) = guard.repos.get(&rec.repo.to_lowercase()) {
+                                if !Path::new(&meta.root).join(&rec.file_path).exists() {
+                                    continue;
+                                }
+                            }
+                            if seen_ids.insert(rec.id.clone()) {
+                                raw_records.push((rec, 0.0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cands: Vec<Candidate> = Vec::with_capacity(raw_records.len());
+        let mut file_union_mask: HashMap<(String, String), Vec<bool>> = HashMap::new();
+
+        for (rec, raw_bm25) in raw_records {
+            let (dense_rank, dense_sim) = dense_rank_map.get(&rec.id).copied().unwrap_or((0, 0.0));
             let sym_tokens = token_set_for_text(&rec.symbol);
             let qual_tokens = token_set_for_text(&rec.qualified_name);
             let path_tokens = token_set_for_text(&rec.file_path);
@@ -1089,16 +1488,12 @@ impl CodeStore {
                     hit = true;
                     content_hit = true;
                 } else if !g.is_identifier && sym_lower == g.primary && g.primary.len() >= 3 {
-                    // Whole-word exact symbol match for the literal word the user typed
-                    // (e.g. `put` in `response cache put`) — never substring (`put` != `compute`)
-                    // and never for stemmed/synonym variants (`pairing` -> `pair`, `grafo` -> `graph`).
                     exact_symbol_name_match = true;
                 }
 
                 for term in std::iter::once(&g.primary).chain(g.variants.iter()) {
                     let is_primary = term == &g.primary;
-                    // Strictly decreasing weight: exact literal (1.00) > stemmed (0.82) > synonym (0.76)
-                    let mult = if is_primary { 1.0 } else { 0.78 };
+                    let mult = if is_primary { 1.0 } else { 0.80 };
                     if sym_tokens.contains(term) || qual_tokens.contains(term) {
                         let w = if g.is_identifier { 1.45 } else { 1.15 } * mult;
                         field_w = field_w.max(w);
@@ -1106,15 +1501,10 @@ impl CodeStore {
                         content_hit = true;
                     }
                     if stem_tokens.contains(term) {
-                        let is_translated_primary = group_primary_dfs[gi] == 0;
-                        let stem_mult = if is_primary || is_translated_primary {
-                            1.0
-                        } else {
-                            0.70
-                        };
+                        let stem_mult = if is_primary { 1.0 } else { 0.70 };
                         field_w = field_w.max(1.30 * stem_mult);
                         hit = true;
-                        if is_primary || is_translated_primary {
+                        if is_primary {
                             stem_hit = true;
                         } else {
                             dir_hit = true;
@@ -1167,7 +1557,8 @@ impl CodeStore {
                 }
             }
 
-            if matched_count == 0 {
+            // Keep candidate if it matched lexically OR via dense semantic embeddings
+            if matched_count == 0 && dense_rank == 0 {
                 continue;
             }
 
@@ -1184,6 +1575,9 @@ impl CodeStore {
             cands.push(Candidate {
                 rec,
                 bm25: (raw_bm25 as f64 / max_bm25).clamp(0.0, 1.0),
+                bm25_rank: 0,
+                dense_rank,
+                dense_sim,
                 matched_mask,
                 weighted_cov: (matched_idf / total_idf).clamp(0.0, 1.6),
                 path_cov: (path_matched_idf / total_idf).clamp(0.0, 1.0),
@@ -1192,6 +1586,7 @@ impl CodeStore {
                 matched_count,
                 exact_ident_match,
                 exact_symbol_name_match,
+                lexical_score: 0.0,
                 final_score: 0.0,
             });
         }
@@ -1205,9 +1600,7 @@ impl CodeStore {
             });
         }
 
-        // Cross-file-only 1-hop call-graph bridge for distinctive callees (`symbol_exact` df <= 3):
-        // Never bridge within the same file so private helpers (`compute_cache_key`) never steal
-        // rank #1 from the caller (`ResponseCache::put`) that actually answered the query.
+        // Cross-file-only 1-hop call-graph bridge for distinctive callees (`symbol_exact` df <= 3)
         let mut cross_file_caller_cov: HashMap<String, (f64, String)> = HashMap::new();
         for c in &cands {
             if c.weighted_cov >= 0.30 && !c.rec.calls.is_empty() {
@@ -1232,10 +1625,14 @@ impl CodeStore {
             }
         }
 
-        // Compute final score with file-level cohesion boost, cross-file call bridge,
-        // constant-value awareness, and code-over-doc bias.
-        let query_group_count = analyzed.groups.len();
+        let query_group_count = analyzed.groups.len().max(1);
+
+        // Compute Track 1 (BM25 + lexical coverage) score first so we can assign clean BM25 ranks for RRF.
         for c in &mut cands {
+            if c.matched_count == 0 {
+                c.lexical_score = 0.0;
+                continue;
+            }
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
             let mut file_extra_idf = 0.0f64;
             if let Some(fmask) = file_union_mask.get(&fk) {
@@ -1260,27 +1657,12 @@ impl CodeStore {
                 .filter(|(_, caller_path)| caller_path != &c.rec.file_path)
                 .map(|(cov, _)| (*cov * 0.24).min(0.20))
                 .unwrap_or(0.0);
-
-            let def_bonus = if c.exact_ident_match
-                && matches!(
-                    c.rec.kind.as_str(),
-                    "struct" | "enum" | "class" | "actor" | "trait" | "protocol" | "table"
-                ) {
-                0.08
-            } else {
-                0.0
-            };
-
             let const_bonus =
                 if analyzed.wants_const && c.rec.kind == "const" && c.content_matches >= 1 {
                     0.22
                 } else {
                     0.0
                 };
-
-            // BM25-style length normalization: gently dampen giant 140+ line catch-all
-            // functions (`run`, god ViewModels, 280-line orchestrators) so focused domain
-            // functions win on rare terms.
             let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
             let span_norm = if span_lines > 140 && !c.exact_ident_match {
                 1.0 / (1.0 + 0.55 * ((span_lines - 140) as f64 / 140.0))
@@ -1288,7 +1670,7 @@ impl CodeStore {
                 1.0
             };
 
-            let mut score = 0.54 * c.weighted_cov * span_norm
+            let mut lex = 0.54 * c.weighted_cov * span_norm
                 + 0.18 * distinct_ratio
                 + 0.10 * file_cohesion
                 + 0.20 * c.path_cov
@@ -1296,19 +1678,15 @@ impl CodeStore {
                 + 0.08 * c.bm25
                 + call_bridge
                 + exact_bonus
-                + def_bonus
                 + const_bonus;
 
-            // Penalize trivial 1–4 line boilerplate getters/labels (e.g. `fn title() -> "Secrets"`)
-            // and passive 1–2 line struct properties (`let estimatedTokensSaved: Int`) on behavioral
-            // multi-term questions unless the user asked for a constant/limit (`wants_const`).
             if query_group_count >= 3
                 && span_lines <= 4
                 && c.content_matches <= 1
                 && !c.exact_ident_match
                 && matches!(c.rec.kind.as_str(), "fn" | "method")
             {
-                score *= 0.72;
+                lex *= 0.72;
             }
             if query_group_count >= 4
                 && span_lines <= 2
@@ -1316,70 +1694,200 @@ impl CodeStore {
                 && !c.exact_ident_match
                 && matches!(c.rec.kind.as_str(), "const" | "field" | "property")
             {
-                score *= 0.74;
+                lex *= 0.74;
             }
-
-            // Penalize single-term matches on long multi-term questions
             if query_group_count >= 4
                 && c.matched_count == 1
                 && !c.exact_ident_match
                 && !c.exact_symbol_name_match
                 && call_bridge < 0.05
             {
-                score *= 0.42;
+                lex *= 0.42;
             }
-            // Code beats documentation unless the user explicitly asked for docs
-            if !analyzed.wants_docs && c.rec.kind == "doc" {
-                score *= 0.35;
-            }
-            // Mild preference for primary source code over helper scripts/examples/benchmarks
             let path_lower = c.rec.file_path.to_ascii_lowercase();
             if path_lower.starts_with("scripts/")
                 || path_lower.starts_with("examples/")
                 || path_lower.starts_with("benchmarks/")
             {
-                score *= 0.72;
+                lex *= 0.72;
+            }
+            c.lexical_score = lex;
+        }
+
+        // Assign BM25 ranks (1..=N) strictly over lexically-matched candidates
+        let mut lex_order: Vec<usize> = (0..cands.len())
+            .filter(|&i| cands[i].lexical_score > 0.0)
+            .collect();
+        lex_order.sort_by(|&a, &b| {
+            cands[b]
+                .lexical_score
+                .total_cmp(&cands[a].lexical_score)
+                .then_with(|| cands[a].rec.file_path.cmp(&cands[b].rec.file_path))
+                .then_with(|| cands[a].rec.line_start.cmp(&cands[b].rec.line_start))
+        });
+        for (rank0, idx) in lex_order.iter().enumerate() {
+            cands[*idx].bm25_rank = rank0 + 1;
+        }
+
+        let best_lex_cov = lex_order
+            .first()
+            .map(|&i| cands[i].weighted_cov)
+            .unwrap_or(0.0);
+        let top_dense_sim = dense_top.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let dense_baseline_sim = dense_top
+            .get(40)
+            .or_else(|| dense_top.last())
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let dense_margin = (top_dense_sim - dense_baseline_sim).max(0.0);
+
+        // Identify container types that own child methods/functions in the same file,
+        // supporting both nested blocks (Swift/Kotlin/TS/Python) and separate `impl Foo` /
+        // `extension Foo` blocks (Rust/Swift) matched via qualified_name prefix.
+        let is_child_of_container = |parent: &CodeSymbolRecord, child: &CodeSymbolRecord| -> bool {
+            if child.repo != parent.repo || child.file_path != parent.file_path {
+                return false;
+            }
+            if child.line_start >= parent.line_start && child.line_end <= parent.line_end {
+                return true;
+            }
+            let prefix_rust = format!("{}::", parent.symbol);
+            let prefix_dot = format!("{}.", parent.symbol);
+            child.qualified_name.starts_with(&prefix_rust)
+                || child.qualified_name.starts_with(&prefix_dot)
+        };
+        let mut container_has_child_fn: HashSet<usize> = HashSet::new();
+        for (pi, p) in cands.iter().enumerate() {
+            if is_container_kind(&p.rec.kind) {
+                for (ci, ch) in cands.iter().enumerate() {
+                    if ci != pi
+                        && matches!(ch.rec.kind.as_str(), "fn" | "method")
+                        && is_child_of_container(&p.rec, &ch.rec)
+                    {
+                        container_has_child_fn.insert(pi);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Reciprocal Rank Fusion (RRF, k = 16) combining whole-word BM25 + multilingual Dense
+        // embeddings. `lex_quality` requires BOTH IDF coverage and query-term fraction
+        // (`best_distinct_ratio`) so a non-English query containing 1-2 English technical
+        // loanwords (e.g. "SQLite", "LoRA", "URL") never lets BM25 drown out multilingual
+        // embeddings, while full-match English queries keep strong lexical precision.
+        const RRF_K: f64 = 16.0;
+        let max_lex_score = lex_order
+            .first()
+            .map(|&i| cands[i].lexical_score)
+            .unwrap_or(1.0)
+            .max(1e-6);
+        let best_distinct_ratio = lex_order
+            .first()
+            .map(|&i| cands[i].matched_count as f64 / query_group_count as f64)
+            .unwrap_or(0.0);
+        let term_factor =
+            (0.45 + 0.55 * (best_distinct_ratio / 0.40).clamp(0.0, 1.0)).clamp(0.45, 1.0);
+        let lex_quality = ((best_lex_cov / 0.65).clamp(0.0, 1.0) * term_factor).clamp(0.0, 1.0);
+        let w_bm25 = if dense_active {
+            0.35 + 1.25 * lex_quality
+        } else {
+            1.0
+        };
+        let w_dense = if dense_active {
+            1.20 - 0.15 * lex_quality
+        } else {
+            0.0
+        };
+        let rrf_norm = (w_bm25 + w_dense) / (RRF_K + 1.0);
+
+        for (ci, c) in cands.iter_mut().enumerate() {
+            let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
+            let mut score = if dense_active {
+                let rrf_bm25 = if c.bm25_rank > 0 {
+                    w_bm25 / (RRF_K + c.bm25_rank as f64)
+                } else {
+                    0.0
+                };
+                let rrf_dense = if c.dense_rank > 0 {
+                    w_dense / (RRF_K + c.dense_rank as f64)
+                } else {
+                    0.0
+                };
+                // Normalize RRF into ~[0.0, 1.0] + symmetric lexical/dense margin tie-breakers
+                let mut fused = (rrf_bm25 + rrf_dense) / rrf_norm.max(1e-6);
+                if c.lexical_score > 0.0 {
+                    let lex_rel = (c.lexical_score / max_lex_score).clamp(0.0, 1.0);
+                    fused += 0.28 * lex_rel * lex_quality;
+                }
+                if c.exact_ident_match {
+                    fused += 0.35;
+                } else if c.exact_symbol_name_match && query_group_count <= 4 {
+                    fused += 0.18;
+                }
+                if analyzed.wants_const
+                    && c.rec.kind == "const"
+                    && (c.content_matches >= 1 || c.dense_rank <= 15)
+                {
+                    fused += 0.14;
+                }
+                if c.dense_sim > 0.0 {
+                    fused += ((c.dense_sim - dense_baseline_sim).max(0.0) as f64 * 1.1).min(0.16);
+                }
+                fused
+            } else {
+                c.lexical_score
+            };
+
+            // P1-5: On behavioral questions ("how", "when", "what happens", "como", "quando",
+            // "o que acontece"), strongly prefer functions/methods over passive field-only types
+            // and short constants/fields even when their name appears in the question.
+            if analyzed.wants_behavior && !analyzed.wants_const {
+                if matches!(c.rec.kind.as_str(), "fn" | "method") {
+                    score *= 1.18;
+                } else if is_container_kind(&c.rec.kind) && !container_has_child_fn.contains(&ci) {
+                    score *= 0.60;
+                } else if !c.exact_ident_match
+                    && matches!(c.rec.kind.as_str(), "const" | "field" | "property" | "type")
+                {
+                    score *= if span_lines <= 3 { 0.62 } else { 0.78 };
+                }
+            } else if !analyzed.wants_const
+                && !c.exact_ident_match
+                && query_group_count >= 4
+                && span_lines <= 2
+                && matches!(c.rec.kind.as_str(), "const" | "field" | "property")
+            {
+                score *= 0.60;
+            }
+
+            // Never let markdown docs outrank source code when not explicitly requested
+            if !analyzed.wants_docs && c.rec.kind == "doc" {
+                score *= 0.25;
             }
 
             c.final_score = score;
         }
 
-        // P0-2: Prefer a specific child method/fn/const over its large enclosing container type
-        // (`class`/`struct`/`actor`/`enum`/`extension`) on multi-term queries (e.g. returning
-        // `PlanCardEngine.buildPlanCard` or `VaultGraphModel.noteLimit` instead of the whole class).
+        // P0-2: Prefer a specific child method/fn/const over its enclosing container type
+        // (`class`/`struct`/`actor`/`enum`/`extension`) on multi-term queries.
         if query_group_count >= 2 {
             let mut best_child_for_parent: Vec<(usize, usize)> = Vec::new();
             for (pi, parent) in cands.iter().enumerate() {
-                let is_container = matches!(
-                    parent.rec.kind.as_str(),
-                    "class"
-                        | "struct"
-                        | "actor"
-                        | "enum"
-                        | "trait"
-                        | "protocol"
-                        | "extension"
-                        | "interface"
-                );
+                let is_container = is_container_kind(&parent.rec.kind);
                 let parent_span = parent.rec.line_end.saturating_sub(parent.rec.line_start) + 1;
-                if !is_container || parent_span < 6 {
+                if !is_container || (parent_span < 6 && !container_has_child_fn.contains(&pi)) {
                     continue;
                 }
                 let mut best_ci: Option<usize> = None;
                 let mut best_child_score = 0.0f64;
                 for (ci, child) in cands.iter().enumerate() {
-                    if ci == pi
-                        || child.rec.file_path != parent.rec.file_path
-                        || child.rec.repo != parent.rec.repo
-                    {
+                    if ci == pi || !is_child_of_container(&parent.rec, &child.rec) {
                         continue;
                     }
                     if !matches!(child.rec.kind.as_str(), "method" | "fn" | "const") {
                         continue;
                     }
-                    // For compact structs (< 32 lines), keep the struct whole rather than replacing
-                    // it with its bare constructor (`init`) or passive property (`let`/`const`)
-                    // unless the user explicitly asked for a constant (`wants_const`).
                     if parent_span < 32
                         && (child.rec.symbol == "init"
                             || child.rec.qualified_name.ends_with(".init")
@@ -1387,9 +1895,9 @@ impl CodeStore {
                     {
                         continue;
                     }
-                    if child.rec.line_start >= parent.rec.line_start
-                        && child.rec.line_end <= parent.rec.line_end
-                        && (child.content_matches >= 1 || child.matched_count >= 2)
+                    if child.content_matches >= 1
+                        || child.matched_count >= 2
+                        || (child.dense_rank > 0 && child.dense_rank <= 30)
                     {
                         let effective = child.final_score
                             + if child.rec.kind == "const" && analyzed.wants_const {
@@ -1410,9 +1918,6 @@ impl CodeStore {
             for (pi, ci) in best_child_for_parent {
                 let parent_score = cands[pi].final_score;
                 let parent_had_exact = cands[pi].exact_ident_match;
-                // Only transfer the container's score when the user explicitly named the container
-                // type (e.g. `PlanCardEngine ...`) or the child is already nearly tied with it;
-                // never inflate a mediocre method of a giant class above a stronger sibling symbol.
                 if parent_had_exact {
                     if cands[ci].final_score <= parent_score {
                         cands[ci].final_score = parent_score + 0.04;
@@ -1434,24 +1939,34 @@ impl CodeStore {
                 .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
         });
 
-        // Low-confidence guard: refuse to pad junk when nothing reliable matches
+        // Low-confidence guard: refuse to pad junk when BOTH lexical & semantic signals are weak
         let best = &cands[0];
         let best_file_matches = file_union_mask
             .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
             .map(|m| m.iter().filter(|&&x| x).count())
             .unwrap_or(best.matched_count);
-        let is_low_conf = if query_group_count >= 3 {
-            best_file_matches < 2
-                && !best.exact_ident_match
-                && !best.exact_symbol_name_match
-                && best.weighted_cov < 0.28
+        let lex_ok = if query_group_count >= 3 {
+            best_file_matches >= 2
+                || best.exact_ident_match
+                || best.exact_symbol_name_match
+                || best.weighted_cov >= 0.28
         } else {
-            best.matched_count == 0
-                || (!best.exact_ident_match
-                    && !best.exact_symbol_name_match
-                    && best.weighted_cov < 0.22)
+            best.matched_count > 0
+                && (best.exact_ident_match
+                    || best.exact_symbol_name_match
+                    || best.weighted_cov >= 0.22)
         };
-        if is_low_conf {
+        let raw_word_count = query.split_whitespace().count();
+        let is_identifier_only_query = !analyzed.groups.is_empty()
+            && (raw_word_count <= 2 || analyzed.groups.len() <= 2)
+            && analyzed.groups.iter().all(|g| g.is_identifier)
+            && !analyzed.wants_behavior;
+        let dense_ok = dense_active
+            && !is_identifier_only_query
+            && top_dense_sim >= 0.790
+            && (dense_top.len() < 2 || dense_margin >= 0.014);
+
+        if !lex_ok && !dense_ok {
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
@@ -1494,10 +2009,10 @@ impl CodeStore {
         // caller and decisive callee appear in the top 3 WITH snippets!
         let mut promoted_callee = false;
         if unique_file_cands.len() > 3 && query_group_count >= 3 {
-            let mut top_callees: Vec<(String, String, Vec<bool>, bool)> = Vec::new();
+            let mut top_callees: Vec<(String, String, Vec<bool>, bool, bool)> = Vec::new();
             for (rank, top_c) in unique_file_cands.iter().take(3).enumerate() {
                 let span = top_c.rec.line_end.saturating_sub(top_c.rec.line_start) + 1;
-                let is_thin_wrapper = rank == 2 && span <= 16;
+                let is_thin_wrapper = span <= 18;
                 if rank == 2 && !is_thin_wrapper {
                     continue;
                 }
@@ -1514,6 +2029,7 @@ impl CodeStore {
                             k,
                             top_c.rec.file_path.clone(),
                             top_c.matched_mask.clone(),
+                            rank == 2 && is_thin_wrapper,
                             is_thin_wrapper,
                         ));
                     }
@@ -1532,35 +2048,46 @@ impl CodeStore {
                         .iter()
                         .any(|c| matches_callee(&c.rec.symbol.to_lowercase(), callee_k))
                 };
-                if let Some(callee_idx) = unique_file_cands
+                if let Some((callee_idx, caller_at_slot2)) = unique_file_cands
                     .iter()
                     .enumerate()
                     .skip(3)
                     .take(10)
-                    .find(|(_, cand)| {
+                    .find_map(|(i, cand)| {
                         let cand_sym = cand.rec.symbol.to_lowercase();
-                        cand.final_score >= rank3_score * 0.65
-                            && top_callees.iter().any(
-                                |(callee_k, caller_path, caller_mask, is_thin_wrapper)| {
-                                    !already_in_top3(callee_k)
-                                        && matches_callee(&cand_sym, callee_k)
-                                        && caller_path != &cand.rec.file_path
-                                        && (*is_thin_wrapper
-                                            || cand.matched_mask.iter().enumerate().any(
-                                                |(gi, &m)| {
-                                                    m && !caller_mask
-                                                        .get(gi)
-                                                        .copied()
-                                                        .unwrap_or(false)
-                                                },
-                                            ))
-                                },
-                            )
+                        if cand.final_score < rank3_score * 0.65 {
+                            return None;
+                        }
+                        top_callees.iter().find_map(
+                            |(callee_k, caller_path, caller_mask, at_slot2, is_thin_wrapper)| {
+                                if !already_in_top3(callee_k)
+                                    && matches_callee(&cand_sym, callee_k)
+                                    && caller_path != &cand.rec.file_path
+                                    && (*is_thin_wrapper
+                                        || cand.matched_mask.iter().enumerate().any(|(gi, &m)| {
+                                            m && !caller_mask.get(gi).copied().unwrap_or(false)
+                                        }))
+                                {
+                                    Some((i, *at_slot2))
+                                } else {
+                                    None
+                                }
+                            },
+                        )
                     })
-                    .map(|(i, _)| i)
                 {
-                    let promoted = unique_file_cands.remove(callee_idx);
-                    unique_file_cands.insert(2, promoted);
+                    // Never evict the caller itself out of top-3: if the caller was at slot #2,
+                    // replace slot #1 (moving the displaced non-caller to slot #3) so BOTH caller
+                    // and decisive callee stay in top-3 with snippets!
+                    if caller_at_slot2 {
+                        let promoted = unique_file_cands.remove(callee_idx);
+                        let displaced = unique_file_cands.remove(1);
+                        unique_file_cands.insert(1, promoted);
+                        unique_file_cands.insert(3, displaced);
+                    } else {
+                        let promoted = unique_file_cands.remove(callee_idx);
+                        unique_file_cands.insert(2, promoted);
+                    }
                     promoted_callee = true;
                 }
             }
@@ -1594,9 +2121,59 @@ impl CodeStore {
         }
 
         let mut selected: Vec<Candidate> = unique_file_cands.into_iter().take(limit).collect();
-        // P0-1: Allow a second non-overlapping symbol from a top file when it is strongly relevant
-        // (score >= 0.85 * rank3 or when fewer than `limit` distinct files matched).
+        // P0-1: Allow a second non-overlapping symbol from the #1 file into Top-3 when both are
+        // genuinely relevant (preferring direct same-file call links to #1, or a strong score
+        // >= 0.96 * rank3, or requested const/exact match). Only promote for #1 so slot #2 never
+        // steals slot #3 from a third relevant file.
         let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
+        let mut promoted_same_file_top3 = false;
+        if !promoted_callee && selected.len() >= 3 {
+            let top0_fk = (
+                selected[0].rec.repo.to_lowercase(),
+                selected[0].rec.file_path.clone(),
+            );
+            let top0_sym = selected[0].rec.symbol.to_lowercase();
+            let top0_calls = selected[0].rec.calls.clone();
+            let rank3_score = selected[2].final_score;
+
+            // Prefer direct same-file call-linked sibling of #1 first, then strong same-file fn/const
+            let promo_idx = overflow
+                .iter()
+                .enumerate()
+                .find(|(_, c)| {
+                    c.rec.repo.to_lowercase() == top0_fk.0
+                        && c.rec.file_path == top0_fk.1
+                        && c.final_score >= rank3_score * 0.82
+                        && (top0_calls
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&c.rec.symbol))
+                            || c.rec
+                                .calls
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&top0_sym)))
+                })
+                .or_else(|| {
+                    overflow.iter().enumerate().find(|(_, c)| {
+                        c.rec.repo.to_lowercase() == top0_fk.0
+                            && c.rec.file_path == top0_fk.1
+                            && ((c.final_score >= rank3_score * 0.96
+                                && matches!(c.rec.kind.as_str(), "fn" | "method"))
+                                || (c.final_score >= rank3_score * 0.95
+                                    && (c.rec.kind == "const" && analyzed.wants_const
+                                        || c.exact_symbol_name_match)))
+                    })
+                })
+                .map(|(i, _)| i);
+
+            if let Some(idx) = promo_idx {
+                let promo = overflow.remove(idx);
+                *per_file_extra.entry(top0_fk).or_default() += 1;
+                promoted_same_file_top3 = true;
+                selected.insert(2, promo);
+                selected.truncate(limit);
+            }
+        }
+        let _ = promoted_same_file_top3;
         for c in overflow {
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
             let cnt = per_file_extra.entry(fk).or_default();
@@ -1607,13 +2184,6 @@ impl CodeStore {
             {
                 *cnt += 1;
                 selected.push(c);
-            } else if selected.len() >= 3
-                && c.final_score >= selected[2].final_score * 0.95
-                && (c.rec.kind == "const" && analyzed.wants_const || c.exact_symbol_name_match)
-            {
-                *cnt += 1;
-                selected.insert(2, c);
-                selected.truncate(limit);
             }
         }
 
@@ -1645,11 +2215,18 @@ impl CodeStore {
             .collect();
 
         let mut hits = Vec::with_capacity(selected.len());
+        let embedder_ref = self.embedder.as_ref();
         for (rank, c) in selected.into_iter().enumerate() {
             let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
 
-            // Top 1–3 hits: attach real masked code snippet + neighbors; omit redundant doc/signature
-            // when snippet already shows the code. Rank 4+: compact 1-liner only.
+            // P1-4: Rank #1 gets up to 42 lines (so functions <= ~40 lines appear 100% complete
+            // without middle skips!), while ranks #2 and #3 tighten to keep total tokens compact.
+            let (max_lines, max_chars) = match rank {
+                0 => (RANK1_SNIPPET_LINES, RANK1_SNIPPET_CHARS),
+                1 => (RANK2_SNIPPET_LINES, RANK2_SNIPPET_CHARS),
+                _ => (RANK3_SNIPPET_LINES, RANK3_SNIPPET_CHARS),
+            };
+
             let (snippet, callers, related_tests, signature, doc) = if rank < snippet_top_k {
                 let (callers, related_tests) = query_symbol_neighbors(&searcher, fields, &c.rec);
                 let sym_name_tokens = token_set_for_text(&c.rec.qualified_name);
@@ -1664,7 +2241,14 @@ impl CodeStore {
                             c.rec.line_end,
                             &snippet_groups,
                             &sym_name_tokens,
-                            MAX_SNIPPET_LINES,
+                            max_lines,
+                            max_chars,
+                            query_vec.as_deref(),
+                            if embedder_ref.is_enabled() {
+                                Some(embedder_ref)
+                            } else {
+                                None
+                            },
                         )
                     });
                 let (sig, doc) = if snip.is_some() {
@@ -1707,6 +2291,7 @@ impl CodeStore {
     /// Resolve definitions, callers, callees, and related tests for a symbol in < 2 ms
     /// directly from mmap Tantivy inverted indexes (zero symbols held in RAM).
     pub fn graph(&self, symbol: &str, repo: Option<&str>) -> Result<CodeGraphResult> {
+        let _ = self.refresh_stale_repos(repo, Duration::from_millis(AUTO_REFRESH_BUDGET_MS));
         let guard = self
             .inner
             .lock()
@@ -1847,6 +2432,7 @@ impl CodeStore {
 /// Read up to `max_lines` of source code for a symbol, centered on the sliding window
 /// with the highest IDF²-weighted distinct rare-term coverage (whole-word, including comments &
 /// strings, discounting terms already present in the symbol's own name), with all secrets masked.
+#[allow(clippy::too_many_arguments)]
 fn read_masked_snippet(
     repo_root: &Path,
     rel_path: &str,
@@ -1855,6 +2441,9 @@ fn read_masked_snippet(
     snippet_groups: &[(Vec<String>, f64)],
     sym_name_tokens: &HashSet<String>,
     max_lines: usize,
+    max_chars: usize,
+    query_vec: Option<&[f32]>,
+    embedder: Option<&dyn embedder::SemanticEmbedder>,
 ) -> Option<String> {
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path).ok()?;
@@ -1873,7 +2462,7 @@ fn read_masked_snippet(
         end0 = start0;
     }
     // For tiny 1–4 line declarations (e.g. `const`, `static let`), include up to 2 leading
-    // doc/comment lines and up to 5 trailing lines (showing sibling constants like MIN/MAX TTL).
+    // doc/comment or sibling constant lines and up to 5 trailing lines (showing sibling constants).
     if end0.saturating_sub(start0) <= 3 {
         let mut lead = start0;
         while lead > 0 && start0 - lead < 2 {
@@ -1883,6 +2472,11 @@ fn read_masked_snippet(
                 || prev.starts_with("/*")
                 || prev.starts_with('*')
                 || prev.starts_with('@')
+                || prev.starts_with("pub const ")
+                || prev.starts_with("const ")
+                || prev.starts_with("static ")
+                || prev.starts_with("public static let ")
+                || prev.starts_with("let ")
             {
                 lead -= 1;
             } else {
@@ -1898,25 +2492,28 @@ fn read_masked_snippet(
     if span_len <= max_lines {
         selected_lines.extend(start0..=end0);
     } else {
-        // Keep only a tight declaration header (<= 3 lines, stopping once `{` appears) so we
-        // spend almost the entire snippet budget on the lines that actually answer the question.
-        let mut head_end = start0;
+        // Locate the true end of the function signature (`{` or `:` for Python) up to 10 lines
+        // down so parameter declarations are never mistaken for the answering body lines, while
+        // still keeping the rendered header compact (<= 3 lines).
+        let mut sig_end = start0;
         for (idx, line) in lines
             .iter()
             .enumerate()
-            .take((start0 + 2).min(end0) + 1)
+            .take((start0 + 10).min(end0) + 1)
             .skip(start0)
         {
-            head_end = idx;
-            if line.contains('{') {
+            sig_end = idx;
+            let trimmed = line.trim_end();
+            if trimmed.contains('{') || (trimmed.ends_with(':') && idx > start0) {
                 break;
             }
         }
+        let head_end = sig_end.min(start0 + 2);
         selected_lines.extend(start0..=head_end);
 
         let remaining = max_lines.saturating_sub(selected_lines.len());
-        if remaining > 0 && head_end < end0 {
-            let body_start = head_end + 1;
+        if remaining > 0 && sig_end < end0 {
+            let body_start = sig_end + 1;
             let body_len = end0 - body_start + 1;
             // Pre-compute effective per-group weight (discount terms already in the symbol name
             // so novel decision terms like `idle`, `busy`, `div_ceil`, `budget` anchor the window).
@@ -1978,9 +2575,11 @@ fn read_masked_snippet(
                 })
                 .collect();
 
-            // Tight 16-line focus window (fits comfortably inside MAX_SNIPPET_CHARS) maximizing
-            // IDF²-weighted DISTINCT query groups + decision-line density.
-            let win_size = remaining.min(16).min(body_len);
+            // Hybrid lexical + multilingual semantic sliding window for functions larger than
+            // `max_lines`: lexical IDF² + decision-line density combined with multilingual cosine
+            // similarity over candidate windows so Portuguese or conceptual queries center on the
+            // exact answering lines even with 0 lexical overlap!
+            let win_size = remaining.min(28).min(body_len);
             let mut best_win_start = 0usize;
             let mut best_win_score = -1.0f64;
             let mut best_peak_line = 0usize;
@@ -1991,7 +2590,11 @@ fn read_masked_snippet(
                     best_peak_line = li;
                 }
             }
-            for w0 in 0..=body_len.saturating_sub(win_size) {
+
+            let max_w0 = body_len.saturating_sub(win_size);
+            let mut lex_win_scores: Vec<f64> = Vec::with_capacity(max_w0 + 1);
+            let mut max_lex_win = 0.0f64;
+            for w0 in 0..=max_w0 {
                 let mut distinct_score = 0.0f64;
                 for &(terms, w) in &eff_groups {
                     if line_tokens[w0..w0 + win_size]
@@ -2004,32 +2607,102 @@ fn read_masked_snippet(
                 let decision_density: f64 =
                     line_scores[w0..w0 + win_size].iter().sum::<f64>() * 0.55;
                 let total = distinct_score + decision_density;
-                if total > best_win_score {
-                    best_win_score = total;
-                    best_win_start = w0;
+                if total > max_lex_win {
+                    max_lex_win = total;
+                }
+                lex_win_scores.push(total);
+            }
+
+            // Semantic window scoring (batched in one ONNX call over <= 10 strided windows)
+            let mut sem_chosen: Option<usize> = None;
+            if let (Some(qv), Some(emb)) = (query_vec, embedder) {
+                if max_w0 > 0 {
+                    let stride = (win_size / 2).max(5);
+                    let mut cand_starts: Vec<usize> = Vec::new();
+                    let mut s = 0usize;
+                    while s < max_w0 && cand_starts.len() < 9 {
+                        cand_starts.push(s);
+                        s += stride;
+                    }
+                    if cand_starts.last().copied() != Some(max_w0) {
+                        cand_starts.push(max_w0);
+                    }
+                    let passages: Vec<String> = cand_starts
+                        .iter()
+                        .map(|&w0| {
+                            let abs0 = body_start + w0;
+                            let abs1 = (abs0 + win_size - 1).min(end0);
+                            lines[abs0..=abs1].join("\n")
+                        })
+                        .collect();
+                    if let Ok(vecs) = emb.embed_passages(&passages) {
+                        if vecs.len() == cand_starts.len() {
+                            let sims: Vec<f64> = vecs
+                                .iter()
+                                .map(|v| embedder::dot_product(qv, v) as f64)
+                                .collect();
+                            let min_s = sims.iter().copied().fold(f64::INFINITY, f64::min);
+                            let max_s = sims.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let span_s = max_s - min_s;
+                            // Only let semantic contrast outweigh strong lexical evidence when
+                            // the embedding model actually separates the windows (avoid amplifying
+                            // tiny cosine jitter into a 0..1 score).
+                            let sem_conf = (span_s / 0.035).clamp(0.0, 1.0);
+                            let safe_span = span_s.max(1e-6);
+
+                            let mut best_hybrid = -1.0f64;
+                            let mut best_w = 0usize;
+                            for (&w0, &sim) in cand_starts.iter().zip(sims.iter()) {
+                                let sem_norm = (sim - min_s) / safe_span;
+                                let lex_norm = if max_lex_win > 0.0 {
+                                    lex_win_scores[w0] / max_lex_win
+                                } else {
+                                    0.0
+                                };
+                                let hybrid = if max_lex_win > 0.0 {
+                                    let w_sem = 0.45 * sem_conf;
+                                    (1.0 - w_sem) * lex_norm + w_sem * sem_norm
+                                } else {
+                                    sem_norm
+                                };
+                                if hybrid > best_hybrid {
+                                    best_hybrid = hybrid;
+                                    best_w = w0;
+                                }
+                            }
+                            if max_lex_win <= 0.0 || sem_conf >= 0.30 {
+                                sem_chosen = Some(best_w);
+                            }
+                        }
+                    }
                 }
             }
 
-            let chosen_start = if best_win_score > 0.0 {
-                // Re-center around the peak line inside the winning window
-                let mut local_best = best_win_start;
-                let mut local_max = -1.0f64;
-                for (offset, &sc) in line_scores[best_win_start..best_win_start + win_size]
-                    .iter()
-                    .enumerate()
-                {
-                    if sc > local_max {
-                        local_max = sc;
-                        local_best = best_win_start + offset;
+            let chosen_start = if let Some(sw) = sem_chosen {
+                sw
+            } else {
+                for (w0, &total) in lex_win_scores.iter().enumerate() {
+                    if total > best_win_score {
+                        best_win_score = total;
+                        best_win_start = w0;
                     }
                 }
-                local_best
-                    .saturating_sub(win_size / 3)
-                    .min(body_len.saturating_sub(win_size))
-            } else {
-                best_peak_line
-                    .saturating_sub(win_size / 3)
-                    .min(body_len.saturating_sub(win_size))
+                if best_win_score > 0.0 {
+                    let mut local_best = best_win_start;
+                    let mut local_max = -1.0f64;
+                    for (offset, &sc) in line_scores[best_win_start..best_win_start + win_size]
+                        .iter()
+                        .enumerate()
+                    {
+                        if sc > local_max {
+                            local_max = sc;
+                            local_best = best_win_start + offset;
+                        }
+                    }
+                    local_best.saturating_sub(win_size / 3).min(max_w0)
+                } else {
+                    best_peak_line.saturating_sub(win_size / 3).min(max_w0)
+                }
             };
             let abs_start = body_start + chosen_start;
             let abs_end = (abs_start + win_size - 1).min(end0);
@@ -2054,7 +2727,7 @@ fn read_masked_snippet(
             line_text.to_owned()
         };
         let formatted = format!("{}: {}\n", idx + 1, trimmed_line);
-        if out.len() + formatted.len() > MAX_SNIPPET_CHARS && !out.is_empty() {
+        if out.len() + formatted.len() > max_chars && !out.is_empty() {
             out.push_str("  ...\n");
             break;
         }
@@ -2584,6 +3257,14 @@ struct AnalyzedQuery {
     groups: Vec<QueryTermGroup>,
     wants_docs: bool,
     wants_const: bool,
+    wants_behavior: bool,
+}
+
+fn is_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "class" | "struct" | "actor" | "enum" | "trait" | "protocol" | "extension" | "interface"
+    )
 }
 
 fn looks_like_identifier(raw: &str) -> bool {
@@ -2677,75 +3358,8 @@ fn stem_variants(word: &str) -> Vec<String> {
             push(format!("{stem}t"));
         }
     }
-    if let Some(stem) = word.strip_suffix("oes") {
-        if stem.len() >= 3 {
-            push(format!("{stem}ao"));
-        }
-    }
-    // General CS/engineering concept bridges (high-precision terms only; avoid high-df noise words)
-    let concepts: &[&str] = match word {
-        "twice" | "repeated" | "duplicate" | "duplicates" | "duplicado" | "duas" => {
-            &["idempotency", "idempotent", "replay", "duplicate", "dedup"]
-        }
-        "drop" | "drops" | "dropped" | "disconnect" | "lost" | "losing" => &[
-            "lost",
-            "losing",
-            "unreachable",
-            "reconnect",
-            "replay",
-            "idempotency",
-        ],
-        "leak" | "leaking" | "leaks" | "vazar" | "vazamento" => &[
-            "redact",
-            "redacted",
-            "scrub",
-            "scrubber",
-            "privacy",
-            "sensitive",
-            "vault",
-        ],
-        "protection" | "protections" | "protect" | "protecao" | "protecoes" => &[
-            "protected",
-            "privacy",
-            "redact",
-            "scrub",
-            "vault",
-            "firewall",
-            "sanitize",
-        ],
-        "reject" | "rejects" | "rejected" | "rejeita" => &[
-            "invalid",
-            "deny",
-            "denied",
-            "untrusted",
-            "private",
-            "forbid",
-        ],
-        "busy" | "ocupado" => &["busy", "overloaded", "ocupado"],
-        "idle" | "livre" | "ocioso" => &["idle", "livre", "fallback"],
-        "contract" | "contracts" | "contrato" | "contratos" => {
-            &["contract", "contracts", "schema", "snapshot"]
-        }
-        "decided" | "decide" | "decides" => &["estimated", "compute", "calculate"],
-        "maximum" | "max" | "most" => &["limit", "max", "cap", "most"],
-        "minimum" | "min" => &["min", "floor"],
-        "live" | "long" | "expires" | "expire" | "expiry" | "lifetime" => {
-            &["ttl", "seconds", "expire", "expires", "duration"]
-        }
-        "drawn" | "draw" | "render" | "rendered" => &["draw", "render", "canvas", "graph", "limit"],
-        _ => &[],
-    };
-    for &c in concepts {
-        push(c.to_owned());
-    }
-    // General Portuguese -> English software engineering expansion + query-time synonyms
-    // (including hot-reloaded `$MEMENTO_DATA_DIR/config/synonyms.toml` and ES/FR/DE/ZH -> EN)
-    for en in pt_en::pt_to_en_terms(word) {
-        push(en.to_owned());
-    }
-    for syn in crate::lang_stem::query_time_synonyms(word) {
-        push(syn);
-    }
+    // Zero manual concept/PT->EN glossary: cross-lingual and conceptual retrieval is handled
+    // genuinely by local multilingual ONNX embeddings fused with whole-word BM25 via RRF.
     out
 }
 
@@ -2809,40 +3423,74 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
                     | "roadmap"
                     | "changelog"
                     | "adr"
-                    | "markdown"
             )
         });
-    let wants_const = kind.is_some_and(|k| k.eq_ignore_ascii_case("const"))
-        || lowered_raw.iter().any(|w| {
+
+    let asks_type = lowered_raw.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "struct" | "schema" | "fields" | "columns" | "campos" | "colunas" | "tabela" | "table"
+        )
+    });
+    let asks_quantity_or_duration = lowered_raw.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("how", "long")
+                | ("how", "many")
+                | ("how", "much")
+                | ("quanto", "tempo")
+                | ("quantos", _)
+                | ("quantas", _)
+        )
+    });
+    let wants_behavior = !asks_type
+        && !asks_quantity_or_duration
+        && lowered_raw.iter().any(|w| {
             matches!(
                 w.as_str(),
-                "max"
-                    | "maximum"
-                    | "maximo"
-                    | "min"
-                    | "minimum"
-                    | "minimo"
-                    | "limit"
-                    | "limite"
-                    | "ttl"
-                    | "expire"
-                    | "expires"
-                    | "expirar"
-                    | "long"
-                    | "live"
-                    | "tempo"
-                    | "timeout"
-                    | "default"
-                    | "padrao"
-                    | "const"
-                    | "constant"
-                    | "constante"
-                    | "constantes"
-                    | "definido"
-                    | "set"
-                    | "cap"
+                "how"
+                    | "when"
+                    | "why"
+                    | "happens"
+                    | "happen"
+                    | "does"
+                    | "como"
+                    | "quando"
+                    | "acontece"
+                    | "funciona"
+                    | "porque"
             )
         });
+    let explicit_const_word = lowered_raw.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "const" | "constant" | "constante" | "constantes" | "ttl"
+        )
+    });
+    let wants_const = kind.is_some_and(|k| k.eq_ignore_ascii_case("const"))
+        || explicit_const_word
+        || (!wants_behavior
+            && (asks_quantity_or_duration
+                || lowered_raw.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "max"
+                            | "maximum"
+                            | "maximo"
+                            | "min"
+                            | "minimum"
+                            | "minimo"
+                            | "limit"
+                            | "limite"
+                            | "expire"
+                            | "expires"
+                            | "expirar"
+                            | "timeout"
+                            | "default"
+                            | "padrao"
+                            | "cap"
+                    )
+                })));
 
     let non_stop_raw_count = lowered_raw
         .iter()
@@ -2922,6 +3570,7 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
         groups,
         wants_docs,
         wants_const,
+        wants_behavior,
     }
 }
 
@@ -3671,6 +4320,277 @@ pub fn compute_cache_key(a: &str) -> String { a.to_owned() }
         );
         assert!(out.hits.is_empty());
         assert_eq!(out.notice.as_deref(), Some("nada confiável encontrado"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_3_stale_index_auto_reindexes_added_modified_and_deleted_files() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        let alpha = repo_dir.path().join("src/alpha.rs");
+        fs::write(&alpha, "pub fn old_worker_task() -> i32 { 1 }\n")?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // 1. Append a brand new function to an already-indexed file without calling index_repo
+        fs::write(
+            &alpha,
+            "pub fn old_worker_task() -> i32 { 1 }\npub fn brand_new_scheduler_fn() -> i32 { 42 }\n",
+        )?;
+        let out_added = store.search_rich(
+            "brand_new_scheduler_fn",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(
+            out_added
+                .hits
+                .iter()
+                .any(|h| h.symbol == "brand_new_scheduler_fn"),
+            "modified file with new function must be found automatically, got {:?}",
+            out_added.hits
+        );
+
+        // 2. Add a brand new file
+        let beta = repo_dir.path().join("src/beta.rs");
+        fs::write(&beta, "pub fn freshly_created_handler() -> bool { true }\n")?;
+        let out_new_file = store.search_rich(
+            "freshly_created_handler",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(
+            out_new_file
+                .hits
+                .iter()
+                .any(|h| h.symbol == "freshly_created_handler"),
+            "newly created file must be indexed automatically, got {:?}",
+            out_new_file.hits
+        );
+
+        // 3. Delete alpha.rs -> old_worker_task must NEVER still be returned!
+        fs::remove_file(&alpha)?;
+        let out_deleted =
+            store.search_rich("old_worker_task", Some("demo"), None, false, &[], 5, 3)?;
+        assert!(
+            !out_deleted
+                .hits
+                .iter()
+                .any(|h| h.file_path.contains("alpha.rs")),
+            "deleted file must NEVER be returned after removal, got {:?}",
+            out_deleted.hits
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_4_rank1_function_under_40_lines_is_shown_complete_without_skipping() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("Sources"))?;
+        // 35-line function modeled after ensureCompanionPanel (lines 1-35) where
+        // the positioning logic is in lines 8-15 and other mentions are near the bottom.
+        let mut lines = vec![
+            "final class MacSkydiveOverlayManager {".to_string(),
+            "    func ensureCompanionPanel(frame: CGRect) {".to_string(),
+        ];
+        for i in 0..5 {
+            lines.push(format!("        let step{i} = prepareOverlayState({i})"));
+        }
+        lines.push("        let anchorX = frame.maxX - panelWidth - 16".to_string());
+        lines.push("        let anchorY = frame.minY + screenMargin".to_string());
+        lines.push("        panel.setFrameOrigin(NSPoint(x: anchorX, y: anchorY))".to_string());
+        for i in 0..20 {
+            lines.push(format!("        // companion panel sync detail {i}"));
+        }
+        lines.push("        panel.orderFrontRegardless()".to_string());
+        lines.push("    }".to_string());
+        lines.push("}".to_string());
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/MacSkydiveOverlayManager.swift"),
+            lines.join("\n"),
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+        let out = store.search_rich(
+            "ensureCompanionPanel companion panel sync detail",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(!out.hits.is_empty());
+        let top = &out.hits[0];
+        let snip = top.snippet.as_deref().unwrap_or("");
+        assert!(
+            snip.contains("setFrameOrigin"),
+            "rank #1 function <= 40 lines must be shown complete without skipping middle lines:\n{snip}"
+        );
+        assert!(
+            !snip.contains("..."),
+            "rank #1 function <= 40 lines must not contain ellipsis skips:\n{snip}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_5_behavioral_question_prefers_function_over_field_only_struct_named_in_query(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/ledger.rs"),
+            r#"
+pub struct InvoiceLedger {
+    pub account_id: String,
+    pub pending_entries: Vec<i64>,
+    pub reconciled_at: i64,
+}
+
+/// Reconciles pending entries on an InvoiceLedger and updates reconciled_at.
+pub fn reconcile_pending_entries(ledger: &mut InvoiceLedger, now: i64) -> i64 {
+    let total: i64 = ledger.pending_entries.drain(..).sum();
+    ledger.reconciled_at = now;
+    total
+}
+"#,
+        )?;
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        for q in [
+            "how does InvoiceLedger reconcile pending entries",
+            "o que acontece quando InvoiceLedger reconcilia entries",
+        ] {
+            let hits = store.search(q, Some("demo"), None, false, &[], 5)?;
+            assert_eq!(
+                hits.first().map(|h| h.symbol.as_str()),
+                Some("reconcile_pending_entries"),
+                "behavioral query `{q}` must prefer function over passive field-only struct, got {:?}",
+                hits.iter().map(|h| (&h.symbol, &h.kind, h.score)).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_6_docs_never_outrank_source_code_in_search_code() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("docs"))?;
+        fs::create_dir_all(repo_dir.path().join("src/components"))?;
+        fs::write(
+            repo_dir.path().join("docs/SETUP.md"),
+            "# Checkout Payment Setup\n\nConfigure checkout payment stripe webhook component keys.\nCheckout payment component status ready.\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("docs/STATUS.md"),
+            "# Checkout Payment Status\n\nCheckout payment stripe webhook component is live in prod.\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("src/components/CheckoutForm.tsx"),
+            r#"
+export function CheckoutForm({ amount }: { amount: number }) {
+    const label = "Submit checkout payment";
+    return <form>{label}: {amount}</form>;
+}
+"#,
+        )?;
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let hits = store.search(
+            "checkout payment component",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert_eq!(
+            hits.first().map(|h| h.file_path.as_str()),
+            Some("src/components/CheckoutForm.tsx"),
+            "source code component must rank #1 ahead of .md setup/status docs, got {:?}",
+            hits.iter()
+                .map(|h| (&h.file_path, &h.kind, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            hits.iter().all(|h| h.kind != "doc"),
+            "search_code must exclude markdown docs unless explicitly requested, got {:?}",
+            hits.iter()
+                .map(|h| (&h.file_path, &h.kind))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_1_and_2_zero_overlap_portuguese_via_multilingual_embeddings_without_glossary(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/finance.rs"),
+            r#"
+/// Splits each monthly installment between interest charge and principal balance.
+pub fn calculate_mortgage_amortization(principal: f64, annual_rate: f64, months: u32) -> (f64, f64) {
+    let monthly_rate = annual_rate / 12.0;
+    let interest_part = principal * monthly_rate;
+    let label = "monthly principal schedule";
+    let _ = (label, months);
+    let payment = principal * (monthly_rate / (1.0 - (1.0 + monthly_rate).powi(-(months as i32))));
+    (interest_part, payment - interest_part)
+}
+
+/// Computes the next lunar eclipse visibility window for a geographic observer.
+pub fn compute_lunar_eclipse_window(latitude_deg: f64, longitude_deg: f64) -> u64 {
+    let _ = (latitude_deg, longitude_deg);
+    3600
+}
+
+/// Validates customs tariff duty rate for an international freight shipment.
+pub fn validate_shipping_customs_tariff(country_iso: &str, declared_cents: u64) -> u64 {
+    let _ = country_iso;
+    declared_cents / 10
+}
+"#,
+        )?;
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // Zero lexical overlap between Portuguese query and English finance code — NO glossary!
+        let pt_hits = store.search(
+            "como é dividido o pagamento mensal entre juros e saldo devedor",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert_eq!(
+            pt_hits.first().map(|h| h.symbol.as_str()),
+            Some("calculate_mortgage_amortization"),
+            "multilingual embeddings + RRF must rank calculate_mortgage_amortization #1 in PT with 0 glossary, got {:?}",
+            pt_hits.iter().map(|h| (&h.symbol, h.score)).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

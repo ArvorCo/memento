@@ -2,9 +2,35 @@
 
 use std::path::{Path, PathBuf};
 
+/// Conservative byte limit for Unix domain socket `sun_path` across macOS (104) and Linux (108).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+
 /// Return the Unix-domain socket used by a data directory.
+///
+/// When `data_dir/memento.sock` would exceed Unix `sun_path` limits, deterministically
+/// falls back to a short `/tmp/memento-<hash>.sock` path keyed by the normalized absolute
+/// `data_dir` so both `mementod`, `memento-cli`, and `memento-mcp` agree on the same socket.
 pub fn unix_socket_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("memento.sock")
+    let direct = data_dir.join("memento.sock");
+    if direct.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return direct;
+    }
+    let absolute = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let normalized = absolute.to_string_lossy();
+    let hash = fnv1a64(normalized.as_bytes());
+    PathBuf::from(format!("/tmp/memento-{hash:016x}.sock"))
+}
+
+/// Fail fast with a clear message if an explicit socket path exceeds OS `sun_path` limits.
+pub fn validate_unix_socket_path(path: &Path) -> Result<(), String> {
+    let len = path.as_os_str().len();
+    if len > 100 {
+        return Err(format!(
+            "Unix socket path {} ({len} bytes) exceeds OS sun_path limit (~104 bytes); use a shorter MEMENTO_DATA_DIR or MEMENTO_SOCKET",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Return a deterministic Windows named-pipe name for a data directory.
@@ -108,5 +134,22 @@ mod tests {
             windows_pipe_name_for_path(Path::new(r"C:\Users\A\.memento")),
             windows_pipe_name_for_path(Path::new(r"C:\Users\B\.memento"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tdd_p2_7_long_data_dir_uses_short_deterministic_unix_socket_path() {
+        let long_a = Path::new("/tmp/very/deep/nested/directory/structure/for/testing/long/memento/data/dir/paths/exceeding/sun_path/limit/store_a");
+        let long_b = Path::new("/tmp/very/deep/nested/directory/structure/for/testing/long/memento/data/dir/paths/exceeding/sun_path/limit/store_b");
+        let sock_a = unix_socket_path(long_a);
+        let sock_b = unix_socket_path(long_b);
+        assert!(
+            sock_a.as_os_str().len() <= 96,
+            "socket path {} ({} bytes) exceeds Unix sun_path safety limit",
+            sock_a.display(),
+            sock_a.as_os_str().len()
+        );
+        assert_eq!(sock_a, unix_socket_path(long_a));
+        assert_ne!(sock_a, sock_b);
     }
 }

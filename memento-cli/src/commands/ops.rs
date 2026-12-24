@@ -177,6 +177,9 @@ pub enum CodeSubcommand {
         /// Max symbols to return
         #[arg(short, long, default_value_t = 10)]
         limit: usize,
+        /// Disable dense semantic embeddings for this query (pure BM25 baseline)
+        #[arg(long, default_value_t = false)]
+        bm25_only: bool,
         /// Emit raw daemon JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -723,6 +726,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             kind,
             include_tests,
             limit,
+            bm25_only,
             json: as_json,
         } => {
             let (session_id, client) = resolve_cli_session_and_client();
@@ -732,6 +736,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 "kind": kind,
                 "include_tests": include_tests,
                 "limit": limit,
+                "bm25_only": bm25_only,
                 "session_id": session_id,
                 "client": client,
             });

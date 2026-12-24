@@ -743,19 +743,60 @@ fn extract_js_ts(
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let symbol = node_text(name_node, bytes).to_owned();
                     let is_test = in_test_scope || symbol.starts_with("test");
+                    let line_start = child.start_position().row + 1;
+                    let line_end = child.end_position().row + 1;
+                    let qualified_name = match parent_class {
+                        Some(p) => format!("{p}.{symbol}"),
+                        None => symbol.clone(),
+                    };
                     out.push(ExtractedSymbol {
                         symbol: symbol.clone(),
-                        qualified_name: symbol,
+                        qualified_name,
                         kind: if is_test { "test" } else { "fn" }.to_owned(),
                         signature: compact_signature(child, bytes),
                         doc: leading_doc_comment(child, bytes),
                         body: compact_body_digest(node_text(child, bytes), 6000),
-                        line_start: child.start_position().row + 1,
-                        line_end: child.end_position().row + 1,
+                        line_start,
+                        line_end,
                         is_test,
                         calls: collect_calls(child, bytes),
                         imports: imports.to_vec(),
                     });
+                    // Index direct nested helper functions (>= 5 lines) inside substantial
+                    // top-level JS/TS functions (common React/Astro/DOM controller pattern).
+                    if parent_class.is_none() && line_end.saturating_sub(line_start) >= 18 {
+                        if let Some(body) = child.child_by_field_name("body") {
+                            let mut inner_cur = body.walk();
+                            for stmt in body.children(&mut inner_cur) {
+                                if stmt.kind() == "function_declaration" {
+                                    let s0 = stmt.start_position().row + 1;
+                                    let s1 = stmt.end_position().row + 1;
+                                    if s1.saturating_sub(s0) >= 4 {
+                                        if let Some(iname) = stmt.child_by_field_name("name") {
+                                            let isym = node_text(iname, bytes).to_owned();
+                                            out.push(ExtractedSymbol {
+                                                symbol: isym.clone(),
+                                                qualified_name: format!("{symbol}.{isym}"),
+                                                kind: if is_test { "test" } else { "fn" }
+                                                    .to_owned(),
+                                                signature: compact_signature(stmt, bytes),
+                                                doc: leading_doc_comment(stmt, bytes),
+                                                body: compact_body_digest(
+                                                    node_text(stmt, bytes),
+                                                    4000,
+                                                ),
+                                                line_start: s0,
+                                                line_end: s1,
+                                                is_test,
+                                                calls: collect_calls(stmt, bytes),
+                                                imports: imports.to_vec(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             "class_declaration" => {
