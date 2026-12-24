@@ -1,12 +1,14 @@
 //! Local multilingual semantic embeddings + incremental vector store for hybrid code search.
 //!
-//! Powered by `fastembed` (ONNX Runtime, pure Rust, zero Python/cloud dependencies).
-//! Default model: `intfloat/multilingual-e5-base` (768-dim, 100 languages, asymmetric
-//! `query: ` / `passage: ` retrieval).
+//! Supported pure-Rust local backends (zero Python/cloud dependencies):
+//! - `Qwen/Qwen3-Embedding-0.6B-GGUF` (`Q8_0`, 512-dim Matryoshka, code + 100+ languages,
+//!   Metal GPU on macOS / CPU fallback via `fastembed`'s `Qwen3TextEmbedding`)
+//! - `intfloat/multilingual-e5-base` (768-dim, 100 languages, ONNX CPU)
+//! - `intfloat/multilingual-e5-small` (384-dim, ONNX CPU)
 //!
 //! Environment controls:
 //! - `MEMENTO_EMBED_DISABLE=1`: disable dense embeddings (pure BM25 mode for ablation/low-RAM)
-//! - `MEMENTO_EMBED_MODEL`: override model (`multilingual-e5-base` | `multilingual-e5-small` | `paraphrase-ml-minilm-q`)
+//! - `MEMENTO_EMBED_MODEL`: override model (`qwen3-0.6b` | `multilingual-e5-base` | `multilingual-e5-small` | `paraphrase-ml-minilm-q`)
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -14,69 +16,157 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{
+    AutoDevicePolicy, EmbeddingModel, Qwen3TextEmbedding, TextEmbedding, TextInitOptions,
+};
+use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
 
-const VECTOR_STORE_FILENAME: &str = "vectors.bin";
-const VECTOR_STORE_VERSION: u32 = 2;
+use super::reranker::select_candle_device;
 
-/// Pluggable semantic embedder trait so production uses local ONNX (`FastEmbedBackend`)
+const VECTOR_STORE_FILENAME: &str = "vectors.bin";
+const VECTOR_STORE_VERSION: u32 = 3;
+const QWEN3_EMBED_GGUF_REPO: &str = "Qwen/Qwen3-Embedding-0.6B-GGUF";
+const QWEN3_EMBED_GGUF_FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
+const QWEN3_EMBED_TOKENIZER_REPO: &str = "Qwen/Qwen3-Embedding-0.6B";
+const QWEN3_EMBED_OUTPUT_DIM: usize = 512;
+pub(crate) const QWEN3_CODE_SEARCH_INSTRUCTION: &str =
+    "Given a technical question or query in any language, retrieve relevant source code functions or definitions that answer it";
+
+/// Process-wide shared ONNX Runtime `Environment` so `fastembed` (`TextEmbedding` / `TextRerank`)
+/// and our ONNX `translator` never collide on ORT's single-environment restriction.
+pub(crate) fn shared_ort_environment() -> Result<ort::environment::Environment> {
+    static ORT_ENV: OnceLock<Mutex<Option<ort::environment::Environment>>> = OnceLock::new();
+    let cell = ORT_ENV.get_or_init(|| Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .map_err(|_| anyhow::anyhow!("ort environment lock poisoned"))?;
+    if let Some(env) = guard.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = ort::init()
+        .build()
+        .map_err(|e| anyhow::anyhow!("init shared ORT environment: {e}"))?;
+    *guard = Some(env.clone());
+    Ok(env)
+}
+
+/// Pluggable semantic embedder trait so production uses local ONNX/Metal (`FastEmbedBackend`)
 /// while unit tests can inject a fast deterministic offline embedder.
 pub trait SemanticEmbedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn is_enabled(&self) -> bool;
     fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>>;
+    fn embed_queries(&self, queries: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            out.push(self.embed_query(q)?);
+        }
+        Ok(out)
+    }
     fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Minimum cosine similarity threshold for the low-confidence guard when lexical signal is weak.
+    /// E5 models have anisotropic cosines (~0.79 threshold); Qwen3-Embedding has isotropic cosines (~0.36).
+    fn min_dense_sim(&self) -> f32 {
+        0.790
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ConfiguredModel {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfiguredModel {
+    Qwen3Embedding06B,
     MultilingualE5Small,
     MultilingualE5Base,
     ParaphraseMlMiniLmQ,
 }
 
 impl ConfiguredModel {
-    fn from_env() -> Self {
-        match std::env::var("MEMENTO_EMBED_MODEL")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+    pub(crate) fn from_env() -> Self {
+        Self::from_str_name(&std::env::var("MEMENTO_EMBED_MODEL").unwrap_or_default())
+    }
+
+    pub(crate) fn from_str_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qwen3" | "qwen3-0.6b" | "qwen3-embedding-0.6b" | "qwen3-embedding" => {
+                Self::Qwen3Embedding06B
+            }
             "multilingual-e5-small" | "e5-small" => Self::MultilingualE5Small,
+            "multilingual-e5-base" | "e5-base" => Self::MultilingualE5Base,
             "paraphrase-ml-minilm-q" | "minilm-q" | "paraphrase" => Self::ParaphraseMlMiniLmQ,
-            _ => Self::MultilingualE5Base,
+            _ => {
+                #[cfg(feature = "metal")]
+                {
+                    Self::Qwen3Embedding06B
+                }
+                #[cfg(not(feature = "metal"))]
+                {
+                    Self::MultilingualE5Base
+                }
+            }
         }
     }
 
-    fn model_id(self) -> &'static str {
+    pub(crate) fn model_id(self) -> &'static str {
         match self {
+            Self::Qwen3Embedding06B => "qwen3-embedding-0.6b-q8-d512",
             Self::MultilingualE5Small => "multilingual-e5-small-v1",
             Self::MultilingualE5Base => "multilingual-e5-base-v1",
             Self::ParaphraseMlMiniLmQ => "paraphrase-ml-minilm-q-v1",
         }
     }
 
-    fn fastembed_model(self) -> EmbeddingModel {
+    fn fastembed_model(self) -> Option<EmbeddingModel> {
         match self {
-            Self::MultilingualE5Small => EmbeddingModel::MultilingualE5Small,
-            Self::MultilingualE5Base => EmbeddingModel::MultilingualE5Base,
-            Self::ParaphraseMlMiniLmQ => EmbeddingModel::ParaphraseMLMiniLML12V2Q,
+            Self::Qwen3Embedding06B => None,
+            Self::MultilingualE5Small => Some(EmbeddingModel::MultilingualE5Small),
+            Self::MultilingualE5Base => Some(EmbeddingModel::MultilingualE5Base),
+            Self::ParaphraseMlMiniLmQ => Some(EmbeddingModel::ParaphraseMLMiniLML12V2Q),
         }
     }
 
-    fn uses_e5_prefixes(self) -> bool {
-        matches!(self, Self::MultilingualE5Small | Self::MultilingualE5Base)
+    pub(crate) fn format_query(self, query: &str) -> String {
+        let q = truncate_chars(query.trim(), 512);
+        match self {
+            Self::Qwen3Embedding06B => {
+                format!("Instruct: {QWEN3_CODE_SEARCH_INSTRUCTION}\nQuery: {q}")
+            }
+            Self::MultilingualE5Small | Self::MultilingualE5Base => format!("query: {q}"),
+            Self::ParaphraseMlMiniLmQ => q.to_owned(),
+        }
+    }
+
+    pub(crate) fn format_passage(self, passage: &str) -> String {
+        let max_chars = match self {
+            Self::Qwen3Embedding06B => 960,
+            _ => 720,
+        };
+        let body = truncate_chars(passage.trim(), max_chars);
+        match self {
+            Self::MultilingualE5Small | Self::MultilingualE5Base => format!("passage: {body}"),
+            Self::Qwen3Embedding06B | Self::ParaphraseMlMiniLmQ => body.to_owned(),
+        }
+    }
+
+    pub(crate) fn min_dense_sim(self) -> f32 {
+        match self {
+            Self::Qwen3Embedding06B => 0.47,
+            Self::MultilingualE5Small | Self::MultilingualE5Base => 0.790,
+            Self::ParaphraseMlMiniLmQ => 0.45,
+        }
     }
 }
 
-/// Lazy-loaded local ONNX multilingual embedder backed by `fastembed`.
+enum LoadedEmbedder {
+    Onnx(TextEmbedding),
+    Qwen3(Box<Qwen3TextEmbedding>),
+}
+
+/// Lazy-loaded local multilingual embedder backed by `fastembed` (ONNX CPU or Qwen3 Metal GPU).
 pub struct FastEmbedBackend {
     cache_dir: PathBuf,
     configured: ConfiguredModel,
     disabled: bool,
-    model: Mutex<Option<TextEmbedding>>,
+    model: Mutex<Option<LoadedEmbedder>>,
 }
 
 impl FastEmbedBackend {
@@ -92,26 +182,62 @@ impl FastEmbedBackend {
 
     fn ensure_loaded<'a>(
         &'a self,
-        guard: &'a mut Option<TextEmbedding>,
-    ) -> Result<&'a mut TextEmbedding> {
+        guard: &'a mut Option<LoadedEmbedder>,
+    ) -> Result<&'a mut LoadedEmbedder> {
         if guard.is_none() {
             fs::create_dir_all(&self.cache_dir).with_context(|| {
                 format!("create fastembed cache dir {}", self.cache_dir.display())
             })?;
-            let intra_threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 6))
-                .unwrap_or(4);
-            // Force CPU execution provider so macOS CoreML does not compile & cache
-            // hundreds of dynamic-shape ANE graphs (which leaks tens of GB of RAM).
-            let opts = TextInitOptions::new(self.configured.fastembed_model())
-                .with_cache_dir(self.cache_dir.clone())
-                .with_show_download_progress(false)
-                .with_auto_device(AutoDevicePolicy::PreferCPU)
-                .with_max_length(192)
-                .with_intra_threads(intra_threads);
-            let loaded = TextEmbedding::try_new(opts).with_context(|| {
-                format!("load local embedding model {}", self.configured.model_id())
-            })?;
+            let loaded = match self.configured {
+                ConfiguredModel::Qwen3Embedding06B => {
+                    let api = ApiBuilder::new()
+                        .with_cache_dir(self.cache_dir.clone())
+                        .with_progress(false)
+                        .build()
+                        .context("init hf-hub api for Qwen3-Embedding-0.6B")?;
+                    let gguf_path = api
+                        .model(QWEN3_EMBED_GGUF_REPO.to_owned())
+                        .get(QWEN3_EMBED_GGUF_FILE)
+                        .with_context(|| {
+                            format!("download {QWEN3_EMBED_GGUF_REPO}/{QWEN3_EMBED_GGUF_FILE}")
+                        })?;
+                    let tok_path = api
+                        .model(QWEN3_EMBED_TOKENIZER_REPO.to_owned())
+                        .get("tokenizer.json")
+                        .with_context(|| {
+                            format!("download {QWEN3_EMBED_TOKENIZER_REPO}/tokenizer.json")
+                        })?;
+                    let device = select_candle_device();
+                    let qwen = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &device, 256)
+                        .map_err(|e| anyhow::anyhow!("load Qwen3-Embedding-0.6B GGUF: {e}"))?
+                        .with_output_dim(QWEN3_EMBED_OUTPUT_DIM)
+                        .map_err(|e| anyhow::anyhow!("configure Qwen3 output dim: {e}"))?;
+                    LoadedEmbedder::Qwen3(Box::new(qwen))
+                }
+                _ => {
+                    let fe_model = self
+                        .configured
+                        .fastembed_model()
+                        .expect("non-Qwen3 configured model");
+                    let intra_threads = std::thread::available_parallelism()
+                        .map(|n| n.get().clamp(2, 6))
+                        .unwrap_or(4);
+                    let env = shared_ort_environment()?;
+                    // Force CPU execution provider so macOS CoreML does not compile & cache
+                    // hundreds of dynamic-shape ANE graphs (which leaks tens of GB of RAM).
+                    let opts = TextInitOptions::new(fe_model)
+                        .with_cache_dir(self.cache_dir.clone())
+                        .with_show_download_progress(false)
+                        .with_environment(env)
+                        .with_auto_device(AutoDevicePolicy::PreferCPU)
+                        .with_max_length(192)
+                        .with_intra_threads(intra_threads);
+                    let onnx = TextEmbedding::try_new(opts).with_context(|| {
+                        format!("load local embedding model {}", self.configured.model_id())
+                    })?;
+                    LoadedEmbedder::Onnx(onnx)
+                }
+            };
             *guard = Some(loaded);
         }
         Ok(guard.as_mut().expect("model just loaded"))
@@ -127,26 +253,68 @@ impl SemanticEmbedder for FastEmbedBackend {
         !self.disabled && !is_embed_disabled_env()
     }
 
+    fn min_dense_sim(&self) -> f32 {
+        self.configured.min_dense_sim()
+    }
+
     fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
         if !self.is_enabled() || query.trim().is_empty() {
             return Ok(None);
         }
-        let prefixed = if self.configured.uses_e5_prefixes() {
-            format!("query: {}", truncate_chars(query.trim(), 512))
-        } else {
-            truncate_chars(query.trim(), 512).to_owned()
-        };
+        let prefixed = self.configured.format_query(query);
         let mut guard = self
             .model
             .lock()
             .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
         let model = self.ensure_loaded(&mut guard)?;
-        let mut out = model.embed([prefixed], Some(1))?;
+        let mut out = match model {
+            LoadedEmbedder::Onnx(m) => m.embed([prefixed], Some(1))?,
+            LoadedEmbedder::Qwen3(m) => m
+                .embed(&[prefixed])
+                .map_err(|e| anyhow::anyhow!("Qwen3 embed_query failed: {e}"))?,
+        };
         let Some(mut vec) = out.pop() else {
             return Ok(None);
         };
         l2_normalize(&mut vec);
         Ok(Some(vec))
+    }
+
+    fn embed_queries(&self, queries: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
+        if !self.is_enabled() || queries.is_empty() {
+            return Ok(vec![None; queries.len()]);
+        }
+        let mut active_indices = Vec::with_capacity(queries.len());
+        let mut inputs = Vec::with_capacity(queries.len());
+        for (idx, q) in queries.iter().enumerate() {
+            if !q.trim().is_empty() {
+                active_indices.push(idx);
+                inputs.push(self.configured.format_query(q));
+            }
+        }
+        if inputs.is_empty() {
+            return Ok(vec![None; queries.len()]);
+        }
+        let mut guard = self
+            .model
+            .lock()
+            .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
+        let model = self.ensure_loaded(&mut guard)?;
+        let vecs = match model {
+            LoadedEmbedder::Onnx(m) => {
+                let refs: Vec<&str> = inputs.iter().map(|s| s.as_str()).collect();
+                m.embed(refs, Some(inputs.len()))?
+            }
+            LoadedEmbedder::Qwen3(m) => m
+                .embed(&inputs)
+                .map_err(|e| anyhow::anyhow!("Qwen3 embed_queries failed: {e}"))?,
+        };
+        let mut out = vec![None; queries.len()];
+        for (orig_idx, mut v) in active_indices.into_iter().zip(vecs) {
+            l2_normalize(&mut v);
+            out[orig_idx] = Some(v);
+        }
+        Ok(out)
     }
 
     fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -155,14 +323,7 @@ impl SemanticEmbedder for FastEmbedBackend {
         }
         let inputs: Vec<String> = passages
             .iter()
-            .map(|p| {
-                let body = truncate_chars(p.trim(), 720);
-                if self.configured.uses_e5_prefixes() {
-                    format!("passage: {body}")
-                } else {
-                    body.to_owned()
-                }
-            })
+            .map(|p| self.configured.format_passage(p))
             .collect();
         // Sort by byte length before micro-batching so short symbols are not padded
         // to the length of the longest function in the batch.
@@ -175,9 +336,18 @@ impl SemanticEmbedder for FastEmbedBackend {
             .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
         let model = self.ensure_loaded(&mut guard)?;
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-        for chunk in order.chunks(16) {
+        let batch_size = match model {
+            LoadedEmbedder::Qwen3(_) => 24,
+            LoadedEmbedder::Onnx(_) => 16,
+        };
+        for chunk in order.chunks(batch_size) {
             let batch: Vec<&str> = chunk.iter().map(|&i| inputs[i].as_str()).collect();
-            let mut vecs = model.embed(batch, Some(16))?;
+            let mut vecs = match model {
+                LoadedEmbedder::Onnx(m) => m.embed(batch, Some(batch_size))?,
+                LoadedEmbedder::Qwen3(m) => m
+                    .embed(&batch)
+                    .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?,
+            };
             for (&orig_idx, mut v) in chunk.iter().zip(vecs.drain(..)) {
                 l2_normalize(&mut v);
                 out[orig_idx] = v;
@@ -234,7 +404,7 @@ pub fn default_embedder(code_dir: &Path) -> Arc<dyn SemanticEmbedder> {
 /// - Honors `MEMENTO_MODELS_DIR` if explicitly set.
 /// - Otherwise uses `$MEMENTO_DATA_DIR/models/fastembed` (or `~/.memento/models/fastembed` when
 ///   `code_dir` is an ephemeral temp directory in tests, avoiding redundant 450 MB downloads).
-fn resolve_model_cache_dir(code_dir: &Path) -> PathBuf {
+pub(crate) fn resolve_model_cache_dir(code_dir: &Path) -> PathBuf {
     if let Ok(custom) = std::env::var("MEMENTO_MODELS_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -431,9 +601,10 @@ impl VectorStore {
 }
 
 /// Build the rich semantic passage embedded per function/symbol:
-/// separated symbol name + file path + signature + comments/doc + string literals + concise
-/// raw code body (preserving syntax & structure that multilingual transformers rely on,
-/// sampling both opening and middle body for longer functions).
+/// separated symbol name + file path + signature + comments/doc + concise code body
+/// with UI/localized string literals stripped out (P0-1a: UI copy lives in its own BM25
+/// `string_literals` field so non-English queries never pull localized UI string tables
+/// ahead of actual code logic).
 pub fn build_function_passage(
     qualified_name_words: &str,
     file_path_words: &str,
@@ -442,7 +613,7 @@ pub fn build_function_passage(
     doc: &str,
     full_body: &str,
 ) -> String {
-    let mut parts = Vec::with_capacity(6);
+    let mut parts = Vec::with_capacity(5);
     parts.push(format!("{kind} {qualified_name_words}"));
     parts.push(format!("file: {file_path_words}"));
     if !signature.trim().is_empty() {
@@ -451,25 +622,149 @@ pub fn build_function_passage(
     if !doc.trim().is_empty() {
         parts.push(format!("doc: {}", collapse_ws(doc, 220)));
     }
-    let literals = extract_string_literals(full_body, 180);
-    if !literals.is_empty() {
-        parts.push(format!("strings: {literals}"));
-    }
-    if !full_body.trim().is_empty() {
-        let collapsed = collapse_ws(full_body, 1_400);
-        if collapsed.len() <= 380 {
+    let code_only = strip_ui_string_literals(full_body);
+    if !code_only.trim().is_empty() {
+        let collapsed = collapse_ws(&code_only, 1_400);
+        if collapsed.len() <= 420 {
             parts.push(collapsed);
         } else {
-            let head = truncate_chars(&collapsed, 210);
+            let head = truncate_chars(&collapsed, 230);
             let mut mid_idx = collapsed.len() / 2;
             while mid_idx < collapsed.len() && !collapsed.is_char_boundary(mid_idx) {
                 mid_idx += 1;
             }
-            let mid = truncate_chars(&collapsed[mid_idx..], 170);
+            let mid = truncate_chars(&collapsed[mid_idx..], 190);
             parts.push(format!("{head} ... {mid}"));
         }
     }
     truncate_chars(&parts.join(" | "), 760).to_owned()
+}
+
+/// Strip UI / localized / human-prose string literals from source code so dense embeddings
+/// represent code structure and logic rather than translated UI labels. Keeps short
+/// single-token ASCII technical constants (e.g. `"POST"`, `"utf-8"`, `"BR"`, `"application/json"`).
+pub fn strip_ui_string_literals(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Handle triple-quoted strings (`"""..."""` in Swift/Python/Kotlin)
+        if (b == b'"' || b == b'\'')
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b
+            && bytes[i + 2] == b
+        {
+            let start = i + 3;
+            let mut j = start;
+            while j + 2 < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b && bytes[j + 1] == b && bytes[j + 2] == b {
+                    break;
+                }
+                j += 1;
+            }
+            if j + 2 < bytes.len() {
+                out.push_str("\"\"");
+                i = j + 3;
+                continue;
+            }
+        }
+        if b == b'"' || b == b'`' || (b == b'\'' && !looks_like_rust_lifetime(bytes, i)) {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b {
+                    break;
+                }
+                if bytes[j] == b'\n' && b != b'`' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b {
+                if let Ok(inner) = std::str::from_utf8(&bytes[start..j]) {
+                    if is_ui_or_prose_literal(inner) {
+                        out.push_str("\"\"");
+                    } else {
+                        out.push(b as char);
+                        out.push_str(inner);
+                        out.push(b as char);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        // Copy valid UTF-8 char
+        if let Some(ch) = body[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Returns true when a symbol's body is predominantly localized UI copy / string tables
+/// (e.g. `AginusL10n.ptBR`, i18n dictionaries) so dense vectors skip embedding it while
+/// BM25 `string_literals` still indexes every phrase for exact UI searches.
+pub fn is_ui_string_heavy(body: &str) -> bool {
+    let raw_len = body.trim().len();
+    if raw_len < 120 {
+        return false;
+    }
+    let stripped_len = strip_ui_string_literals(body).trim().len();
+    let removed = raw_len.saturating_sub(stripped_len);
+    (removed as f64 / raw_len as f64) >= 0.55
+}
+
+fn is_ui_or_prose_literal(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Any non-ASCII character (Portuguese/Spanish/French/CJK accents/scripts) is UI copy
+    if !trimmed.is_ascii() {
+        return true;
+    }
+    // Multi-word natural-language string (contains whitespace with >= 2 alphabetic words)
+    if trimmed.contains(char::is_whitespace) {
+        let alpha_words = trimmed
+            .split_whitespace()
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .count();
+        if alpha_words >= 2 {
+            return true;
+        }
+    }
+    // Long literals (> 40 chars) are usually messages/templates/prompts, not identifier keys
+    trimmed.len() > 40
+}
+
+fn looks_like_rust_lifetime(bytes: &[u8], idx: usize) -> bool {
+    // Rust lifetimes/char-literals like `'static`, `'a`, `'_'`: preceded by `&`, `<`, `,`, `(`
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|p| bytes.get(p))
+        .copied()
+        .unwrap_or(b' ');
+    if matches!(prev, b'&' | b'<' | b',' | b'(' | b'+') {
+        return true;
+    }
+    // Single-char literal like `'\n'` or `'/'`
+    if idx + 2 < bytes.len() && bytes[idx + 2] == b'\'' {
+        return true;
+    }
+    false
 }
 
 /// Extract human-readable string literals from source code (error messages, UI labels, SQL, keys).
@@ -563,4 +858,63 @@ fn truncate_chars(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "live Qwen3-Embedding-0.6B Metal GPU speed benchmark"]
+    fn live_qwen3_embedding_metal_benchmark() -> Result<()> {
+        let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
+        let emb = FastEmbedBackend {
+            cache_dir,
+            configured: ConfiguredModel::Qwen3Embedding06B,
+            disabled: false,
+            model: Mutex::new(None),
+        };
+        let t_load = Instant::now();
+        let _ = emb.embed_query("warmup query")?;
+        eprintln!(
+            "Qwen3-Embedding-0.6B load+warmup: {:.1}ms",
+            t_load.elapsed().as_secs_f64() * 1000.0
+        );
+
+        let t_q1 = Instant::now();
+        let v1 = emb
+            .embed_query("how is the number of saved tokens decided in response cache")?
+            .unwrap();
+        let ms_q1 = t_q1.elapsed().as_secs_f64() * 1000.0;
+
+        let t_q2 = Instant::now();
+        let _ = emb.embed_queries(&[
+            "como funciona o cache de resposta".to_owned(),
+            "how does the response cache work".to_owned(),
+        ])?;
+        let ms_q2 = t_q2.elapsed().as_secs_f64() * 1000.0;
+
+        let passages: Vec<String> = (0..48)
+            .map(|i| {
+                format!(
+                    "path: crates/aginus/src/cache_{i}.rs\nsymbol: ResponseCache::put\nfn put(&mut self, key: &str, tokens: usize) {{ self.saved += tokens; }}"
+                )
+            })
+            .collect();
+        let t_p = Instant::now();
+        let pv = emb.embed_passages(&passages)?;
+        let ms_p = t_p.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "Qwen3-Embedding-0.6B (dim={}): 1-query={:.1}ms | 2-queries={:.1}ms | 48-passages={:.1}ms ({:.1} pass/s)",
+            v1.len(),
+            ms_q1,
+            ms_q2,
+            ms_p,
+            48.0 / (ms_p / 1000.0)
+        );
+        assert_eq!(v1.len(), 512);
+        assert_eq!(pv.len(), 48);
+        Ok(())
+    }
 }

@@ -7,6 +7,8 @@
 pub mod embedder;
 pub mod extra_langs;
 pub mod parser;
+pub mod reranker;
+pub mod translator;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -38,12 +40,13 @@ use parser::{extract_file_symbols, CodeLang};
 const TOKENIZER_NAME: &str = "code_folded";
 const META_FILENAME: &str = "repo_meta.json";
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
-const RANK1_SNIPPET_LINES: usize = 42;
-const RANK1_SNIPPET_CHARS: usize = 1_650;
-const RANK2_SNIPPET_LINES: usize = 15;
-const RANK2_SNIPPET_CHARS: usize = 700;
-const RANK3_SNIPPET_LINES: usize = 12;
-const RANK3_SNIPPET_CHARS: usize = 520;
+const RANK1_SNIPPET_LINES: usize = 40;
+const RANK2_SNIPPET_LINES: usize = 40;
+const RANK3_SNIPPET_LINES: usize = 40;
+const RANK_LONG_FN_LINES: [usize; 3] = [9, 6, 5];
+const RANK_LONG_FN_CHARS: [usize; 3] = [440, 230, 180];
+const TAIL_SNIPPET_LINES: usize = 3;
+const TAIL_SNIPPET_CHARS: usize = 165;
 const AUTO_REFRESH_BUDGET_MS: u64 = 1_800;
 
 const SKIP_DIRS: &[&str] = &[
@@ -132,10 +135,12 @@ pub struct CodeSymbolRecord {
     pub calls: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
-    /// Compact deduplicated body tokens (stored in Zstd Tantivy payload for exact
-    /// Stage-2 rare-term coverage reranking; never sent directly to agents).
+    /// Compact deduplicated code-only body tokens (UI/localized prose stripped).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_tokens: String,
+    /// Compact deduplicated string-literal tokens (dedicated BM25 UI/copy matching).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub string_tokens: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +205,7 @@ pub struct CodeHit {
     pub doc: String,
     pub line_start: usize,
     pub line_end: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_test: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callers: Vec<String>,
@@ -212,6 +218,27 @@ pub struct CodeHit {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeSearchTimings {
+    pub check_files_ms: f64,
+    pub translate_ms: f64,
+    pub embed_query_ms: f64,
+    pub bm25_ms: f64,
+    pub dense_ms: f64,
+    pub rerank_ms: f64,
+    pub snippet_ms: f64,
+    pub total_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodeSearchOptions {
+    pub bm25_only: bool,
+    pub vectors_only: bool,
+    pub no_translate: bool,
+    pub no_rerank: bool,
+    pub include_timings: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodeSearchOutcome {
     pub hits: Vec<CodeHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -220,6 +247,8 @@ pub struct CodeSearchOutcome {
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CodeSearchTimings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +276,7 @@ struct CodeFields {
     signature_text: Field,
     doc_text: Field,
     body_text: Field,
+    string_literals: Field,
     path_text: Field,
     calls_text: Field,
     imports_text: Field,
@@ -272,6 +302,7 @@ fn build_schema() -> (Schema, CodeFields) {
     let signature_text = b.add_text_field("signature_text", text.clone());
     let doc_text = b.add_text_field("doc_text", text.clone());
     let body_text = b.add_text_field("body_text", text.clone());
+    let string_literals = b.add_text_field("string_literals", text.clone());
     let path_text = b.add_text_field("path_text", text.clone());
     let calls_text = b.add_text_field("calls_text", text.clone());
     let imports_text = b.add_text_field("imports_text", text);
@@ -291,6 +322,7 @@ fn build_schema() -> (Schema, CodeFields) {
         signature_text,
         doc_text,
         body_text,
+        string_literals,
         path_text,
         calls_text,
         imports_text,
@@ -318,6 +350,7 @@ fn fields_from_schema(schema: &Schema) -> Result<CodeFields> {
         signature_text: f("signature_text")?,
         doc_text: f("doc_text")?,
         body_text: f("body_text")?,
+        string_literals: f("string_literals")?,
         path_text: f("path_text")?,
         calls_text: f("calls_text")?,
         imports_text: f("imports_text")?,
@@ -344,6 +377,8 @@ struct CodeStoreInner {
 pub struct CodeStore {
     dir: PathBuf,
     embedder: Arc<dyn embedder::SemanticEmbedder>,
+    translator: Arc<dyn translator::QueryTranslator>,
+    reranker: Arc<dyn reranker::SemanticReranker>,
     inner: Mutex<CodeStoreInner>,
 }
 
@@ -371,12 +406,28 @@ struct ScannedRepo {
 impl CodeStore {
     pub fn open_or_create(dir: &Path) -> Result<Self> {
         let embedder = embedder::default_embedder(dir);
-        Self::open_or_create_with_embedder(dir, embedder)
+        let translator = translator::default_translator(dir);
+        let reranker = reranker::default_reranker(dir, embedder.model_id());
+        Self::open_or_create_with_components(dir, embedder, translator, reranker)
     }
 
     pub fn open_or_create_with_embedder(
         dir: &Path,
         embedder: Arc<dyn embedder::SemanticEmbedder>,
+    ) -> Result<Self> {
+        Self::open_or_create_with_components(
+            dir,
+            embedder,
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )
+    }
+
+    pub fn open_or_create_with_components(
+        dir: &Path,
+        embedder: Arc<dyn embedder::SemanticEmbedder>,
+        translator: Arc<dyn translator::QueryTranslator>,
+        reranker: Arc<dyn reranker::SemanticReranker>,
     ) -> Result<Self> {
         fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -440,6 +491,8 @@ impl CodeStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             embedder,
+            translator,
+            reranker,
             inner: Mutex::new(CodeStoreInner {
                 repos: persisted.repos,
                 index,
@@ -698,7 +751,9 @@ impl CodeStore {
                 for (rel, _stamp, recs) in files {
                     let fk = format!("{repo_key}::{rel}");
                     for (rec, full_body) in recs {
-                        if rec.kind.eq_ignore_ascii_case("doc") {
+                        if rec.kind.eq_ignore_ascii_case("doc")
+                            || embedder::is_ui_string_heavy(full_body)
+                        {
                             continue;
                         }
                         let passage = embedder::build_function_passage(
@@ -950,7 +1005,9 @@ impl CodeStore {
             for (repo_key, rel, _stamp, recs) in &pending_docs {
                 let fk = format!("{repo_key}::{rel}");
                 for (rec, full_body) in recs {
-                    if rec.kind.eq_ignore_ascii_case("doc") {
+                    if rec.kind.eq_ignore_ascii_case("doc")
+                        || embedder::is_ui_string_heavy(full_body)
+                    {
                         continue;
                     }
                     passages.push(embedder::build_function_passage(
@@ -1070,8 +1127,7 @@ impl CodeStore {
         )
     }
 
-    /// Rich code search with optional `bm25_only` ablation mode (disables dense vector
-    /// retrieval & semantic windowing for this query so pure-BM25 baselines can be measured).
+    /// Rich code search with optional `bm25_only` ablation mode.
     #[allow(clippy::too_many_arguments)]
     pub fn search_rich_with_mode(
         &self,
@@ -1084,20 +1140,110 @@ impl CodeStore {
         snippet_top_k: usize,
         bm25_only: bool,
     ) -> Result<CodeSearchOutcome> {
+        self.search_rich_with_options(
+            query,
+            repo,
+            kind,
+            include_tests,
+            semantic_terms,
+            limit,
+            snippet_top_k,
+            CodeSearchOptions {
+                bm25_only,
+                ..CodeSearchOptions::default()
+            },
+        )
+    }
+
+    /// Rich code search with full ablation options and per-stage timing instrumentation (P2-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_rich_with_options(
+        &self,
+        query: &str,
+        repo: Option<&str>,
+        kind: Option<&str>,
+        include_tests: bool,
+        semantic_terms: &[(String, f64)],
+        limit: usize,
+        snippet_top_k: usize,
+        opts: CodeSearchOptions,
+    ) -> Result<CodeSearchOutcome> {
+        let total_started = Instant::now();
+        let mut timings = CodeSearchTimings::default();
         let limit = limit.clamp(1, 50);
 
         // P0-3: Auto-refresh stale/added/deleted files before answering!
+        let t_check = Instant::now();
         let mut stale_warnings = self
             .refresh_stale_repos(repo, Duration::from_millis(AUTO_REFRESH_BUDGET_MS))
             .unwrap_or_default();
+        timings.check_files_ms = t_check.elapsed().as_secs_f64() * 1000.0;
 
-        // Embed raw query once (outside store mutex) for both RRF dense retrieval and
-        // multilingual semantic snippet windowing.
-        let query_vec: Option<Vec<f32>> = if !bm25_only && self.embedder.is_enabled() {
-            self.embedder.embed_query(query).ok().flatten()
+        // P0-1b + P2-5: Overlap local CPU translation (MarianMT) with Metal GPU embedding of
+        // the original query so non-English queries hide ~30-50ms of latency cleanly.
+        let want_translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
+        let want_embed = !opts.bm25_only && self.embedder.is_enabled();
+        let (translated_query, query_vec, tr_ms, emb_orig_ms): (
+            Option<String>,
+            Option<Vec<f32>>,
+            f64,
+            f64,
+        ) = if want_translate && want_embed {
+            std::thread::scope(|s| {
+                let h_tr = s.spawn(|| {
+                    let t0 = Instant::now();
+                    let out = self
+                        .translator
+                        .translate_to_english(query)
+                        .ok()
+                        .flatten()
+                        .filter(|t| {
+                            !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(query.trim())
+                        });
+                    (out, t0.elapsed().as_secs_f64() * 1000.0)
+                });
+                let t_e = Instant::now();
+                let qv = self.embedder.embed_query(query).ok().flatten();
+                let ems = t_e.elapsed().as_secs_f64() * 1000.0;
+                let (tr_out, tms) = h_tr.join().unwrap_or((None, 0.0));
+                (tr_out, qv, tms, ems)
+            })
+        } else {
+            let t_tr = Instant::now();
+            let tr_out = if want_translate {
+                self.translator
+                    .translate_to_english(query)
+                    .ok()
+                    .flatten()
+                    .filter(|t| {
+                        !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(query.trim())
+                    })
+            } else {
+                None
+            };
+            let tms = t_tr.elapsed().as_secs_f64() * 1000.0;
+            let t_e = Instant::now();
+            let qv = if want_embed {
+                self.embedder.embed_query(query).ok().flatten()
+            } else {
+                None
+            };
+            let ems = t_e.elapsed().as_secs_f64() * 1000.0;
+            (tr_out, qv, tms, ems)
+        };
+        timings.translate_ms = tr_ms;
+
+        let t_emb_en = Instant::now();
+        let en_query_vec: Option<Vec<f32>> = if want_embed {
+            if let Some(ref en_q) = translated_query {
+                self.embedder.embed_query(en_q).ok().flatten()
+            } else {
+                None
+            }
         } else {
             None
         };
+        timings.embed_query_ms = emb_orig_ms + t_emb_en.elapsed().as_secs_f64() * 1000.0;
 
         let guard = self
             .inner
@@ -1110,21 +1256,39 @@ impl CodeStore {
             }
         }
         if guard.repos.is_empty() {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
         }
 
         let analyzed = analyze_code_query(query, kind);
-        if analyzed.groups.is_empty() && query_vec.is_none() {
+        let analyzed_en = translated_query
+            .as_deref()
+            .map(|en_q| analyze_code_query(en_q, kind))
+            .filter(|a| !a.groups.is_empty());
+        let wants_docs = analyzed.wants_docs || analyzed_en.as_ref().is_some_and(|a| a.wants_docs);
+        let wants_behavior =
+            analyzed.wants_behavior || analyzed_en.as_ref().is_some_and(|a| a.wants_behavior);
+        let wants_const = analyzed.wants_const
+            || (!wants_behavior && analyzed_en.as_ref().is_some_and(|a| a.wants_const));
+
+        if analyzed.groups.is_empty()
+            && analyzed_en.is_none()
+            && query_vec.is_none()
+            && en_query_vec.is_none()
+        {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
         }
 
@@ -1139,168 +1303,49 @@ impl CodeStore {
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
 
-        let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        if let Some(ref r) = repo_ci_filter {
-            musts.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(fields.repo_ci, r),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-        if let Some(ref k) = kind_ci_filter {
-            musts.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(fields.kind, k),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        } else if !analyzed.wants_docs {
-            // P1-6: In `search_code`, exclude Markdown docs unless explicitly requested.
-            musts.push((
-                Occur::MustNot,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(fields.kind, "doc"),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-        if !include_tests {
-            musts.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(fields.is_test, "false"),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-
-        // Track 1: Whole-word BM25 (exact identifiers, camelCase/snake_case subwords, phrase slop=2)
-        let mut token_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        let mut query_token_set: HashSet<String> = HashSet::new();
-
-        for g in &analyzed.groups {
-            query_token_set.insert(g.primary.clone());
-            if g.is_identifier {
-                token_shoulds.push((
-                    Occur::Should,
-                    Box::new(BoostQuery::new(
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(fields.symbol_exact, &g.primary),
-                            IndexRecordOption::Basic,
-                        )),
-                        14.0,
-                    )),
-                ));
-                token_shoulds.push((
-                    Occur::Should,
-                    multi_field_code_term(fields, &g.primary, true, false),
-                ));
-            } else {
-                token_shoulds.push((
-                    Occur::Should,
-                    multi_field_code_term(fields, &g.primary, false, false),
-                ));
-            }
-
-            // Regular English inflection variants only (zero manual glossary!)
-            for v in &g.variants {
-                if v != &g.primary {
-                    query_token_set.insert(v.clone());
-                    token_shoulds.push((
-                        Occur::Should,
-                        Box::new(BoostQuery::new(
-                            multi_field_code_term(fields, v, false, false),
-                            0.45,
-                        )),
-                    ));
-                }
-            }
-
-            if (g.is_identifier || analyzed.groups.len() <= 2) && g.primary.chars().count() >= 6 {
-                token_shoulds.push((
-                    Occur::Should,
-                    Box::new(BoostQuery::new(
-                        multi_field_code_term(fields, &g.primary, g.is_identifier, true),
-                        0.22,
-                    )),
-                ));
-            }
-        }
-
-        let phrase_words: Vec<String> = analyzed
-            .groups
-            .iter()
-            .filter(|g| !g.primary.is_empty() && g.primary.chars().count() >= 3)
-            .map(|g| g.primary.clone())
-            .collect();
-        if phrase_words.len() >= 2 {
-            for pair in phrase_words.windows(2).take(8) {
-                for (field, boost) in [
-                    (fields.symbol_text, 6.0_f32),
-                    (fields.doc_text, 5.0_f32),
-                    (fields.signature_text, 4.5_f32),
-                    (fields.path_text, 4.0_f32),
-                    (fields.body_text, 3.5_f32),
-                ] {
-                    let terms = vec![
-                        (0, Term::from_field_text(field, &pair[0])),
-                        (1, Term::from_field_text(field, &pair[1])),
-                    ];
-                    let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
-                    token_shoulds.push((
-                        Occur::Should,
-                        Box::new(BoostQuery::new(Box::new(pq), boost)),
-                    ));
-                }
-            }
-            if phrase_words.len() == 3 {
-                for (field, boost) in [(fields.doc_text, 9.5_f32), (fields.body_text, 8.0_f32)] {
-                    let terms: Vec<(usize, Term)> = phrase_words
-                        .iter()
-                        .enumerate()
-                        .map(|(i, w)| (i, Term::from_field_text(field, w)))
-                        .collect();
-                    let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
-                    token_shoulds.push((
-                        Occur::Should,
-                        Box::new(BoostQuery::new(Box::new(pq), boost)),
-                    ));
-                }
-            }
-        }
-
-        let bm25_top = if !token_shoulds.is_empty() {
-            musts.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
-            let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-            for (sem, w) in semantic_terms.iter().take(6) {
-                let folded = fold_text(sem);
-                if *w >= 0.45 && folded.chars().count() >= 3 && !query_token_set.contains(&folded) {
-                    let boost = (*w as f32 * 0.25).clamp(0.08, 0.30);
-                    sem_shoulds.push((
-                        Occur::Should,
-                        Box::new(BoostQuery::new(
-                            multi_field_code_term(fields, &folded, false, false),
-                            boost,
-                        )),
-                    ));
-                }
-            }
-            if !sem_shoulds.is_empty() {
-                musts.push((Occur::Should, Box::new(BooleanQuery::new(sem_shoulds))));
-            }
-            let q = BooleanQuery::new(musts);
-            let recall_k = limit.saturating_mul(24).clamp(240, 360);
-            searcher.search(&q, &TopDocs::with_limit(recall_k).order_by_score())?
+        let recall_k = limit.saturating_mul(24).clamp(240, 360);
+        let t_bm25 = Instant::now();
+        let bm25_top = if !opts.vectors_only && !analyzed.groups.is_empty() {
+            run_tantivy_bm25(
+                &searcher,
+                fields,
+                &analyzed,
+                repo_ci_filter.as_deref(),
+                kind_ci_filter.as_deref(),
+                wants_docs,
+                include_tests,
+                semantic_terms,
+                recall_k,
+            )?
         } else {
             Vec::new()
         };
+        let bm25_en_top = if !opts.vectors_only {
+            if let Some(ref a_en) = analyzed_en {
+                run_tantivy_bm25(
+                    &searcher,
+                    fields,
+                    a_en,
+                    repo_ci_filter.as_deref(),
+                    kind_ci_filter.as_deref(),
+                    wants_docs,
+                    include_tests,
+                    &[],
+                    recall_k,
+                )?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        timings.bm25_ms = t_bm25.elapsed().as_secs_f64() * 1000.0;
 
-        // Track 2: Exact cosine search over local multilingual ONNX function embeddings
+        // Track 2: Exact cosine search over local multilingual function embeddings
+        // (for both original query and translated English query when present).
+        let t_dense = Instant::now();
+        let include_docs = wants_docs || kind_ci_filter.as_deref() == Some("doc");
         let dense_top: Vec<(String, f32)> = if let Some(ref qv) = query_vec {
-            let include_docs = analyzed.wants_docs || kind_ci_filter.as_deref() == Some("doc");
             guard.vectors.search(
                 qv,
                 repo_ci_filter.as_deref(),
@@ -1312,70 +1357,122 @@ impl CodeStore {
         } else {
             Vec::new()
         };
-        let dense_active = !dense_top.is_empty();
+        let dense_en_top: Vec<(String, f32)> = if let Some(ref qv) = en_query_vec {
+            guard.vectors.search(
+                qv,
+                repo_ci_filter.as_deref(),
+                kind_ci_filter.as_deref(),
+                include_tests,
+                include_docs,
+                140,
+            )
+        } else {
+            Vec::new()
+        };
+        timings.dense_ms = t_dense.elapsed().as_secs_f64() * 1000.0;
+        let dense_active = !dense_top.is_empty() || !dense_en_top.is_empty();
         let dense_rank_map: HashMap<String, (usize, f32)> = dense_top
             .iter()
             .enumerate()
             .map(|(idx, (id, sim))| (id.clone(), (idx + 1, *sim)))
             .collect();
+        let dense_en_rank_map: HashMap<String, (usize, f32)> = dense_en_top
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, sim))| (id.clone(), (idx + 1, *sim)))
+            .collect();
 
-        if bm25_top.is_empty() && dense_top.is_empty() {
+        if bm25_top.is_empty()
+            && bm25_en_top.is_empty()
+            && dense_top.is_empty()
+            && dense_en_top.is_empty()
+        {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
         }
 
-        // Corpus IDF for whole-word BM25 lexical scoring
+        // Choose primary lexical analysis (original for EN; translated EN when present alongside orig)
         let total_docs = (searcher.num_docs() as f64).max(1.0);
-        let term_df = |t: &str| -> u64 {
-            searcher
-                .doc_freq(&Term::from_field_text(fields.body_text, t))
-                .unwrap_or(0)
-                + searcher
-                    .doc_freq(&Term::from_field_text(fields.symbol_text, t))
+        let compute_group_idfs = |aq: &AnalyzedQuery| -> (Vec<f64>, f64) {
+            let term_df = |t: &str| -> u64 {
+                searcher
+                    .doc_freq(&Term::from_field_text(fields.body_text, t))
                     .unwrap_or(0)
+                    + searcher
+                        .doc_freq(&Term::from_field_text(fields.symbol_text, t))
+                        .unwrap_or(0)
+            };
+            let idfs: Vec<f64> = aq
+                .groups
+                .iter()
+                .map(|g| {
+                    let primary_df = term_df(&g.primary);
+                    let morph_df = g.variants.iter().map(|v| term_df(v)).max().unwrap_or(0);
+                    let df = primary_df.max(morph_df);
+                    let base_idf = ((total_docs + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+                    if g.is_identifier {
+                        base_idf * 1.45
+                    } else {
+                        base_idf
+                    }
+                })
+                .collect();
+            let sum = idfs.iter().sum::<f64>().max(1e-6);
+            (idfs, sum)
         };
-        let group_primary_dfs: Vec<u64> = analyzed
+        let (group_idfs, total_idf) = compute_group_idfs(&analyzed);
+        let en_idf_pack = analyzed_en.as_ref().map(compute_group_idfs);
+        let phrase_words: Vec<String> = analyzed
             .groups
             .iter()
-            .map(|g| term_df(&g.primary))
+            .filter(|g| !g.primary.is_empty() && g.primary.chars().count() >= 3)
+            .map(|g| g.primary.clone())
             .collect();
-        let group_idfs: Vec<f64> = analyzed
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| {
-                let primary_df = group_primary_dfs[gi];
-                let morph_df = g.variants.iter().map(|v| term_df(v)).max().unwrap_or(0);
-                let df = primary_df.max(morph_df);
-                let base_idf = ((total_docs + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
-                if g.is_identifier {
-                    base_idf * 1.45
-                } else {
-                    base_idf
-                }
+        let phrase_words_en: Vec<String> = analyzed_en
+            .as_ref()
+            .map(|a| {
+                a.groups
+                    .iter()
+                    .filter(|g| !g.primary.is_empty() && g.primary.chars().count() >= 3)
+                    .map(|g| g.primary.clone())
+                    .collect()
             })
-            .collect();
-        let total_idf: f64 = group_idfs.iter().sum::<f64>().max(1e-6);
+            .unwrap_or_default();
 
         struct Candidate {
             rec: CodeSymbolRecord,
             bm25: f64,
+            bm25_en: f64,
             bm25_rank: usize,
+            bm25_en_rank: usize,
             dense_rank: usize,
             dense_sim: f32,
+            dense_en_rank: usize,
+            dense_en_sim: f32,
             matched_mask: Vec<bool>,
             weighted_cov: f64,
             path_cov: f64,
             phrase_cov: f64,
             content_matches: usize,
+            code_matches: usize,
             matched_count: usize,
+            en_matched_mask: Vec<bool>,
+            en_weighted_cov: f64,
+            en_path_cov: f64,
+            en_phrase_cov: f64,
+            en_content_matches: usize,
+            en_code_matches: usize,
+            en_matched_count: usize,
             exact_ident_match: bool,
             exact_symbol_name_match: bool,
             lexical_score: f64,
+            lexical_score_en: f64,
             final_score: f64,
         }
 
@@ -1384,31 +1481,56 @@ impl CodeStore {
             .map(|(s, _)| *s as f64)
             .unwrap_or(1.0)
             .max(1e-6);
+        let max_bm25_en = bm25_en_top
+            .first()
+            .map(|(s, _)| *s as f64)
+            .unwrap_or(1.0)
+            .max(1e-6);
 
-        // Collect unique records from Track 1 (BM25) + Track 2 (Dense top-140)
-        let mut raw_records: Vec<(CodeSymbolRecord, f32)> =
-            Vec::with_capacity(bm25_top.len() + dense_top.len());
-        let mut seen_ids: HashSet<String> = HashSet::new();
+        // Collect unique records from Track 1 (BM25 orig + en) + Track 2 (Dense orig + en)
+        let mut raw_records: Vec<(CodeSymbolRecord, f32, f32)> = Vec::with_capacity(
+            bm25_top.len() + bm25_en_top.len() + dense_top.len() + dense_en_top.len(),
+        );
+        let mut seen_idx: HashMap<String, usize> = HashMap::new();
 
         for (raw_bm25, addr) in bm25_top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(rec) = doc_to_record(&doc, fields) else {
                 continue;
             };
-            // P0-3 safety net: never return a file that no longer exists on disk
             if let Some(meta) = guard.repos.get(&rec.repo.to_lowercase()) {
                 if !Path::new(&meta.root).join(&rec.file_path).exists() {
                     continue;
                 }
             }
-            if seen_ids.insert(rec.id.clone()) {
-                raw_records.push((rec, raw_bm25));
+            if let Some(&idx) = seen_idx.get(&rec.id) {
+                raw_records[idx].1 = raw_records[idx].1.max(raw_bm25);
+            } else {
+                seen_idx.insert(rec.id.clone(), raw_records.len());
+                raw_records.push((rec, raw_bm25, 0.0));
+            }
+        }
+        for (raw_bm25_en, addr) in bm25_en_top {
+            let doc: TantivyDocument = searcher.doc(addr)?;
+            let Some(rec) = doc_to_record(&doc, fields) else {
+                continue;
+            };
+            if let Some(meta) = guard.repos.get(&rec.repo.to_lowercase()) {
+                if !Path::new(&meta.root).join(&rec.file_path).exists() {
+                    continue;
+                }
+            }
+            if let Some(&idx) = seen_idx.get(&rec.id) {
+                raw_records[idx].2 = raw_records[idx].2.max(raw_bm25_en);
+            } else {
+                seen_idx.insert(rec.id.clone(), raw_records.len());
+                raw_records.push((rec, 0.0, raw_bm25_en));
             }
         }
 
-        // Bring in Dense-only candidates (crucial for cross-lingual Portuguese queries with 0 English overlap!)
-        for (sym_id, _) in &dense_top {
-            if seen_ids.contains(sym_id) {
+        // Bring in Dense-only candidates (from both original and translated vectors)
+        for (sym_id, _) in dense_top.iter().chain(dense_en_top.iter()) {
+            if seen_idx.contains_key(sym_id) {
                 continue;
             }
             let id_q = TermQuery::new(
@@ -1424,9 +1546,8 @@ impl CodeStore {
                                     continue;
                                 }
                             }
-                            if seen_ids.insert(rec.id.clone()) {
-                                raw_records.push((rec, 0.0));
-                            }
+                            seen_idx.insert(rec.id.clone(), raw_records.len());
+                            raw_records.push((rec, 0.0, 0.0));
                         }
                     }
                 }
@@ -1435,9 +1556,12 @@ impl CodeStore {
 
         let mut cands: Vec<Candidate> = Vec::with_capacity(raw_records.len());
         let mut file_union_mask: HashMap<(String, String), Vec<bool>> = HashMap::new();
+        let mut file_union_mask_en: HashMap<(String, String), Vec<bool>> = HashMap::new();
 
-        for (rec, raw_bm25) in raw_records {
+        for (rec, raw_bm25, raw_bm25_en) in raw_records {
             let (dense_rank, dense_sim) = dense_rank_map.get(&rec.id).copied().unwrap_or((0, 0.0));
+            let (dense_en_rank, dense_en_sim) =
+                dense_en_rank_map.get(&rec.id).copied().unwrap_or((0, 0.0));
             let sym_tokens = token_set_for_text(&rec.symbol);
             let qual_tokens = token_set_for_text(&rec.qualified_name);
             let path_tokens = token_set_for_text(&rec.file_path);
@@ -1449,161 +1573,159 @@ impl CodeStore {
             let sig_tokens = token_set_for_text(&rec.signature);
             let doc_tokens = token_set_for_text(&rec.doc);
             let body_tokens = token_set_for_text(&rec.body_tokens);
+            let string_tokens = token_set_for_text(&rec.string_tokens);
             let calls_tokens = token_set_for_text(&rec.calls.join(" "));
-            let phrase_cov = compute_phrase_proximity_cov(
-                &phrase_words,
-                &format!(
-                    "{} {} {} {} {}",
-                    rec.file_path, rec.qualified_name, rec.signature, rec.doc, rec.body_tokens
-                ),
-                2,
+            let full_code_text = format!(
+                "{} {} {} {} {}",
+                rec.file_path, rec.qualified_name, rec.signature, rec.doc, rec.body_tokens
             );
-
             let sym_lower = rec.symbol.to_lowercase();
             let qual_lower = rec.qualified_name.to_lowercase();
 
-            let mut matched_mask = vec![false; analyzed.groups.len()];
-            let mut matched_idf = 0.0f64;
-            let mut path_matched_idf = 0.0f64;
-            let mut content_matches = 0usize;
-            let mut matched_count = 0usize;
-            let mut exact_ident_match = false;
-            let mut exact_symbol_name_match = false;
+            let orig_eval = eval_lexical_match(
+                &analyzed,
+                &group_idfs,
+                total_idf,
+                &phrase_words,
+                wants_behavior,
+                &rec,
+                &sym_lower,
+                &qual_lower,
+                &full_code_text,
+                &sym_tokens,
+                &qual_tokens,
+                &path_tokens,
+                &stem_tokens,
+                &sig_tokens,
+                &doc_tokens,
+                &body_tokens,
+                &string_tokens,
+                &calls_tokens,
+            );
+            let en_eval = match (&analyzed_en, &en_idf_pack) {
+                (Some(a_en), Some((idfs_en, tot_en))) => Some(eval_lexical_match(
+                    a_en,
+                    idfs_en,
+                    *tot_en,
+                    &phrase_words_en,
+                    wants_behavior,
+                    &rec,
+                    &sym_lower,
+                    &qual_lower,
+                    &full_code_text,
+                    &sym_tokens,
+                    &qual_tokens,
+                    &path_tokens,
+                    &stem_tokens,
+                    &sig_tokens,
+                    &doc_tokens,
+                    &body_tokens,
+                    &string_tokens,
+                    &calls_tokens,
+                )),
+                _ => None,
+            };
 
-            for (gi, g) in analyzed.groups.iter().enumerate() {
-                let mut field_w = 0.0f64;
-                let mut hit = false;
-                let mut content_hit = false;
-                let mut stem_hit = false;
-                let mut dir_hit = false;
-
-                if g.is_identifier
-                    && (sym_lower == g.primary
-                        || qual_lower == g.primary
-                        || qual_lower.ends_with(&format!("::{}", g.primary))
-                        || qual_lower.ends_with(&format!(".{}", g.primary)))
-                {
-                    exact_ident_match = true;
-                    field_w = 1.65;
-                    hit = true;
-                    content_hit = true;
-                } else if !g.is_identifier && sym_lower == g.primary && g.primary.len() >= 3 {
-                    exact_symbol_name_match = true;
-                }
-
-                for term in std::iter::once(&g.primary).chain(g.variants.iter()) {
-                    let is_primary = term == &g.primary;
-                    let mult = if is_primary { 1.0 } else { 0.80 };
-                    if sym_tokens.contains(term) || qual_tokens.contains(term) {
-                        let w = if g.is_identifier { 1.45 } else { 1.15 } * mult;
-                        field_w = field_w.max(w);
-                        hit = true;
-                        content_hit = true;
-                    }
-                    if stem_tokens.contains(term) {
-                        let stem_mult = if is_primary { 1.0 } else { 0.70 };
-                        field_w = field_w.max(1.30 * stem_mult);
-                        hit = true;
-                        if is_primary {
-                            stem_hit = true;
-                        } else {
-                            dir_hit = true;
-                        }
-                    } else if path_tokens.contains(term) {
-                        field_w = field_w.max(1.10 * mult);
-                        hit = true;
-                        dir_hit = true;
-                    }
-                    if sig_tokens.contains(term) {
-                        if g.is_identifier && is_primary {
-                            exact_ident_match = true;
-                        }
-                        field_w = field_w.max(1.22 * mult);
-                        hit = true;
-                        content_hit = true;
-                    }
-                    if doc_tokens.contains(term) {
-                        field_w = field_w.max(1.15 * mult);
-                        hit = true;
-                        content_hit = true;
-                    }
-                    if body_tokens.contains(term) {
-                        if g.is_identifier && is_primary && g.primary.contains('_') {
-                            exact_ident_match = true;
-                        }
-                        field_w = field_w.max(1.08 * mult);
-                        hit = true;
-                        content_hit = true;
-                    }
-                    if calls_tokens.contains(term) {
-                        field_w = field_w.max(0.88 * mult);
-                        hit = true;
-                        content_hit = true;
-                    }
-                }
-
-                if hit {
-                    matched_mask[gi] = true;
-                    matched_count += 1;
-                    if content_hit {
-                        content_matches += 1;
-                    }
-                    matched_idf += group_idfs[gi] * field_w;
-                    if stem_hit {
-                        path_matched_idf += group_idfs[gi];
-                    } else if dir_hit {
-                        path_matched_idf += group_idfs[gi] * 0.35;
-                    }
-                }
-            }
-
-            // Keep candidate if it matched lexically OR via dense semantic embeddings
-            if matched_count == 0 && dense_rank == 0 {
+            let en_matched_count = en_eval.as_ref().map(|e| e.matched_count).unwrap_or(0);
+            if orig_eval.matched_count == 0
+                && en_matched_count == 0
+                && dense_rank == 0
+                && dense_en_rank == 0
+            {
                 continue;
             }
 
             let fk = (rec.repo.to_lowercase(), rec.file_path.clone());
             let entry = file_union_mask
-                .entry(fk)
+                .entry(fk.clone())
                 .or_insert_with(|| vec![false; analyzed.groups.len()]);
-            for (gi, &m) in matched_mask.iter().enumerate() {
+            for (gi, &m) in orig_eval.matched_mask.iter().enumerate() {
                 if m {
                     entry[gi] = true;
                 }
             }
+            if let (Some(a_en), Some(ref ev_en)) = (&analyzed_en, &en_eval) {
+                let entry_en = file_union_mask_en
+                    .entry(fk)
+                    .or_insert_with(|| vec![false; a_en.groups.len()]);
+                for (gi, &m) in ev_en.matched_mask.iter().enumerate() {
+                    if m {
+                        entry_en[gi] = true;
+                    }
+                }
+            }
+
+            let exact_ident_match = orig_eval.exact_ident_match
+                || en_eval.as_ref().is_some_and(|e| e.exact_ident_match);
+            let exact_symbol_name_match = orig_eval.exact_symbol_name_match
+                || en_eval.as_ref().is_some_and(|e| e.exact_symbol_name_match);
+            let (
+                en_matched_mask,
+                en_weighted_cov,
+                en_path_cov,
+                en_phrase_cov,
+                en_content_matches,
+                en_code_matches,
+            ) = match en_eval {
+                Some(e) => (
+                    e.matched_mask,
+                    e.weighted_cov,
+                    e.path_cov,
+                    e.phrase_cov,
+                    e.content_matches,
+                    e.code_matches,
+                ),
+                None => (Vec::new(), 0.0, 0.0, 0.0, 0, 0),
+            };
 
             cands.push(Candidate {
                 rec,
                 bm25: (raw_bm25 as f64 / max_bm25).clamp(0.0, 1.0),
+                bm25_en: (raw_bm25_en as f64 / max_bm25_en).clamp(0.0, 1.0),
                 bm25_rank: 0,
+                bm25_en_rank: 0,
                 dense_rank,
                 dense_sim,
-                matched_mask,
-                weighted_cov: (matched_idf / total_idf).clamp(0.0, 1.6),
-                path_cov: (path_matched_idf / total_idf).clamp(0.0, 1.0),
-                phrase_cov,
-                content_matches,
-                matched_count,
+                dense_en_rank,
+                dense_en_sim,
+                matched_mask: orig_eval.matched_mask,
+                weighted_cov: orig_eval.weighted_cov,
+                path_cov: orig_eval.path_cov,
+                phrase_cov: orig_eval.phrase_cov,
+                content_matches: orig_eval.content_matches,
+                code_matches: orig_eval.code_matches,
+                matched_count: orig_eval.matched_count,
+                en_matched_mask,
+                en_weighted_cov,
+                en_path_cov,
+                en_phrase_cov,
+                en_content_matches,
+                en_code_matches,
+                en_matched_count,
                 exact_ident_match,
                 exact_symbol_name_match,
                 lexical_score: 0.0,
+                lexical_score_en: 0.0,
                 final_score: 0.0,
             });
         }
 
         if cands.is_empty() {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
         }
 
         // Cross-file-only 1-hop call-graph bridge for distinctive callees (`symbol_exact` df <= 3)
         let mut cross_file_caller_cov: HashMap<String, (f64, String)> = HashMap::new();
         for c in &cands {
-            if c.weighted_cov >= 0.30 && !c.rec.calls.is_empty() {
+            let best_cov = c.weighted_cov.max(c.en_weighted_cov);
+            if best_cov >= 0.30 && !c.rec.calls.is_empty() {
                 for callee in &c.rec.calls {
                     let k = callee.to_lowercase();
                     if k.len() < 5 {
@@ -1618,103 +1740,91 @@ impl CodeStore {
                     let entry = cross_file_caller_cov
                         .entry(k)
                         .or_insert_with(|| (0.0, String::new()));
-                    if c.weighted_cov > entry.0 {
-                        *entry = (c.weighted_cov, c.rec.file_path.clone());
+                    if best_cov > entry.0 {
+                        *entry = (best_cov, c.rec.file_path.clone());
                     }
                 }
             }
         }
 
         let query_group_count = analyzed.groups.len().max(1);
+        let en_group_count = analyzed_en
+            .as_ref()
+            .map(|a| a.groups.len().max(1))
+            .unwrap_or(1);
 
-        // Compute Track 1 (BM25 + lexical coverage) score first so we can assign clean BM25 ranks for RRF.
+        // Compute Track 1 lexical scores for original query AND translated English query
         for c in &mut cands {
-            if c.matched_count == 0 {
-                c.lexical_score = 0.0;
-                continue;
-            }
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
-            let mut file_extra_idf = 0.0f64;
-            if let Some(fmask) = file_union_mask.get(&fk) {
-                for (gi, &fm) in fmask.iter().enumerate() {
-                    if fm && !c.matched_mask[gi] {
-                        file_extra_idf += group_idfs[gi];
-                    }
-                }
-            }
-            let distinct_ratio = c.matched_count as f64 / query_group_count as f64;
-            let file_cohesion =
-                (file_extra_idf / total_idf).clamp(0.0, 1.0) * distinct_ratio.sqrt();
-            let exact_bonus = if c.exact_ident_match {
-                0.55
-            } else if c.exact_symbol_name_match && query_group_count <= 4 {
-                0.22
-            } else {
-                0.0
-            };
             let call_bridge = cross_file_caller_cov
                 .get(&c.rec.symbol.to_lowercase())
                 .filter(|(_, caller_path)| caller_path != &c.rec.file_path)
                 .map(|(cov, _)| (*cov * 0.24).min(0.20))
                 .unwrap_or(0.0);
-            let const_bonus =
-                if analyzed.wants_const && c.rec.kind == "const" && c.content_matches >= 1 {
-                    0.22
-                } else {
-                    0.0
-                };
             let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
-            let span_norm = if span_lines > 140 && !c.exact_ident_match {
-                1.0 / (1.0 + 0.55 * ((span_lines - 140) as f64 / 140.0))
-            } else {
-                1.0
-            };
 
-            let mut lex = 0.54 * c.weighted_cov * span_norm
-                + 0.18 * distinct_ratio
-                + 0.10 * file_cohesion
-                + 0.20 * c.path_cov
-                + 0.18 * c.phrase_cov
-                + 0.08 * c.bm25
-                + call_bridge
-                + exact_bonus
-                + const_bonus;
+            if c.matched_count > 0 {
+                let mut file_extra_idf = 0.0f64;
+                if let Some(fmask) = file_union_mask.get(&fk) {
+                    for (gi, &fm) in fmask.iter().enumerate() {
+                        if fm && !c.matched_mask.get(gi).copied().unwrap_or(false) {
+                            file_extra_idf += group_idfs[gi];
+                        }
+                    }
+                }
+                c.lexical_score = compute_lexical_candidate_score(
+                    &c.rec,
+                    span_lines,
+                    c.bm25,
+                    c.weighted_cov,
+                    c.path_cov,
+                    c.phrase_cov,
+                    c.matched_count,
+                    c.content_matches,
+                    c.code_matches,
+                    query_group_count,
+                    file_extra_idf / total_idf,
+                    call_bridge,
+                    c.exact_ident_match,
+                    c.exact_symbol_name_match,
+                    wants_const,
+                    wants_behavior,
+                );
+            }
 
-            if query_group_count >= 3
-                && span_lines <= 4
-                && c.content_matches <= 1
-                && !c.exact_ident_match
-                && matches!(c.rec.kind.as_str(), "fn" | "method")
-            {
-                lex *= 0.72;
+            if c.en_matched_count > 0 {
+                if let Some((ref idfs_en, tot_en)) = en_idf_pack {
+                    let mut file_extra_idf_en = 0.0f64;
+                    if let Some(fmask) = file_union_mask_en.get(&fk) {
+                        for (gi, &fm) in fmask.iter().enumerate() {
+                            if fm && !c.en_matched_mask.get(gi).copied().unwrap_or(false) {
+                                file_extra_idf_en += idfs_en[gi];
+                            }
+                        }
+                    }
+                    c.lexical_score_en = compute_lexical_candidate_score(
+                        &c.rec,
+                        span_lines,
+                        c.bm25_en,
+                        c.en_weighted_cov,
+                        c.en_path_cov,
+                        c.en_phrase_cov,
+                        c.en_matched_count,
+                        c.en_content_matches,
+                        c.en_code_matches,
+                        en_group_count,
+                        file_extra_idf_en / tot_en,
+                        call_bridge,
+                        c.exact_ident_match,
+                        c.exact_symbol_name_match,
+                        wants_const,
+                        wants_behavior,
+                    );
+                }
             }
-            if query_group_count >= 4
-                && span_lines <= 2
-                && !analyzed.wants_const
-                && !c.exact_ident_match
-                && matches!(c.rec.kind.as_str(), "const" | "field" | "property")
-            {
-                lex *= 0.74;
-            }
-            if query_group_count >= 4
-                && c.matched_count == 1
-                && !c.exact_ident_match
-                && !c.exact_symbol_name_match
-                && call_bridge < 0.05
-            {
-                lex *= 0.42;
-            }
-            let path_lower = c.rec.file_path.to_ascii_lowercase();
-            if path_lower.starts_with("scripts/")
-                || path_lower.starts_with("examples/")
-                || path_lower.starts_with("benchmarks/")
-            {
-                lex *= 0.72;
-            }
-            c.lexical_score = lex;
         }
 
-        // Assign BM25 ranks (1..=N) strictly over lexically-matched candidates
+        // Assign BM25 ranks (1..=N) for original query AND translated English query
         let mut lex_order: Vec<usize> = (0..cands.len())
             .filter(|&i| cands[i].lexical_score > 0.0)
             .collect();
@@ -1729,10 +1839,42 @@ impl CodeStore {
             cands[*idx].bm25_rank = rank0 + 1;
         }
 
-        let best_lex_cov = lex_order
-            .first()
-            .map(|&i| cands[i].weighted_cov)
+        let mut lex_en_order: Vec<usize> = (0..cands.len())
+            .filter(|&i| cands[i].lexical_score_en > 0.0)
+            .collect();
+        lex_en_order.sort_by(|&a, &b| {
+            cands[b]
+                .lexical_score_en
+                .total_cmp(&cands[a].lexical_score_en)
+                .then_with(|| cands[a].rec.file_path.cmp(&cands[b].rec.file_path))
+                .then_with(|| cands[a].rec.line_start.cmp(&cands[b].rec.line_start))
+        });
+        for (rank0, idx) in lex_en_order.iter().enumerate() {
+            cands[*idx].bm25_en_rank = rank0 + 1;
+        }
+
+        let best_code_lex_idx = lex_order
+            .iter()
+            .copied()
+            .find(|&i| !wants_behavior || cands[i].code_matches > 0);
+        let best_lex_cov = best_code_lex_idx
+            .map(|i| cands[i].weighted_cov)
             .unwrap_or(0.0);
+        let best_distinct_ratio_val = best_code_lex_idx
+            .map(|i| cands[i].matched_count as f64 / query_group_count as f64)
+            .unwrap_or(0.0);
+
+        let best_code_lex_en_idx = lex_en_order
+            .iter()
+            .copied()
+            .find(|&i| !wants_behavior || cands[i].en_code_matches > 0);
+        let best_lex_cov_en = best_code_lex_en_idx
+            .map(|i| cands[i].en_weighted_cov)
+            .unwrap_or(0.0);
+        let best_distinct_ratio_en = best_code_lex_en_idx
+            .map(|i| cands[i].en_matched_count as f64 / en_group_count as f64)
+            .unwrap_or(0.0);
+
         let top_dense_sim = dense_top.first().map(|(_, s)| *s).unwrap_or(0.0);
         let dense_baseline_sim = dense_top
             .get(40)
@@ -1740,6 +1882,14 @@ impl CodeStore {
             .map(|(_, s)| *s)
             .unwrap_or(0.0);
         let dense_margin = (top_dense_sim - dense_baseline_sim).max(0.0);
+
+        let top_dense_en_sim = dense_en_top.first().map(|(_, s)| *s).unwrap_or(0.0);
+        let dense_en_baseline_sim = dense_en_top
+            .get(40)
+            .or_else(|| dense_en_top.last())
+            .map(|(_, s)| *s)
+            .unwrap_or(0.0);
+        let dense_en_margin = (top_dense_en_sim - dense_en_baseline_sim).max(0.0);
 
         // Identify container types that own child methods/functions in the same file,
         // supporting both nested blocks (Swift/Kotlin/TS/Python) and separate `impl Foo` /
@@ -1772,38 +1922,64 @@ impl CodeStore {
         }
 
         // Reciprocal Rank Fusion (RRF, k = 16) combining whole-word BM25 + multilingual Dense
-        // embeddings. `lex_quality` requires BOTH IDF coverage and query-term fraction
-        // (`best_distinct_ratio`) so a non-English query containing 1-2 English technical
-        // loanwords (e.g. "SQLite", "LoRA", "URL") never lets BM25 drown out multilingual
-        // embeddings, while full-match English queries keep strong lexical precision.
+        // embeddings, and when non-English translation fired (P0-1b), fusing BOTH the original
+        // query legs and translated English query legs!
         const RRF_K: f64 = 16.0;
+        let has_translation = analyzed_en.is_some();
         let max_lex_score = lex_order
             .first()
             .map(|&i| cands[i].lexical_score)
             .unwrap_or(1.0)
             .max(1e-6);
-        let best_distinct_ratio = lex_order
+        let max_lex_score_en = lex_en_order
             .first()
-            .map(|&i| cands[i].matched_count as f64 / query_group_count as f64)
-            .unwrap_or(0.0);
+            .map(|&i| cands[i].lexical_score_en)
+            .unwrap_or(1.0)
+            .max(1e-6);
+        let best_distinct_ratio = best_distinct_ratio_val;
         let term_factor =
             (0.45 + 0.55 * (best_distinct_ratio / 0.40).clamp(0.0, 1.0)).clamp(0.45, 1.0);
         let lex_quality = ((best_lex_cov / 0.65).clamp(0.0, 1.0) * term_factor).clamp(0.0, 1.0);
-        let w_bm25 = if dense_active {
-            0.35 + 1.25 * lex_quality
+
+        let term_factor_en =
+            (0.45 + 0.55 * (best_distinct_ratio_en / 0.40).clamp(0.0, 1.0)).clamp(0.45, 1.0);
+        let lex_quality_en =
+            ((best_lex_cov_en / 0.65).clamp(0.0, 1.0) * term_factor_en).clamp(0.0, 1.0);
+
+        let (w_bm25, w_dense, w_bm25_en, w_dense_en) = if has_translation {
+            let has_dense_en = !dense_en_top.is_empty();
+            let has_dense_orig = !dense_top.is_empty();
+            let wbo = if dense_active {
+                0.25 + 0.55 * lex_quality
+            } else {
+                0.45
+            };
+            let wbe = if dense_active {
+                0.30 + 0.90 * lex_quality_en
+            } else {
+                1.25
+            };
+            let wdo = if has_dense_orig { 1.05 } else { 0.0 };
+            let wde = if has_dense_en { 1.15 } else { 0.0 };
+            (wbo, wdo, wbe, wde)
         } else {
-            1.0
+            let wbo = if dense_active {
+                0.35 + 1.25 * lex_quality
+            } else {
+                1.0
+            };
+            let wdo = if dense_active {
+                1.20 - 0.15 * lex_quality
+            } else {
+                0.0
+            };
+            (wbo, wdo, 0.0, 0.0)
         };
-        let w_dense = if dense_active {
-            1.20 - 0.15 * lex_quality
-        } else {
-            0.0
-        };
-        let rrf_norm = (w_bm25 + w_dense) / (RRF_K + 1.0);
+        let rrf_norm = (w_bm25 + w_dense + w_bm25_en + w_dense_en).max(1e-6) / (RRF_K + 1.0);
 
         for (ci, c) in cands.iter_mut().enumerate() {
             let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
-            let mut score = if dense_active {
+            let mut score = if dense_active || has_translation {
                 let rrf_bm25 = if c.bm25_rank > 0 {
                     w_bm25 / (RRF_K + c.bm25_rank as f64)
                 } else {
@@ -1814,25 +1990,59 @@ impl CodeStore {
                 } else {
                     0.0
                 };
-                // Normalize RRF into ~[0.0, 1.0] + symmetric lexical/dense margin tie-breakers
-                let mut fused = (rrf_bm25 + rrf_dense) / rrf_norm.max(1e-6);
-                if c.lexical_score > 0.0 {
-                    let lex_rel = (c.lexical_score / max_lex_score).clamp(0.0, 1.0);
-                    fused += 0.28 * lex_rel * lex_quality;
-                }
+                let rrf_bm25_en = if c.bm25_en_rank > 0 {
+                    w_bm25_en / (RRF_K + c.bm25_en_rank as f64)
+                } else {
+                    0.0
+                };
+                let rrf_dense_en = if c.dense_en_rank > 0 {
+                    w_dense_en / (RRF_K + c.dense_en_rank as f64)
+                } else {
+                    0.0
+                };
+                let mut fused =
+                    (rrf_bm25 + rrf_dense + rrf_bm25_en + rrf_dense_en) / rrf_norm.max(1e-6);
+                let best_lex_bonus = {
+                    let orig_b = if c.lexical_score > 0.0 {
+                        (c.lexical_score / max_lex_score).clamp(0.0, 1.0) * lex_quality
+                    } else {
+                        0.0
+                    };
+                    let en_b = if c.lexical_score_en > 0.0 {
+                        (c.lexical_score_en / max_lex_score_en).clamp(0.0, 1.0) * lex_quality_en
+                    } else {
+                        0.0
+                    };
+                    orig_b.max(en_b)
+                };
+                fused += 0.28 * best_lex_bonus;
                 if c.exact_ident_match {
                     fused += 0.35;
                 } else if c.exact_symbol_name_match && query_group_count <= 4 {
                     fused += 0.18;
                 }
-                if analyzed.wants_const
+                if wants_const
                     && c.rec.kind == "const"
-                    && (c.content_matches >= 1 || c.dense_rank <= 15)
+                    && (c.content_matches >= 1
+                        || c.en_content_matches >= 1
+                        || (c.dense_rank > 0 && c.dense_rank <= 15)
+                        || (c.dense_en_rank > 0 && c.dense_en_rank <= 15))
                 {
                     fused += 0.14;
                 }
-                if c.dense_sim > 0.0 {
-                    fused += ((c.dense_sim - dense_baseline_sim).max(0.0) as f64 * 1.1).min(0.16);
+                let dense_lift_orig = if c.dense_sim > 0.0 {
+                    (c.dense_sim - dense_baseline_sim).max(0.0)
+                } else {
+                    0.0
+                };
+                let dense_lift_en = if c.dense_en_sim > 0.0 {
+                    (c.dense_en_sim - dense_en_baseline_sim).max(0.0)
+                } else {
+                    0.0
+                };
+                let dense_lift = dense_lift_orig.max(dense_lift_en);
+                if dense_lift > 0.0 {
+                    fused += (dense_lift as f64 * 1.1).min(0.16);
                 }
                 fused
             } else {
@@ -1842,7 +2052,7 @@ impl CodeStore {
             // P1-5: On behavioral questions ("how", "when", "what happens", "como", "quando",
             // "o que acontece"), strongly prefer functions/methods over passive field-only types
             // and short constants/fields even when their name appears in the question.
-            if analyzed.wants_behavior && !analyzed.wants_const {
+            if wants_behavior && !wants_const {
                 if matches!(c.rec.kind.as_str(), "fn" | "method") {
                     score *= 1.18;
                 } else if is_container_kind(&c.rec.kind) && !container_has_child_fn.contains(&ci) {
@@ -1852,9 +2062,9 @@ impl CodeStore {
                 {
                     score *= if span_lines <= 3 { 0.62 } else { 0.78 };
                 }
-            } else if !analyzed.wants_const
+            } else if !wants_const
                 && !c.exact_ident_match
-                && query_group_count >= 4
+                && query_group_count.max(en_group_count) >= 4
                 && span_lines <= 2
                 && matches!(c.rec.kind.as_str(), "const" | "field" | "property")
             {
@@ -1862,7 +2072,7 @@ impl CodeStore {
             }
 
             // Never let markdown docs outrank source code when not explicitly requested
-            if !analyzed.wants_docs && c.rec.kind == "doc" {
+            if !wants_docs && c.rec.kind == "doc" {
                 score *= 0.25;
             }
 
@@ -1871,7 +2081,7 @@ impl CodeStore {
 
         // P0-2: Prefer a specific child method/fn/const over its enclosing container type
         // (`class`/`struct`/`actor`/`enum`/`extension`) on multi-term queries.
-        if query_group_count >= 2 {
+        if query_group_count.max(en_group_count) >= 2 {
             let mut best_child_for_parent: Vec<(usize, usize)> = Vec::new();
             for (pi, parent) in cands.iter().enumerate() {
                 let is_container = is_container_kind(&parent.rec.kind);
@@ -1891,16 +2101,19 @@ impl CodeStore {
                     if parent_span < 32
                         && (child.rec.symbol == "init"
                             || child.rec.qualified_name.ends_with(".init")
-                            || (child.rec.kind == "const" && !analyzed.wants_const))
+                            || (child.rec.kind == "const" && !wants_const))
                     {
                         continue;
                     }
                     if child.content_matches >= 1
+                        || child.en_content_matches >= 1
                         || child.matched_count >= 2
+                        || child.en_matched_count >= 2
                         || (child.dense_rank > 0 && child.dense_rank <= 30)
+                        || (child.dense_en_rank > 0 && child.dense_en_rank <= 30)
                     {
                         let effective = child.final_score
-                            + if child.rec.kind == "const" && analyzed.wants_const {
+                            + if child.rec.kind == "const" && wants_const {
                                 0.15
                             } else {
                                 0.0
@@ -1945,48 +2158,288 @@ impl CodeStore {
             .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
             .map(|m| m.iter().filter(|&&x| x).count())
             .unwrap_or(best.matched_count);
-        let lex_ok = if query_group_count >= 3 {
-            best_file_matches >= 2
+        let best_file_matches_en = file_union_mask_en
+            .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
+            .map(|m| m.iter().filter(|&&x| x).count())
+            .unwrap_or(best.en_matched_count);
+        let best_cov_any = best.weighted_cov.max(best.en_weighted_cov);
+        let best_file_matches_any = best_file_matches.max(best_file_matches_en);
+        let lex_ok = if query_group_count.max(en_group_count) >= 3 {
+            best_file_matches_any >= 2
                 || best.exact_ident_match
                 || best.exact_symbol_name_match
-                || best.weighted_cov >= 0.28
+                || best_cov_any >= 0.28
         } else {
-            best.matched_count > 0
-                && (best.exact_ident_match
-                    || best.exact_symbol_name_match
-                    || best.weighted_cov >= 0.22)
+            (best.matched_count > 0 || best.en_matched_count > 0)
+                && (best.exact_ident_match || best.exact_symbol_name_match || best_cov_any >= 0.22)
         };
         let raw_word_count = query.split_whitespace().count();
         let is_identifier_only_query = !analyzed.groups.is_empty()
             && (raw_word_count <= 2 || analyzed.groups.len() <= 2)
             && analyzed.groups.iter().all(|g| g.is_identifier)
-            && !analyzed.wants_behavior;
+            && !wants_behavior;
+        let min_dense_sim = self.embedder.min_dense_sim();
+        let best_dense_sim = top_dense_sim.max(top_dense_en_sim);
+        let best_dense_margin = dense_margin.max(dense_en_margin);
         let dense_ok = dense_active
             && !is_identifier_only_query
-            && top_dense_sim >= 0.790
-            && (dense_top.len() < 2 || dense_margin >= 0.014);
+            && best_dense_sim >= min_dense_sim
+            && ((dense_top.len() < 2 && dense_en_top.len() < 2) || best_dense_margin >= 0.014);
 
-        if !lex_ok && !dense_ok {
+        if !lex_ok && !dense_ok && !opts.vectors_only {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
+        }
+
+        // Gather combined IDF-squared grouped query terms (original + translated EN) for snippet
+        // windowing AND reranker passage centering.
+        let mut snippet_groups: Vec<(Vec<String>, f64)> = Vec::new();
+        if let (Some(ref a_en), Some((ref idfs_en, _))) = (&analyzed_en, &en_idf_pack) {
+            for (gi, g) in a_en.groups.iter().enumerate() {
+                let mut terms = vec![g.primary.clone()];
+                for v in &g.variants {
+                    if !terms.contains(v) {
+                        terms.push(v.clone());
+                    }
+                }
+                let idf = idfs_en[gi];
+                snippet_groups.push((terms, idf * idf));
+            }
+        }
+        for (gi, g) in analyzed.groups.iter().enumerate() {
+            let mut terms = vec![g.primary.clone()];
+            for v in &g.variants {
+                if !terms.contains(v) {
+                    terms.push(v.clone());
+                }
+            }
+            let idf = group_idfs[gi];
+            snippet_groups.push((terms, idf * idf));
+        }
+
+        // Snapshot repo roots & distinctive callee set (`symbol_exact` df <= 3) for top-50
+        // BEFORE dropping `guard`, so reranking and source file I/O NEVER hold the store lock!
+        let repo_roots: HashMap<String, PathBuf> = guard
+            .repos
+            .iter()
+            .map(|(k, m)| (k.clone(), PathBuf::from(&m.root)))
+            .collect();
+        let mut distinctive_callees: HashSet<String> = HashSet::new();
+        for c in cands.iter().take(50) {
+            for callee in &c.rec.calls {
+                let k = callee.to_lowercase();
+                if k.len() >= 5 && !distinctive_callees.contains(&k) {
+                    let sym_df = searcher
+                        .doc_freq(&Term::from_field_text(fields.symbol_exact, &k))
+                        .unwrap_or(0);
+                    if sym_df > 0 && sym_df <= 3 {
+                        distinctive_callees.insert(k);
+                    }
+                }
+            }
+        }
+        drop(guard);
+
+        // P0-2b: Cross-encoder reranking of the top-50 candidates from BM25 + dense RRF.
+        // Skip only on explicit ablation flags, pure identifier exact lookups, or <2 candidates.
+        let should_rerank = !opts.bm25_only
+            && !opts.vectors_only
+            && !opts.no_rerank
+            && self.reranker.is_enabled()
+            && cands.len() >= 2
+            && !(is_identifier_only_query && cands[0].exact_ident_match);
+
+        let mut did_rerank = false;
+        if should_rerank {
+            const RERANK_TOP_K: usize = 50;
+            let rerank_n = cands.len().min(RERANK_TOP_K);
+            let t_rerank = Instant::now();
+            let mut file_line_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            let rerank_docs: Vec<String> = cands[..rerank_n]
+                .iter()
+                .map(|c| {
+                    let root = repo_roots
+                        .get(&c.rec.repo.to_lowercase())
+                        .map(PathBuf::as_path);
+                    build_rerank_doc(
+                        &c.rec,
+                        root,
+                        &snippet_groups,
+                        wants_behavior,
+                        &mut file_line_cache,
+                    )
+                })
+                .collect();
+            let rerank_query = translated_query.as_deref().unwrap_or(query);
+            if let Ok(rr_scores) = self.reranker.score(rerank_query, &rerank_docs) {
+                if rr_scores.len() == rerank_n {
+                    did_rerank = true;
+                    // Rank-space RRF fusion between Stage-1 (BM25 + Dense RRF) and Stage-2
+                    // (Cross-Encoder Reranker) so uncalibrated web-prose sigmoid spikes cannot
+                    // destroy high-confidence code matches while genuine reranker winners
+                    // cleanly promote into top-3.
+                    let mut rr_order: Vec<usize> = (0..rerank_n).collect();
+                    rr_order.sort_by(|&a, &b| rr_scores[b].total_cmp(&rr_scores[a]));
+                    let mut rr_rank = vec![rerank_n; rerank_n];
+                    for (r0, &idx) in rr_order.iter().enumerate() {
+                        rr_rank[idx] = r0 + 1;
+                    }
+                    // Track containers inside top-50 that have a child fn/method in top-50
+                    let mut rr_container_has_child = HashSet::new();
+                    for pi in 0..rerank_n {
+                        if is_container_kind(&cands[pi].rec.kind) {
+                            for ci in 0..rerank_n {
+                                if ci != pi
+                                    && matches!(cands[ci].rec.kind.as_str(), "fn" | "method")
+                                    && is_child_of_container(&cands[pi].rec, &cands[ci].rec)
+                                {
+                                    rr_container_has_child.insert(pi);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    const RR_FUSE_K: f64 = 14.0;
+                    const CE_RANK_W: f64 = 0.35;
+                    let norm_rr_rrf = (1.0 + CE_RANK_W) / (RR_FUSE_K + 1.0);
+                    for (idx, &p) in rr_scores.iter().enumerate() {
+                        let rrf_r = (idx + 1) as f64;
+                        let ce_r = rr_rank[idx] as f64;
+                        let fused_rank = (1.0 / (RR_FUSE_K + rrf_r)
+                            + CE_RANK_W / (RR_FUSE_K + ce_r))
+                            / norm_rr_rrf;
+                        // Complementary probability tie-breaker rewards strong cross-encoder consensus
+                        // while preserving Stage-1 Qwen3-0.6B + BM25 code ranking.
+                        let mut blended = 0.78 * fused_rank + 0.22 * (p as f64);
+                        if cands[idx].exact_ident_match {
+                            blended += 0.20;
+                        }
+                        if !wants_docs && cands[idx].rec.kind == "doc" {
+                            blended *= 0.25;
+                        }
+                        cands[idx].final_score = blended;
+                    }
+                    // Preserve P0-2 container-vs-method discipline after cross-encoder reranking:
+                    // if a container type (`struct`/`class`/`enum`/`extension`) owns a matching
+                    // child method/fn/const inside top-50, prefer the specific child over its wrapper.
+                    if query_group_count.max(en_group_count) >= 2 {
+                        let mut rr_parent_child: Vec<(usize, usize)> = Vec::new();
+                        for pi in 0..rerank_n {
+                            if !rr_container_has_child.contains(&pi) {
+                                continue;
+                            }
+                            let parent_span = cands[pi]
+                                .rec
+                                .line_end
+                                .saturating_sub(cands[pi].rec.line_start)
+                                + 1;
+                            let mut best_ci: Option<usize> = None;
+                            let mut best_sc = -1.0f64;
+                            for ci in 0..rerank_n {
+                                if ci == pi
+                                    || !is_child_of_container(&cands[pi].rec, &cands[ci].rec)
+                                {
+                                    continue;
+                                }
+                                if !matches!(cands[ci].rec.kind.as_str(), "method" | "fn" | "const")
+                                {
+                                    continue;
+                                }
+                                if parent_span < 32
+                                    && (cands[ci].rec.symbol == "init"
+                                        || cands[ci].rec.qualified_name.ends_with(".init")
+                                        || (cands[ci].rec.kind == "const" && !wants_const))
+                                {
+                                    continue;
+                                }
+                                let eff = cands[ci].final_score
+                                    + if cands[ci].rec.kind == "const" && wants_const {
+                                        0.15
+                                    } else {
+                                        0.0
+                                    };
+                                if eff > best_sc {
+                                    best_sc = eff;
+                                    best_ci = Some(ci);
+                                }
+                            }
+                            if let Some(ci) = best_ci {
+                                rr_parent_child.push((pi, ci));
+                            }
+                        }
+                        for (pi, ci) in rr_parent_child {
+                            let parent_sc = cands[pi].final_score;
+                            if cands[ci].final_score <= parent_sc {
+                                cands[ci].final_score = parent_sc + 0.02;
+                            }
+                            cands[pi].final_score *= 0.55;
+                        }
+                        // Conversely, if a tiny struct/class (<= 24 lines) has an `init` constructor
+                        // that outscored its enclosing struct, prefer the enclosing struct so both
+                        // its doc comment, fields, and `init` body appear together in one complete snippet.
+                        for pi in 0..rerank_n {
+                            if !is_container_kind(&cands[pi].rec.kind) {
+                                continue;
+                            }
+                            let parent_span = cands[pi]
+                                .rec
+                                .line_end
+                                .saturating_sub(cands[pi].rec.line_start)
+                                + 1;
+                            if parent_span > 24 {
+                                continue;
+                            }
+                            for ci in 0..rerank_n {
+                                if ci != pi
+                                    && is_child_of_container(&cands[pi].rec, &cands[ci].rec)
+                                    && (cands[ci].rec.symbol == "init"
+                                        || cands[ci].rec.qualified_name.ends_with(".init"))
+                                    && cands[ci].final_score > cands[pi].final_score
+                                {
+                                    cands[pi].final_score = cands[ci].final_score + 0.01;
+                                    cands[ci].final_score *= 0.75;
+                                }
+                            }
+                        }
+                    }
+                    // Keep any candidates past top-50 strictly below top-50
+                    for c in cands.iter_mut().skip(rerank_n) {
+                        c.final_score *= 0.05;
+                    }
+                    cands.sort_by(|a, b| {
+                        b.final_score
+                            .total_cmp(&a.final_score)
+                            .then_with(|| a.rec.file_path.cmp(&b.rec.file_path))
+                            .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
+                    });
+                }
+            }
+            timings.rerank_ms = t_rerank.elapsed().as_secs_f64() * 1000.0;
         }
 
         // File + cross-language diversity selection:
         // Keep the top symbol per file in `unique_file_cands`, and also keep strong non-overlapping
-        // secondary symbols from the same file in `same_file_secondaries` (P0-1: allow >1 symbol
-        // per file when both are genuinely relevant, e.g. `DEFAULT_TTL_SECONDS` + `ResponseCache::put`).
+        // secondary symbols from the same file in `overflow` (P0-1: allow >1 symbol per file when
+        // both are genuinely relevant, e.g. `DEFAULT_TTL_SECONDS` + `ResponseCache::put`).
         let mut unique_file_cands: Vec<Candidate> = Vec::new();
         let mut overflow: Vec<Candidate> = Vec::new();
         let mut file_first_span: HashMap<(String, String), (usize, usize, f64)> = HashMap::new();
-        let max_final = best.final_score.max(1e-6);
+        let max_final = cands[0].final_score.max(1e-6);
 
         for c in cands {
-            if !unique_file_cands.is_empty()
-                && c.final_score < max_final * 0.28
+            // When cross-encoder reranking ran, sigmoid scores have sharp dynamic range (e.g.
+            // 0.98 vs 0.18), so keep at least the top 12 unique files intact for callee promotion
+            // and ranks #4-#6 before applying a relative score cutoff.
+            let min_keep = if did_rerank { limit.max(12) } else { 1 };
+            let rel_cutoff = if did_rerank { 0.08 } else { 0.28 };
+            if unique_file_cands.len() >= min_keep
+                && c.final_score < max_final * rel_cutoff
                 && !c.exact_ident_match
             {
                 continue;
@@ -1994,7 +2447,8 @@ impl CodeStore {
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
             if let Some(&(s1, e1, best_sc)) = file_first_span.get(&fk) {
                 let overlaps = c.rec.line_start <= e1 && c.rec.line_end >= s1;
-                if !overlaps && c.final_score >= best_sc * 0.80 {
+                let sibling_ratio = if did_rerank { 0.55 } else { 0.80 };
+                if !overlaps && c.final_score >= best_sc * sibling_ratio {
                     overflow.push(c);
                 }
             } else {
@@ -2008,7 +2462,7 @@ impl CodeStore {
         // and covers complementary rare query terms, promote that callee into slot #3 so BOTH
         // caller and decisive callee appear in the top 3 WITH snippets!
         let mut promoted_callee = false;
-        if unique_file_cands.len() > 3 && query_group_count >= 3 {
+        if unique_file_cands.len() > 3 && query_group_count.max(en_group_count) >= 3 {
             let mut top_callees: Vec<(String, String, Vec<bool>, bool, bool)> = Vec::new();
             for (rank, top_c) in unique_file_cands.iter().take(3).enumerate() {
                 let span = top_c.rec.line_end.saturating_sub(top_c.rec.line_start) + 1;
@@ -2018,17 +2472,16 @@ impl CodeStore {
                 }
                 for callee in &top_c.rec.calls {
                     let k = callee.to_lowercase();
-                    if k.len() < 5 {
-                        continue;
-                    }
-                    let sym_df = searcher
-                        .doc_freq(&Term::from_field_text(fields.symbol_exact, &k))
-                        .unwrap_or(0);
-                    if sym_df > 0 && sym_df <= 3 {
+                    if distinctive_callees.contains(&k) {
+                        let mask = if !top_c.en_matched_mask.is_empty() {
+                            top_c.en_matched_mask.clone()
+                        } else {
+                            top_c.matched_mask.clone()
+                        };
                         top_callees.push((
                             k,
                             top_c.rec.file_path.clone(),
-                            top_c.matched_mask.clone(),
+                            mask,
                             rank == 2 && is_thin_wrapper,
                             is_thin_wrapper,
                         ));
@@ -2037,16 +2490,25 @@ impl CodeStore {
             }
             if !top_callees.is_empty() {
                 let rank3_score = unique_file_cands[2].final_score;
-                let matches_callee = |cand_sym: &str, callee_k: &str| {
+                let callee_ratio = if did_rerank { 0.25 } else { 0.65 };
+                let matches_callee = |cand_sym: &str, cand_qual: &str, callee_k: &str| {
                     cand_sym == callee_k
-                        || cand_sym
+                        || cand_qual == callee_k
+                        || cand_qual
                             .strip_suffix(".init")
+                            .is_some_and(|base| base == callee_k)
+                        || cand_qual
+                            .strip_suffix("::new")
                             .is_some_and(|base| base == callee_k)
                 };
                 let already_in_top3 = |callee_k: &str| {
-                    unique_file_cands[..3]
-                        .iter()
-                        .any(|c| matches_callee(&c.rec.symbol.to_lowercase(), callee_k))
+                    unique_file_cands[..3].iter().any(|c| {
+                        matches_callee(
+                            &c.rec.symbol.to_lowercase(),
+                            &c.rec.qualified_name.to_lowercase(),
+                            callee_k,
+                        )
+                    })
                 };
                 if let Some((callee_idx, caller_at_slot2)) = unique_file_cands
                     .iter()
@@ -2055,16 +2517,22 @@ impl CodeStore {
                     .take(10)
                     .find_map(|(i, cand)| {
                         let cand_sym = cand.rec.symbol.to_lowercase();
-                        if cand.final_score < rank3_score * 0.65 {
+                        let cand_qual = cand.rec.qualified_name.to_lowercase();
+                        if cand.final_score < rank3_score * callee_ratio {
                             return None;
                         }
+                        let cand_mask = if !cand.en_matched_mask.is_empty() {
+                            &cand.en_matched_mask
+                        } else {
+                            &cand.matched_mask
+                        };
                         top_callees.iter().find_map(
                             |(callee_k, caller_path, caller_mask, at_slot2, is_thin_wrapper)| {
                                 if !already_in_top3(callee_k)
-                                    && matches_callee(&cand_sym, callee_k)
+                                    && matches_callee(&cand_sym, &cand_qual, callee_k)
                                     && caller_path != &cand.rec.file_path
                                     && (*is_thin_wrapper
-                                        || cand.matched_mask.iter().enumerate().any(|(gi, &m)| {
+                                        || cand_mask.iter().enumerate().any(|(gi, &m)| {
                                             m && !caller_mask.get(gi).copied().unwrap_or(false)
                                         }))
                                 {
@@ -2076,9 +2544,6 @@ impl CodeStore {
                         )
                     })
                 {
-                    // Never evict the caller itself out of top-3: if the caller was at slot #2,
-                    // replace slot #1 (moving the displaced non-caller to slot #3) so BOTH caller
-                    // and decisive callee stay in top-3 with snippets!
                     if caller_at_slot2 {
                         let promoted = unique_file_cands.remove(callee_idx);
                         let displaced = unique_file_cands.remove(1);
@@ -2095,7 +2560,10 @@ impl CodeStore {
 
         // Promote the strongest alternate-language code hit into slot 3 if top 3 are mono-language
         // and no decisive callee was already promoted into slot 3.
-        if !promoted_callee && unique_file_cands.len() > 3 && query_group_count >= 4 {
+        if !promoted_callee
+            && unique_file_cands.len() > 3
+            && query_group_count.max(en_group_count) >= 4
+        {
             let first_lang = unique_file_cands[0].rec.lang.clone();
             let top3_mono = unique_file_cands[..3]
                 .iter()
@@ -2121,10 +2589,6 @@ impl CodeStore {
         }
 
         let mut selected: Vec<Candidate> = unique_file_cands.into_iter().take(limit).collect();
-        // P0-1: Allow a second non-overlapping symbol from the #1 file into Top-3 when both are
-        // genuinely relevant (preferring direct same-file call links to #1, or a strong score
-        // >= 0.96 * rank3, or requested const/exact match). Only promote for #1 so slot #2 never
-        // steals slot #3 from a third relevant file.
         let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
         let mut promoted_same_file_top3 = false;
         if !promoted_callee && selected.len() >= 3 {
@@ -2136,7 +2600,6 @@ impl CodeStore {
             let top0_calls = selected[0].rec.calls.clone();
             let rank3_score = selected[2].final_score;
 
-            // Prefer direct same-file call-linked sibling of #1 first, then strong same-file fn/const
             let promo_idx = overflow
                 .iter()
                 .enumerate()
@@ -2159,7 +2622,7 @@ impl CodeStore {
                             && ((c.final_score >= rank3_score * 0.96
                                 && matches!(c.rec.kind.as_str(), "fn" | "method"))
                                 || (c.final_score >= rank3_score * 0.95
-                                    && (c.rec.kind == "const" && analyzed.wants_const
+                                    && (c.rec.kind == "const" && wants_const
                                         || c.exact_symbol_name_match)))
                     })
                 })
@@ -2188,77 +2651,105 @@ impl CodeStore {
         }
 
         if selected.is_empty() {
+            timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
             return Ok(CodeSearchOutcome {
                 hits: Vec::new(),
                 warnings,
                 low_confidence: true,
                 notice: Some("nada confiável encontrado".to_owned()),
+                timings: opts.include_timings.then_some(timings),
             });
         }
 
-        // Gather IDF-squared grouped query terms for whole-word sliding-window snippet centering
-        // (one group per query concept so variants never double-count and rare terms dominate).
-        let snippet_groups: Vec<(Vec<String>, f64)> = analyzed
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| {
-                let mut terms = vec![g.primary.clone()];
-                for v in &g.variants {
-                    if !terms.contains(v) {
-                        terms.push(v.clone());
+        // Briefly fetch callers/related_tests for top-3 only (<0.3ms), then release lock before I/O.
+        let effective_snippet_k = snippet_top_k.max(selected.len().min(6));
+        let neighbors_top3: Vec<(Vec<String>, Vec<String>)> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+            let searcher = guard.reader.searcher();
+            let fields = guard.fields;
+            selected
+                .iter()
+                .enumerate()
+                .map(|(rank, c)| {
+                    if rank == 0 && rank < effective_snippet_k {
+                        let (mut callers, related_tests) =
+                            query_symbol_neighbors(&searcher, fields, &c.rec);
+                        callers.truncate(1);
+                        (callers, related_tests)
+                    } else {
+                        (Vec::new(), Vec::new())
                     }
-                }
-                let idf = group_idfs[gi];
-                (terms, idf * idf)
+                })
+                .collect()
+        };
+        type PreparedCandidate = (Candidate, Option<PathBuf>, Vec<String>, Vec<String>);
+        let prepared: Vec<PreparedCandidate> = selected
+            .into_iter()
+            .zip(neighbors_top3)
+            .map(|(c, (callers, related_tests))| {
+                let root = repo_roots.get(&c.rec.repo.to_lowercase()).cloned();
+                (c, root, callers, related_tests)
             })
             .collect();
 
-        let mut hits = Vec::with_capacity(selected.len());
-        let embedder_ref = self.embedder.as_ref();
-        for (rank, c) in selected.into_iter().enumerate() {
+        let t_snip = Instant::now();
+        let mut hits = Vec::with_capacity(prepared.len());
+        let mut remaining_snip_budget: usize = 1_350;
+        let total_hits = prepared.len();
+        for (rank, (c, repo_root, callers, related_tests)) in prepared.into_iter().enumerate() {
             let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
+            let span_lines = c.rec.line_end.saturating_sub(c.rec.line_start) + 1;
 
-            // P1-4: Rank #1 gets up to 42 lines (so functions <= ~40 lines appear 100% complete
-            // without middle skips!), while ranks #2 and #3 tighten to keep total tokens compact.
-            let (max_lines, max_chars) = match rank {
-                0 => (RANK1_SNIPPET_LINES, RANK1_SNIPPET_CHARS),
-                1 => (RANK2_SNIPPET_LINES, RANK2_SNIPPET_CHARS),
-                _ => (RANK3_SNIPPET_LINES, RANK3_SNIPPET_CHARS),
+            // P1-3 dynamic budget:
+            // - Top 3: ANY function <= 40 lines is ALWAYS shown COMPLETE (no middle skipping).
+            // - Larger (> 40 lines) functions & ranks #4-#6 adapt to remaining_snip_budget so
+            //   total response size stays compact (~<= 2,700 chars) without truncating <=40-line top-3!
+            let (max_lines, max_chars, tail_mode) = if rank < 3 {
+                if span_lines <= 40 {
+                    match rank {
+                        0 => (RANK1_SNIPPET_LINES, 2_400, false),
+                        1 => (RANK2_SNIPPET_LINES, 2_000, false),
+                        _ => (RANK3_SNIPPET_LINES, 1_800, false),
+                    }
+                } else {
+                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(140));
+                    (RANK_LONG_FN_LINES[rank], cap, false)
+                }
+            } else {
+                let tail_slots = total_hits.saturating_sub(rank).max(1);
+                let per_slot = (remaining_snip_budget / tail_slots).clamp(130, TAIL_SNIPPET_CHARS);
+                (TAIL_SNIPPET_LINES, per_slot, true)
             };
 
-            let (snippet, callers, related_tests, signature, doc) = if rank < snippet_top_k {
-                let (callers, related_tests) = query_symbol_neighbors(&searcher, fields, &c.rec);
+            let (snippet, signature, doc) = if rank < effective_snippet_k {
                 let sym_name_tokens = token_set_for_text(&c.rec.qualified_name);
-                let snip = guard
-                    .repos
-                    .get(&c.rec.repo.to_lowercase())
-                    .and_then(|meta| {
-                        read_masked_snippet(
-                            Path::new(&meta.root),
-                            &c.rec.file_path,
-                            c.rec.line_start,
-                            c.rec.line_end,
-                            &snippet_groups,
-                            &sym_name_tokens,
-                            max_lines,
-                            max_chars,
-                            query_vec.as_deref(),
-                            if embedder_ref.is_enabled() {
-                                Some(embedder_ref)
-                            } else {
-                                None
-                            },
-                        )
-                    });
+                let snip = repo_root.as_deref().and_then(|root| {
+                    read_masked_snippet(
+                        root,
+                        &c.rec.file_path,
+                        c.rec.line_start,
+                        c.rec.line_end,
+                        &snippet_groups,
+                        &sym_name_tokens,
+                        max_lines,
+                        max_chars,
+                        tail_mode,
+                    )
+                });
+                if let Some(ref s) = snip {
+                    remaining_snip_budget = remaining_snip_budget.saturating_sub(s.len());
+                }
                 let (sig, doc) = if snip.is_some() {
                     (String::new(), String::new())
                 } else {
                     (c.rec.signature, c.rec.doc)
                 };
-                (snip, callers, related_tests, sig, doc)
+                (snip, sig, doc)
             } else {
-                (None, Vec::new(), Vec::new(), String::new(), String::new())
+                (None, String::new(), String::new())
             };
 
             hits.push(CodeHit {
@@ -2275,16 +2766,19 @@ impl CodeStore {
                 is_test: c.rec.is_test,
                 callers,
                 related_tests,
-                score: norm_score,
+                score: (norm_score * 1000.0).round() / 1000.0,
                 snippet,
             });
         }
+        timings.snippet_ms = t_snip.elapsed().as_secs_f64() * 1000.0;
+        timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
 
         Ok(CodeSearchOutcome {
             hits,
             warnings,
             low_confidence: false,
             notice: None,
+            timings: opts.include_timings.then_some(timings),
         })
     }
 
@@ -2442,8 +2936,7 @@ fn read_masked_snippet(
     sym_name_tokens: &HashSet<String>,
     max_lines: usize,
     max_chars: usize,
-    query_vec: Option<&[f32]>,
-    embedder: Option<&dyn embedder::SemanticEmbedder>,
+    tail_mode: bool,
 ) -> Option<String> {
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path).ok()?;
@@ -2461,8 +2954,6 @@ fn read_masked_snippet(
     if end0 < start0 {
         end0 = start0;
     }
-    // For tiny 1–4 line declarations (e.g. `const`, `static let`), include up to 2 leading
-    // doc/comment or sibling constant lines and up to 5 trailing lines (showing sibling constants).
     if end0.saturating_sub(start0) <= 3 {
         let mut lead = start0;
         while lead > 0 && start0 - lead < 2 {
@@ -2484,17 +2975,15 @@ fn read_masked_snippet(
             }
         }
         start0 = lead;
-        end0 = (end0 + 5).min(lines.len().saturating_sub(1));
+        end0 = (end0 + 4).min(lines.len().saturating_sub(1));
     }
 
     let span_len = end0 - start0 + 1;
     let mut selected_lines: Vec<usize> = Vec::new();
-    if span_len <= max_lines {
+    let complete_fn = !tail_mode && span_len <= max_lines;
+    if complete_fn || (tail_mode && span_len <= max_lines + 1) {
         selected_lines.extend(start0..=end0);
     } else {
-        // Locate the true end of the function signature (`{` or `:` for Python) up to 10 lines
-        // down so parameter declarations are never mistaken for the answering body lines, while
-        // still keeping the rendered header compact (<= 3 lines).
         let mut sig_end = start0;
         for (idx, line) in lines
             .iter()
@@ -2508,226 +2997,176 @@ fn read_masked_snippet(
                 break;
             }
         }
-        let head_end = sig_end.min(start0 + 2);
-        selected_lines.extend(start0..=head_end);
+        if !tail_mode {
+            let head_end = sig_end.min(start0 + 1);
+            selected_lines.extend(start0..=head_end);
+        }
 
-        let remaining = max_lines.saturating_sub(selected_lines.len());
-        if remaining > 0 && sig_end < end0 {
-            let body_start = sig_end + 1;
-            let body_len = end0 - body_start + 1;
-            // Pre-compute effective per-group weight (discount terms already in the symbol name
-            // so novel decision terms like `idle`, `busy`, `div_ceil`, `budget` anchor the window).
-            let eff_groups: Vec<(&[String], f64)> = snippet_groups
-                .iter()
-                .map(|(terms, w)| {
-                    let in_sym = terms.iter().any(|t| sym_name_tokens.contains(t));
-                    (terms.as_slice(), if in_sym { *w * 0.30 } else { *w })
-                })
-                .collect();
+        let remaining = max_lines.saturating_sub(selected_lines.len()).max(3);
+        let body_start = if tail_mode || sig_end >= end0 {
+            start0
+        } else {
+            sig_end + 1
+        };
+        let body_len = end0 - body_start + 1;
+        let eff_groups: Vec<(&[String], f64)> = snippet_groups
+            .iter()
+            .map(|(terms, w)| {
+                let in_sym = terms.iter().any(|t| sym_name_tokens.contains(t));
+                (terms.as_slice(), if in_sym { *w * 0.30 } else { *w })
+            })
+            .collect();
 
-            // Pre-tokenize each body line into whole words (splitting camelCase & snake_case,
-            // including comments and string literals — never substring matching!).
-            let line_tokens: Vec<HashSet<String>> = (body_start..=end0)
-                .map(|idx| token_set_for_text(lines[idx]))
-                .collect();
-            let line_scores: Vec<f64> = line_tokens
+        let line_tokens: Vec<HashSet<String>> = (body_start..=end0)
+            .map(|idx| token_set_for_text(lines[idx]))
+            .collect();
+        let line_scores: Vec<f64> = line_tokens
+            .iter()
+            .enumerate()
+            .map(|(li, toks)| {
+                let base: f64 = eff_groups
+                    .iter()
+                    .filter(|(terms, _)| terms.iter().any(|t| toks.contains(t)))
+                    .map(|(_, w)| *w)
+                    .sum();
+                if base <= 0.0 {
+                    return 0.0;
+                }
+                let trimmed = lines[body_start + li].trim();
+                let is_decision = trimmed.starts_with("if ")
+                    || trimmed.starts_with("else ")
+                    || trimmed.starts_with("guard ")
+                    || trimmed.starts_with("match ")
+                    || trimmed.starts_with("while ")
+                    || trimmed.starts_with("for ")
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with("let ")
+                    || trimmed.starts_with("const ")
+                    || trimmed.contains("unwrap_or")
+                    || trimmed.contains("throw ")
+                    || trimmed.contains(".clamp(")
+                    || trimmed.contains("div_ceil");
+                let is_passive_data = !is_decision
+                    && (trimmed.contains("excluded.")
+                        || trimmed.starts_with("ON CONFLICT")
+                        || trimmed.starts_with("VALUES")
+                        || trimmed.starts_with("\"INSERT ")
+                        || trimmed.starts_with("INSERT ")
+                        || (trimmed.ends_with(',') && !trimmed.contains('(')));
+                if is_decision {
+                    base * 1.75
+                } else if is_passive_data {
+                    base * 0.35
+                } else {
+                    base
+                }
+            })
+            .collect();
+
+        let win_size = remaining.min(body_len);
+        let max_w0 = body_len.saturating_sub(win_size);
+        let mut best_win_start = 0usize;
+        let mut best_win_score = -1.0f64;
+        let mut best_peak_line = 0usize;
+        let mut best_peak_score = -1.0f64;
+        for (li, &sc) in line_scores.iter().enumerate() {
+            if sc > best_peak_score {
+                best_peak_score = sc;
+                best_peak_line = li;
+            }
+        }
+        for w0 in 0..=max_w0 {
+            let mut distinct_score = 0.0f64;
+            for &(terms, w) in &eff_groups {
+                if line_tokens[w0..w0 + win_size]
+                    .iter()
+                    .any(|toks| terms.iter().any(|t| toks.contains(t)))
+                {
+                    distinct_score += w;
+                }
+            }
+            let decision_density: f64 = line_scores[w0..w0 + win_size].iter().sum::<f64>() * 0.55;
+            let total = distinct_score + decision_density;
+            if total > best_win_score {
+                best_win_score = total;
+                best_win_start = w0;
+            }
+        }
+        let chosen_start = if best_win_score > 0.0 {
+            let mut local_best = best_win_start;
+            let mut local_max = -1.0f64;
+            for (offset, &sc) in line_scores[best_win_start..best_win_start + win_size]
                 .iter()
                 .enumerate()
-                .map(|(li, toks)| {
-                    let base: f64 = eff_groups
-                        .iter()
-                        .filter(|(terms, _)| terms.iter().any(|t| toks.contains(t)))
-                        .map(|(_, w)| *w)
-                        .sum();
-                    if base <= 0.0 {
-                        return 0.0;
-                    }
-                    // Prefer decision / computation / control-flow / explanatory comment lines over
-                    // passive struct-literal field initializers or SQL column/upsert lists.
-                    let trimmed = lines[body_start + li].trim();
-                    let is_decision = trimmed.starts_with("if ")
-                        || trimmed.starts_with("else ")
-                        || trimmed.starts_with("guard ")
-                        || trimmed.starts_with("match ")
-                        || trimmed.starts_with("while ")
-                        || trimmed.starts_with("for ")
-                        || trimmed.starts_with("//")
-                        || trimmed.starts_with("let ")
-                        || trimmed.starts_with("const ")
-                        || trimmed.contains("unwrap_or")
-                        || trimmed.contains("throw ")
-                        || trimmed.contains(".clamp(")
-                        || trimmed.contains("div_ceil");
-                    let is_passive_data = !is_decision
-                        && (trimmed.contains("excluded.")
-                            || trimmed.starts_with("ON CONFLICT")
-                            || trimmed.starts_with("VALUES")
-                            || trimmed.starts_with("\"INSERT ")
-                            || trimmed.starts_with("INSERT ")
-                            || (trimmed.ends_with(',') && !trimmed.contains('(')));
-                    if is_decision {
-                        base * 1.75
-                    } else if is_passive_data {
-                        base * 0.35
-                    } else {
-                        base
-                    }
-                })
-                .collect();
-
-            // Hybrid lexical + multilingual semantic sliding window for functions larger than
-            // `max_lines`: lexical IDF² + decision-line density combined with multilingual cosine
-            // similarity over candidate windows so Portuguese or conceptual queries center on the
-            // exact answering lines even with 0 lexical overlap!
-            let win_size = remaining.min(28).min(body_len);
-            let mut best_win_start = 0usize;
-            let mut best_win_score = -1.0f64;
-            let mut best_peak_line = 0usize;
-            let mut best_peak_score = -1.0f64;
-            for (li, &sc) in line_scores.iter().enumerate() {
-                if sc > best_peak_score {
-                    best_peak_score = sc;
-                    best_peak_line = li;
+            {
+                if sc > local_max {
+                    local_max = sc;
+                    local_best = best_win_start + offset;
                 }
             }
-
-            let max_w0 = body_len.saturating_sub(win_size);
-            let mut lex_win_scores: Vec<f64> = Vec::with_capacity(max_w0 + 1);
-            let mut max_lex_win = 0.0f64;
-            for w0 in 0..=max_w0 {
-                let mut distinct_score = 0.0f64;
-                for &(terms, w) in &eff_groups {
-                    if line_tokens[w0..w0 + win_size]
-                        .iter()
-                        .any(|toks| terms.iter().any(|t| toks.contains(t)))
-                    {
-                        distinct_score += w;
-                    }
-                }
-                let decision_density: f64 =
-                    line_scores[w0..w0 + win_size].iter().sum::<f64>() * 0.55;
-                let total = distinct_score + decision_density;
-                if total > max_lex_win {
-                    max_lex_win = total;
-                }
-                lex_win_scores.push(total);
-            }
-
-            // Semantic window scoring (batched in one ONNX call over <= 10 strided windows)
-            let mut sem_chosen: Option<usize> = None;
-            if let (Some(qv), Some(emb)) = (query_vec, embedder) {
-                if max_w0 > 0 {
-                    let stride = (win_size / 2).max(5);
-                    let mut cand_starts: Vec<usize> = Vec::new();
-                    let mut s = 0usize;
-                    while s < max_w0 && cand_starts.len() < 9 {
-                        cand_starts.push(s);
-                        s += stride;
-                    }
-                    if cand_starts.last().copied() != Some(max_w0) {
-                        cand_starts.push(max_w0);
-                    }
-                    let passages: Vec<String> = cand_starts
-                        .iter()
-                        .map(|&w0| {
-                            let abs0 = body_start + w0;
-                            let abs1 = (abs0 + win_size - 1).min(end0);
-                            lines[abs0..=abs1].join("\n")
-                        })
-                        .collect();
-                    if let Ok(vecs) = emb.embed_passages(&passages) {
-                        if vecs.len() == cand_starts.len() {
-                            let sims: Vec<f64> = vecs
-                                .iter()
-                                .map(|v| embedder::dot_product(qv, v) as f64)
-                                .collect();
-                            let min_s = sims.iter().copied().fold(f64::INFINITY, f64::min);
-                            let max_s = sims.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                            let span_s = max_s - min_s;
-                            // Only let semantic contrast outweigh strong lexical evidence when
-                            // the embedding model actually separates the windows (avoid amplifying
-                            // tiny cosine jitter into a 0..1 score).
-                            let sem_conf = (span_s / 0.035).clamp(0.0, 1.0);
-                            let safe_span = span_s.max(1e-6);
-
-                            let mut best_hybrid = -1.0f64;
-                            let mut best_w = 0usize;
-                            for (&w0, &sim) in cand_starts.iter().zip(sims.iter()) {
-                                let sem_norm = (sim - min_s) / safe_span;
-                                let lex_norm = if max_lex_win > 0.0 {
-                                    lex_win_scores[w0] / max_lex_win
-                                } else {
-                                    0.0
-                                };
-                                let hybrid = if max_lex_win > 0.0 {
-                                    let w_sem = 0.45 * sem_conf;
-                                    (1.0 - w_sem) * lex_norm + w_sem * sem_norm
-                                } else {
-                                    sem_norm
-                                };
-                                if hybrid > best_hybrid {
-                                    best_hybrid = hybrid;
-                                    best_w = w0;
-                                }
-                            }
-                            if max_lex_win <= 0.0 || sem_conf >= 0.30 {
-                                sem_chosen = Some(best_w);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let chosen_start = if let Some(sw) = sem_chosen {
-                sw
-            } else {
-                for (w0, &total) in lex_win_scores.iter().enumerate() {
-                    if total > best_win_score {
-                        best_win_score = total;
-                        best_win_start = w0;
-                    }
-                }
-                if best_win_score > 0.0 {
-                    let mut local_best = best_win_start;
-                    let mut local_max = -1.0f64;
-                    for (offset, &sc) in line_scores[best_win_start..best_win_start + win_size]
-                        .iter()
-                        .enumerate()
-                    {
-                        if sc > local_max {
-                            local_max = sc;
-                            local_best = best_win_start + offset;
-                        }
-                    }
-                    local_best.saturating_sub(win_size / 3).min(max_w0)
-                } else {
-                    best_peak_line.saturating_sub(win_size / 3).min(max_w0)
-                }
-            };
-            let abs_start = body_start + chosen_start;
-            let abs_end = (abs_start + win_size - 1).min(end0);
-            selected_lines.extend(abs_start..=abs_end);
-        }
+            local_best.saturating_sub(win_size / 3).min(max_w0)
+        } else {
+            best_peak_line.saturating_sub(win_size / 3).min(max_w0)
+        };
+        let abs_start = body_start + chosen_start;
+        let abs_end = (abs_start + win_size - 1).min(end0);
+        selected_lines.extend(abs_start..=abs_end);
     }
+
+    let min_indent = selected_lines
+        .iter()
+        .filter_map(|&idx| {
+            let l = lines[idx];
+            if l.trim().is_empty() {
+                None
+            } else {
+                Some(l.len() - l.trim_start_matches([' ', '\t']).len())
+            }
+        })
+        .min()
+        .unwrap_or(0);
+
+    let effective_max_chars = if complete_fn {
+        max_chars.max(2_400)
+    } else {
+        max_chars
+    };
+    let line_width_cap = if tail_mode {
+        64
+    } else if complete_fn {
+        80
+    } else if max_chars >= 400 {
+        84
+    } else {
+        72
+    };
 
     let mut out = String::new();
     let mut prev_idx: Option<usize> = None;
     for idx in selected_lines {
+        let raw_line = lines[idx];
+        if raw_line.trim().is_empty() {
+            continue;
+        }
         if let Some(prev) = prev_idx {
-            if idx > prev + 1 {
+            if idx > prev + 1 && !complete_fn {
                 out.push_str("  ...\n");
             }
         }
-        let line_text = lines[idx];
-        let trimmed_line = if line_text.chars().count() > 140 {
-            let mut cut: String = line_text.chars().take(139).collect();
+        let line_text = if raw_line.len() > min_indent && raw_line.is_char_boundary(min_indent) {
+            &raw_line[min_indent..]
+        } else {
+            raw_line.trim_start()
+        };
+        let trimmed_line = if line_text.chars().count() > line_width_cap {
+            let mut cut: String = line_text.chars().take(line_width_cap - 1).collect();
             cut.push('…');
             cut
         } else {
             line_text.to_owned()
         };
         let formatted = format!("{}: {}\n", idx + 1, trimmed_line);
-        if out.len() + formatted.len() > max_chars && !out.is_empty() {
+        if out.len() + formatted.len() > effective_max_chars && !out.is_empty() {
             out.push_str("  ...\n");
             break;
         }
@@ -2985,8 +3424,8 @@ fn query_symbol_neighbors(
         }
     }
     (
-        callers.into_iter().take(4).collect(),
-        tests.into_iter().take(4).collect(),
+        callers.into_iter().take(2).collect(),
+        tests.into_iter().take(1).collect(),
     )
 }
 
@@ -3028,7 +3467,10 @@ fn to_records(
 ) -> Vec<(CodeSymbolRecord, String)> {
     syms.into_iter()
         .map(|s| {
-            let body_tokens = extract_unique_body_tokens(&s.body, 3_600);
+            let code_only = embedder::strip_ui_string_literals(&s.body);
+            let body_tokens = extract_unique_body_tokens(&code_only, 3_000);
+            let raw_strings = embedder::extract_string_literals(&s.body, 2_000);
+            let string_tokens = extract_unique_body_tokens(&raw_strings, 1_200);
             let rec = CodeSymbolRecord {
                 id: format!("{repo}::{rel_path}::{}::{}", s.qualified_name, s.line_start),
                 repo: repo.to_owned(),
@@ -3045,6 +3487,7 @@ fn to_records(
                 calls: s.calls,
                 imports: s.imports,
                 body_tokens,
+                string_tokens,
             };
             (rec, s.body)
         })
@@ -3085,7 +3528,14 @@ fn symbol_to_doc(
         doc.add_text(f.doc_text, split_identifier_words(&rec.doc));
     }
     if !full_body.is_empty() {
-        doc.add_text(f.body_text, split_identifier_words(full_body));
+        let code_only = embedder::strip_ui_string_literals(full_body);
+        if !code_only.trim().is_empty() {
+            doc.add_text(f.body_text, split_identifier_words(&code_only));
+        }
+        let ui_strings = embedder::extract_string_literals(full_body, 4_000);
+        if !ui_strings.is_empty() {
+            doc.add_text(f.string_literals, ui_strings);
+        }
     }
     doc.add_text(f.path_text, split_identifier_words(&rec.file_path));
     if !rec.calls.is_empty() {
@@ -3095,6 +3545,553 @@ fn symbol_to_doc(
         doc.add_text(f.imports_text, rec.imports.join(" "));
     }
     doc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tantivy_bm25(
+    searcher: &Searcher,
+    fields: CodeFields,
+    analyzed: &AnalyzedQuery,
+    repo_ci_filter: Option<&str>,
+    kind_ci_filter: Option<&str>,
+    wants_docs: bool,
+    include_tests: bool,
+    semantic_terms: &[(String, f64)],
+    recall_k: usize,
+) -> Result<Vec<(f32, tantivy::DocAddress)>> {
+    let mut musts: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    if let Some(r) = repo_ci_filter {
+        musts.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.repo_ci, r),
+                IndexRecordOption::Basic,
+            )),
+        ));
+    }
+    if let Some(k) = kind_ci_filter {
+        musts.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.kind, k),
+                IndexRecordOption::Basic,
+            )),
+        ));
+    } else if !wants_docs {
+        musts.push((
+            Occur::MustNot,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.kind, "doc"),
+                IndexRecordOption::Basic,
+            )),
+        ));
+    }
+    if !include_tests {
+        musts.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(fields.is_test, "false"),
+                IndexRecordOption::Basic,
+            )),
+        ));
+    }
+
+    let mut token_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut query_token_set: HashSet<String> = HashSet::new();
+
+    for g in &analyzed.groups {
+        query_token_set.insert(g.primary.clone());
+        if g.is_identifier {
+            token_shoulds.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(fields.symbol_exact, &g.primary),
+                        IndexRecordOption::Basic,
+                    )),
+                    14.0,
+                )),
+            ));
+            token_shoulds.push((
+                Occur::Should,
+                multi_field_code_term(fields, &g.primary, true, false),
+            ));
+        } else {
+            token_shoulds.push((
+                Occur::Should,
+                multi_field_code_term(fields, &g.primary, false, false),
+            ));
+        }
+
+        for v in &g.variants {
+            if v != &g.primary {
+                query_token_set.insert(v.clone());
+                token_shoulds.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        multi_field_code_term(fields, v, false, false),
+                        0.45,
+                    )),
+                ));
+            }
+        }
+
+        if (g.is_identifier || analyzed.groups.len() <= 2) && g.primary.chars().count() >= 6 {
+            token_shoulds.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    multi_field_code_term(fields, &g.primary, g.is_identifier, true),
+                    0.22,
+                )),
+            ));
+        }
+    }
+
+    let phrase_words: Vec<String> = analyzed
+        .groups
+        .iter()
+        .filter(|g| !g.primary.is_empty() && g.primary.chars().count() >= 3)
+        .map(|g| g.primary.clone())
+        .collect();
+    if phrase_words.len() >= 2 {
+        for pair in phrase_words.windows(2).take(8) {
+            for (field, boost) in [
+                (fields.symbol_text, 6.0_f32),
+                (fields.doc_text, 5.0_f32),
+                (fields.signature_text, 4.5_f32),
+                (fields.path_text, 4.0_f32),
+                (fields.body_text, 3.5_f32),
+                (fields.string_literals, 5.5_f32),
+            ] {
+                let terms = vec![
+                    (0, Term::from_field_text(field, &pair[0])),
+                    (1, Term::from_field_text(field, &pair[1])),
+                ];
+                let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
+                token_shoulds.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(Box::new(pq), boost)),
+                ));
+            }
+        }
+        if phrase_words.len() == 3 {
+            for (field, boost) in [(fields.doc_text, 9.5_f32), (fields.body_text, 8.0_f32)] {
+                let terms: Vec<(usize, Term)> = phrase_words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| (i, Term::from_field_text(field, w)))
+                    .collect();
+                let pq = PhraseQuery::new_with_offset_and_slop(terms, 2);
+                token_shoulds.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(Box::new(pq), boost)),
+                ));
+            }
+        }
+    }
+
+    if token_shoulds.is_empty() {
+        return Ok(Vec::new());
+    }
+    musts.push((Occur::Must, Box::new(BooleanQuery::new(token_shoulds))));
+    let mut sem_shoulds: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for (sem, w) in semantic_terms.iter().take(6) {
+        let folded = fold_text(sem);
+        if *w >= 0.45 && folded.chars().count() >= 3 && !query_token_set.contains(&folded) {
+            let boost = (*w as f32 * 0.25).clamp(0.08, 0.30);
+            sem_shoulds.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(
+                    multi_field_code_term(fields, &folded, false, false),
+                    boost,
+                )),
+            ));
+        }
+    }
+    if !sem_shoulds.is_empty() {
+        musts.push((Occur::Should, Box::new(BooleanQuery::new(sem_shoulds))));
+    }
+    let q = BooleanQuery::new(musts);
+    Ok(searcher.search(&q, &TopDocs::with_limit(recall_k).order_by_score())?)
+}
+
+struct LexicalEval {
+    matched_mask: Vec<bool>,
+    weighted_cov: f64,
+    path_cov: f64,
+    phrase_cov: f64,
+    content_matches: usize,
+    code_matches: usize,
+    matched_count: usize,
+    exact_ident_match: bool,
+    exact_symbol_name_match: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_lexical_match(
+    analyzed: &AnalyzedQuery,
+    group_idfs: &[f64],
+    total_idf: f64,
+    phrase_words: &[String],
+    wants_behavior: bool,
+    rec: &CodeSymbolRecord,
+    sym_lower: &str,
+    qual_lower: &str,
+    full_code_text: &str,
+    sym_tokens: &HashSet<String>,
+    qual_tokens: &HashSet<String>,
+    path_tokens: &HashSet<String>,
+    stem_tokens: &HashSet<String>,
+    sig_tokens: &HashSet<String>,
+    doc_tokens: &HashSet<String>,
+    body_tokens: &HashSet<String>,
+    string_tokens: &HashSet<String>,
+    calls_tokens: &HashSet<String>,
+) -> LexicalEval {
+    let code_phrase_cov = compute_phrase_proximity_cov(phrase_words, full_code_text, 2);
+    let ui_phrase_cov = if !rec.string_tokens.is_empty() && phrase_words.len() >= 2 {
+        compute_phrase_proximity_cov(phrase_words, &rec.string_tokens, 2)
+    } else {
+        0.0
+    };
+    let phrase_cov = code_phrase_cov.max(ui_phrase_cov);
+
+    let mut matched_mask = vec![false; analyzed.groups.len()];
+    let mut matched_idf = 0.0f64;
+    let mut path_matched_idf = 0.0f64;
+    let mut content_matches = 0usize;
+    let mut code_matches = 0usize;
+    let mut matched_count = 0usize;
+    let mut exact_ident_match = false;
+    let mut exact_symbol_name_match = false;
+
+    for (gi, g) in analyzed.groups.iter().enumerate() {
+        let mut field_w = 0.0f64;
+        let mut hit = false;
+        let mut content_hit = false;
+        let mut code_hit = false;
+        let mut stem_hit = false;
+        let mut dir_hit = false;
+
+        if g.is_identifier
+            && (sym_lower == g.primary
+                || qual_lower == g.primary
+                || qual_lower.ends_with(&format!("::{}", g.primary))
+                || qual_lower.ends_with(&format!(".{}", g.primary)))
+        {
+            exact_ident_match = true;
+            field_w = 1.65;
+            hit = true;
+            content_hit = true;
+            code_hit = true;
+        } else if !g.is_identifier && sym_lower == g.primary && g.primary.len() >= 3 {
+            exact_symbol_name_match = true;
+        }
+
+        for term in std::iter::once(&g.primary).chain(g.variants.iter()) {
+            let is_primary = term == &g.primary;
+            let mult = if is_primary { 1.0 } else { 0.80 };
+            if sym_tokens.contains(term) || qual_tokens.contains(term) {
+                let w = if g.is_identifier { 1.45 } else { 1.15 } * mult;
+                field_w = field_w.max(w);
+                hit = true;
+                content_hit = true;
+                code_hit = true;
+            }
+            if stem_tokens.contains(term) {
+                let stem_mult = if is_primary { 1.0 } else { 0.70 };
+                field_w = field_w.max(1.30 * stem_mult);
+                hit = true;
+                code_hit = true;
+                if is_primary {
+                    stem_hit = true;
+                } else {
+                    dir_hit = true;
+                }
+            } else if path_tokens.contains(term) {
+                field_w = field_w.max(1.10 * mult);
+                hit = true;
+                code_hit = true;
+                dir_hit = true;
+            }
+            if sig_tokens.contains(term) {
+                if g.is_identifier && is_primary {
+                    exact_ident_match = true;
+                }
+                field_w = field_w.max(1.22 * mult);
+                hit = true;
+                content_hit = true;
+                code_hit = true;
+            }
+            if doc_tokens.contains(term) {
+                field_w = field_w.max(1.15 * mult);
+                hit = true;
+                content_hit = true;
+                code_hit = true;
+            }
+            if body_tokens.contains(term) {
+                if g.is_identifier && is_primary && g.primary.contains('_') {
+                    exact_ident_match = true;
+                }
+                field_w = field_w.max(1.08 * mult);
+                hit = true;
+                content_hit = true;
+                code_hit = true;
+            }
+            if string_tokens.contains(term) {
+                let str_w = if ui_phrase_cov >= 0.45 && !wants_behavior {
+                    1.18
+                } else if wants_behavior {
+                    0.35
+                } else {
+                    0.82
+                };
+                field_w = field_w.max(str_w * mult);
+                hit = true;
+                content_hit = true;
+            }
+            if calls_tokens.contains(term) {
+                field_w = field_w.max(0.88 * mult);
+                hit = true;
+                content_hit = true;
+                code_hit = true;
+            }
+        }
+
+        if hit {
+            matched_mask[gi] = true;
+            matched_count += 1;
+            if content_hit {
+                content_matches += 1;
+            }
+            if code_hit {
+                code_matches += 1;
+            }
+            matched_idf += group_idfs[gi] * field_w;
+            if stem_hit {
+                path_matched_idf += group_idfs[gi];
+            } else if dir_hit {
+                path_matched_idf += group_idfs[gi] * 0.35;
+            }
+        }
+    }
+
+    LexicalEval {
+        matched_mask,
+        weighted_cov: (matched_idf / total_idf).clamp(0.0, 1.6),
+        path_cov: (path_matched_idf / total_idf).clamp(0.0, 1.0),
+        phrase_cov,
+        content_matches,
+        code_matches,
+        matched_count,
+        exact_ident_match,
+        exact_symbol_name_match,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_lexical_candidate_score(
+    rec: &CodeSymbolRecord,
+    span_lines: usize,
+    bm25: f64,
+    weighted_cov: f64,
+    path_cov: f64,
+    phrase_cov: f64,
+    matched_count: usize,
+    content_matches: usize,
+    code_matches: usize,
+    query_group_count: usize,
+    file_extra_ratio: f64,
+    call_bridge: f64,
+    exact_ident_match: bool,
+    exact_symbol_name_match: bool,
+    wants_const: bool,
+    wants_behavior: bool,
+) -> f64 {
+    let distinct_ratio = matched_count as f64 / query_group_count.max(1) as f64;
+    let file_cohesion = file_extra_ratio.clamp(0.0, 1.0) * distinct_ratio.sqrt();
+    let exact_bonus = if exact_ident_match {
+        0.55
+    } else if exact_symbol_name_match && query_group_count <= 4 {
+        0.22
+    } else {
+        0.0
+    };
+    let const_bonus = if wants_const && rec.kind == "const" && content_matches >= 1 {
+        0.22
+    } else {
+        0.0
+    };
+    let span_norm = if span_lines > 140 && !exact_ident_match {
+        1.0 / (1.0 + 0.55 * ((span_lines - 140) as f64 / 140.0))
+    } else {
+        1.0
+    };
+
+    let mut lex = 0.54 * weighted_cov * span_norm
+        + 0.18 * distinct_ratio
+        + 0.10 * file_cohesion
+        + 0.20 * path_cov
+        + 0.18 * phrase_cov
+        + 0.08 * bm25
+        + call_bridge
+        + exact_bonus
+        + const_bonus;
+
+    if query_group_count >= 3
+        && span_lines <= 4
+        && content_matches <= 1
+        && !exact_ident_match
+        && matches!(rec.kind.as_str(), "fn" | "method")
+    {
+        lex *= 0.72;
+    }
+    if query_group_count >= 4
+        && span_lines <= 2
+        && !wants_const
+        && !exact_ident_match
+        && matches!(rec.kind.as_str(), "const" | "field" | "property")
+    {
+        lex *= 0.74;
+    }
+    if query_group_count >= 4
+        && matched_count == 1
+        && !exact_ident_match
+        && !exact_symbol_name_match
+        && call_bridge < 0.05
+    {
+        lex *= 0.42;
+    }
+    let path_lower = rec.file_path.to_ascii_lowercase();
+    if path_lower.starts_with("scripts/")
+        || path_lower.starts_with("examples/")
+        || path_lower.starts_with("benchmarks/")
+    {
+        lex *= 0.72;
+    }
+    if wants_behavior && code_matches == 0 && matched_count > 0 {
+        lex *= 0.25;
+    }
+    lex
+}
+
+/// Build a compact (~110-140 token) high-signal code passage for cross-encoder reranking.
+/// Uses an in-memory file line cache so each source file among the top-50 is read at most once.
+fn build_rerank_doc(
+    rec: &CodeSymbolRecord,
+    repo_root: Option<&Path>,
+    snippet_groups: &[(Vec<String>, f64)],
+    strip_ui_strings: bool,
+    file_cache: &mut HashMap<PathBuf, Vec<String>>,
+) -> String {
+    let mut out = String::with_capacity(560);
+    out.push_str(&rec.file_path);
+    out.push_str(" | ");
+    out.push_str(&rec.qualified_name);
+    out.push_str(" (");
+    out.push_str(&rec.kind);
+    out.push_str(")\n");
+    if !rec.doc.is_empty() {
+        let doc_trim: String = rec.doc.chars().take(120).collect();
+        out.push_str(&doc_trim);
+        out.push('\n');
+    }
+
+    let mut body_buf = String::with_capacity(440);
+    let mut added_body = false;
+    if let Some(root) = repo_root {
+        let abs = root.join(&rec.file_path);
+        let lines = file_cache.entry(abs.clone()).or_insert_with(|| {
+            fs::read(&abs)
+                .map(|b| {
+                    String::from_utf8_lossy(&b)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if !lines.is_empty() {
+            let start_idx = rec
+                .line_start
+                .saturating_sub(1)
+                .min(lines.len().saturating_sub(1));
+            let end_idx = rec.line_end.min(lines.len()).max(start_idx + 1);
+            let span = &lines[start_idx..end_idx];
+            let max_lines = 12usize;
+            if span.len() <= max_lines {
+                for l in span {
+                    let t = l.trim();
+                    if !t.is_empty() {
+                        body_buf.push_str(t);
+                        body_buf.push('\n');
+                    }
+                }
+            } else {
+                // Header + best 9-line window matching query terms
+                for l in span.iter().take(2) {
+                    let t = l.trim();
+                    if !t.is_empty() {
+                        body_buf.push_str(t);
+                        body_buf.push('\n');
+                    }
+                }
+                let win_len = 9usize.min(span.len().saturating_sub(2));
+                let mut best_off = 2usize;
+                let mut best_sc = -1.0f64;
+                if win_len > 0 && !snippet_groups.is_empty() {
+                    let line_scores: Vec<f64> = span
+                        .iter()
+                        .map(|l| {
+                            let toks = token_set_for_text(l);
+                            let mut sc = 0.0;
+                            for (terms, w) in snippet_groups {
+                                if terms.iter().any(|t| toks.contains(t)) {
+                                    sc += *w;
+                                }
+                            }
+                            sc
+                        })
+                        .collect();
+                    for off in 2..=span.len().saturating_sub(win_len) {
+                        let sc: f64 = line_scores[off..off + win_len].iter().sum();
+                        if sc > best_sc {
+                            best_sc = sc;
+                            best_off = off;
+                        }
+                    }
+                }
+                for l in &span[best_off..(best_off + win_len).min(span.len())] {
+                    let t = l.trim();
+                    if !t.is_empty() {
+                        body_buf.push_str(t);
+                        body_buf.push('\n');
+                    }
+                }
+            }
+            added_body = true;
+        }
+    }
+    if !added_body {
+        if !rec.signature.is_empty() {
+            body_buf.push_str(&rec.signature);
+            body_buf.push('\n');
+        }
+        if !rec.body_tokens.is_empty() {
+            let body_trim: String = rec.body_tokens.chars().take(320).collect();
+            body_buf.push_str(&body_trim);
+        }
+    }
+    if strip_ui_strings || embedder::is_ui_string_heavy(&body_buf) {
+        let stripped = embedder::strip_ui_string_literals(&body_buf);
+        out.push_str(&stripped);
+    } else {
+        out.push_str(&body_buf);
+    }
+    if out.chars().count() > 380 {
+        out = out.chars().take(380).collect();
+    }
+    out
 }
 
 fn multi_field_code_term(
@@ -3125,6 +4122,7 @@ fn multi_field_code_term(
         make(f.signature_text, sig_w),
         make(f.doc_text, doc_w),
         make(f.body_text, body_w),
+        make(f.string_literals, if is_identifier { 1.5 } else { 2.0 }),
         make(f.calls_text, 1.8),
         make(f.imports_text, 1.0),
     ]))
@@ -4590,6 +5588,577 @@ pub fn validate_shipping_customs_tariff(country_iso: &str, declared_cents: u64) 
             Some("calculate_mortgage_amortization"),
             "multilingual embeddings + RRF must rank calculate_mortgage_amortization #1 in PT with 0 glossary, got {:?}",
             pt_hits.iter().map(|h| (&h.symbol, h.score)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_1a_strips_ui_strings_from_vectors_and_keeps_bm25_exact_ui_search() -> Result<()> {
+        // 1. Passage builder must strip localized UI prose from dense vector input
+        let l10n_body = r#"
+pub fn pt_br_labels() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("privacy.title", "Configurações de privacidade e proteção contra vazamento de segredos"),
+        ("privacy.desc", "Impede que o agente envie senhas, chaves privadas ou tokens secretos"),
+        ("cache.banner", "Relatório exclusivo de economia do cache local"),
+    ]
+}
+"#;
+        let passage = embedder::build_function_passage(
+            "pt br labels",
+            "src ui l10n rs",
+            "fn",
+            "pub fn pt_br_labels() -> Vec<(&'static str, &'static str)>",
+            "",
+            l10n_body,
+        );
+        assert!(
+            !passage.contains("vazamento de segredos") && !passage.contains("Relatório exclusivo"),
+            "dense vector passage must NOT include localized UI copy, got: {passage}"
+        );
+
+        // 2. End-to-end: Portuguese code question must rank actual English privacy code ahead of
+        // Portuguese UI string table, while exact UI phrase search still finds the UI file via BM25!
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(repo_dir.path().join("src/l10n.rs"), l10n_body)?;
+        fs::write(
+            repo_dir.path().join("src/privacy.rs"),
+            r#"
+/// Scrubs credentials, private keys, and API tokens before an agent sends outbound text.
+pub fn scrub_outbound_secrets(payload: &str) -> String {
+    let mut cleaned = payload.to_string();
+    for marker in ["BEGIN PRIVATE KEY", "sk-", "Bearer "] {
+        if cleaned.contains(marker) {
+            cleaned = cleaned.replace(marker, "[REDACTED]");
+        }
+    }
+    cleaned
+}
+"#,
+        )?;
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let code_q = store.search(
+            "como o sistema limpa senhas e chaves privadas antes de o agente vazar segredos",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert_eq!(
+            code_q.first().map(|h| h.file_path.as_str()),
+            Some("src/privacy.rs"),
+            "Portuguese behavioral query must rank src/privacy.rs #1 over Portuguese UI strings, got {:?}",
+            code_q.iter().map(|h| (&h.file_path, &h.symbol, h.score)).collect::<Vec<_>>()
+        );
+
+        let exact_ui_q = store.search(
+            "Relatório exclusivo de economia do cache local",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+        )?;
+        assert!(
+            exact_ui_q.iter().take(3).any(|h| h.file_path == "src/l10n.rs"),
+            "exact UI phrase search must still find src/l10n.rs via dedicated string_literals BM25 field, got {:?}",
+            exact_ui_q.iter().map(|h| (&h.file_path, &h.symbol, h.score)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_3_top3_under_40_lines_complete_and_ranks_4_to_6_have_short_snippets() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        // Create 6 distinct files with 20-line functions matching "billing invoice tax"
+        for i in 1..=6 {
+            let mut body = format!(
+                "/// Computes billing invoice tax rule variant {i}.\npub fn billing_invoice_tax_v{i}(cents: u64) -> u64 {{\n"
+            );
+            for step in 1..=16 {
+                body.push_str(&format!("    let step_{step} = cents + {step};\n"));
+            }
+            body.push_str(&format!(
+                "    let final_tax_answer = step_16 * {i} / 100;\n    final_tax_answer\n}}\n"
+            ));
+            fs::write(repo_dir.path().join(format!("src/tax_{i}.rs")), body)?;
+        }
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out = store.search_rich(
+            "how is billing invoice tax final_tax_answer calculated",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            6,
+        )?;
+        assert_eq!(out.hits.len(), 6);
+        // Every function in Top-3 is 20 lines (<= 40 lines): MUST be shown COMPLETE with no `...` skip!
+        for (rank, h) in out.hits.iter().take(3).enumerate() {
+            let snip = h.snippet.as_deref().unwrap_or("");
+            assert!(
+                !snip.contains("...") && snip.contains("final_tax_answer"),
+                "rank #{} (20 lines <= 40) must be shown complete without skipping, got:\n{snip}",
+                rank + 1
+            );
+        }
+        // Ranks #4 to #6 MUST have compact 3-5 line snippets (not None!) containing relevant lines
+        for (idx, h) in out.hits.iter().enumerate().skip(3).take(3) {
+            let snip = h.snippet.as_deref().unwrap_or("");
+            let line_cnt = snip.lines().filter(|l| !l.trim().is_empty()).count();
+            assert!(
+                (3..=6).contains(&line_cnt) && snip.contains("final_tax_answer"),
+                "rank #{} must have 3-5 relevant lines including final_tax_answer, got ({line_cnt} lines):\n{snip}",
+                idx + 1
+            );
+        }
+        Ok(())
+    }
+
+    struct MockTranslator {
+        map: HashMap<String, String>,
+    }
+
+    impl translator::QueryTranslator for MockTranslator {
+        fn model_id(&self) -> &str {
+            "mock-marian-v1"
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn translate_to_english(&self, query: &str) -> Result<Option<String>> {
+            if !translator::needs_translation(query) {
+                return Ok(None);
+            }
+            Ok(self.map.get(query.trim()).cloned())
+        }
+    }
+
+    struct MockReranker {
+        boost_substr: String,
+    }
+
+    impl reranker::SemanticReranker for MockReranker {
+        fn model_id(&self) -> &str {
+            "mock-reranker-v1"
+        }
+
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn score(&self, _query: &str, documents: &[String]) -> Result<Vec<f32>> {
+            Ok(documents
+                .iter()
+                .map(|d| {
+                    if d.contains(&self.boost_substr) {
+                        0.98
+                    } else {
+                        0.05
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn tdd_p0_1b_local_query_translator_fuses_dual_queries_via_rrf() -> Result<()> {
+        // Verify fast language gate: English queries bypass translator, Portuguese triggers it
+        assert!(!translator::needs_translation(
+            "how is the number of saved tokens decided in response cache"
+        ));
+        assert!(!translator::needs_translation("ResponseCache::put"));
+        assert!(translator::needs_translation(
+            "onde fica definido o máximo de notas desenhadas no grafo do vault"
+        ));
+        assert!(translator::needs_translation(
+            "como funciona o cache de resposta antes de expirar"
+        ));
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/graph_limit.swift"),
+            "struct VaultGraphModel {\n    static let noteLimit = 5000\n    func drawnNotesBudget() -> Int {\n        return Self.noteLimit\n    }\n}\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("src/ui_copy.swift"),
+            "enum Strings {\n    static let graphHint = \"notas desenhadas no grafo do vault\"\n}\n",
+        )?;
+
+        let pt_query = "onde fica definido o máximo de notas desenhadas no grafo do vault";
+        let mut tmap = HashMap::new();
+        tmap.insert(
+            pt_query.to_owned(),
+            "where is the maximum number of notes drawn in the vault graph defined".to_owned(),
+        );
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(MockTranslator { map: tmap }),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // With translation enabled: dual-query RRF must find src/graph_limit.swift #1
+        let with_tr = store.search_rich_with_options(
+            pt_query,
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions {
+                include_timings: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        assert_eq!(
+            with_tr.hits.first().map(|h| h.file_path.as_str()),
+            Some("src/graph_limit.swift"),
+            "dual-query RRF with translation must rank src/graph_limit.swift #1, got {:?}",
+            with_tr
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, &h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_2a_embedder_supports_qwen3_config_and_code_instruction() {
+        let qwen = embedder::ConfiguredModel::from_str_name("qwen3-0.6b");
+        assert_eq!(qwen.model_id(), "qwen3-embedding-0.6b-q8-d512");
+        let q_fmt = qwen.format_query("how does pairing validation reject public addresses");
+        assert!(q_fmt.starts_with("Instruct: ") && q_fmt.contains("\nQuery: "));
+        assert!(qwen.min_dense_sim() < 0.50);
+
+        let e5 = embedder::ConfiguredModel::from_str_name("multilingual-e5-base");
+        assert_eq!(e5.model_id(), "multilingual-e5-base-v1");
+        assert!(e5.format_query("test").starts_with("query: "));
+        assert!(e5.min_dense_sim() >= 0.75);
+    }
+
+    #[test]
+    fn tdd_p0_2b_reranker_promotes_answering_function_from_top50_into_top3() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        // 8 distractor files that match all query keywords in their symbol name/signature
+        for i in 1..=8 {
+            fs::write(
+                repo_dir.path().join(format!("src/retry_policy_{i}.rs")),
+                format!(
+                    "/// Retry policy helper {i} for connection drop duplicate request handling.\npub fn retry_connection_drop_duplicate_request_{i}(attempt: u32) -> u32 {{\n    attempt + {i}\n}}\n"
+                ),
+            )?;
+        }
+        // True answering file with fewer surface keyword matches so BM25 ranks it outside Top-3
+        fs::write(
+            repo_dir.path().join("src/idempotency_guard.rs"),
+            "/// Stops re-running an already-seen turn after connection drop.\npub fn guard_duplicate_turn(turn_key: &str) -> bool {\n    let seen_before = turn_key.starts_with(\"req_\");\n    !seen_before\n}\n",
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(MockReranker {
+                boost_substr: "guard_duplicate_turn".to_owned(),
+            }),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let query = "retry policy connection drop duplicate request";
+        let without_rr = store.search_rich_with_options(
+            query,
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions {
+                no_rerank: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        assert!(
+            !without_rr
+                .hits
+                .iter()
+                .take(3)
+                .any(|h| h.file_path == "src/idempotency_guard.rs"),
+            "precondition: without reranker, idempotency_guard.rs must sit outside top-3"
+        );
+
+        let with_rr = store.search_rich_with_options(
+            query,
+            Some("demo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions {
+                include_timings: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        assert_eq!(
+            with_rr.hits.first().map(|h| h.file_path.as_str()),
+            Some("src/idempotency_guard.rs"),
+            "with reranker enabled, idempotency_guard.rs must be promoted to rank #1, got {:?}",
+            with_rr
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, &h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p1_4_fixed_15_query_regression_suite() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("crates/runtime/src/host"))?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AppUI"))?;
+        fs::create_dir_all(repo_dir.path().join("Sources/AppHarness"))?;
+
+        fs::write(
+            repo_dir.path().join("crates/runtime/src/response_cache.rs"),
+            r#"
+/// Default cache TTL before a cached response expires (seconds).
+pub const DEFAULT_TTL_SECONDS: u64 = 3_600;
+pub const MAX_TTL_SECONDS: u64 = 86_400;
+
+pub struct ResponseCache;
+impl ResponseCache {
+    pub fn compute_cache_key(prompt: &str) -> String {
+        format!("k:{prompt}")
+    }
+    /// Store a response in the response cache and record estimated saved tokens.
+    pub fn put(&self, key: &str, response: &str, prompt_tokens: usize, completion_tokens: usize) -> usize {
+        let estimated_tokens_saved = prompt_tokens + completion_tokens;
+        let _ = (key, response);
+        estimated_tokens_saved
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("crates/runtime/src/host/turns.rs"),
+            r#"
+/// Idempotency ledger: when the connection drops before the reply arrives,
+/// dedup_turn_request stops the same request from running twice.
+pub fn dedup_turn_request(request_id: &str, seen: &[&str]) -> bool {
+    !seen.contains(&request_id)
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("crates/runtime/src/privacy.rs"),
+            r#"
+/// Protections keeping an agent from leaking a secret key or bearer token.
+pub fn redact_outbound_secrets(text: &str) -> String {
+    text.replace("sk-", "[REDACTED]")
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AppUI/HostConnection.swift"),
+            r#"
+/// Private host address. Rejects any public IP address during pairing.
+public struct HostAddress: Equatable {
+    public let host: String
+    public init(_ raw: String) throws {
+        guard !raw.hasPrefix("8.") else { throw PairingError.publicAddressRejected }
+        self.host = raw
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AppUI/LinkedHosts.swift"),
+            r#"
+/// QR pairing invitation that validates address via HostAddress.
+public struct PairingInvitation: Equatable {
+    public let address: HostAddress
+    public init(code: String) throws {
+        self.address = try HostAddress(code)
+    }
+}
+/// Client-side retry deduplication when a host connection drops before the reply.
+public struct LinkedHostsClient {
+    public func sendTurnIdempotent(requestId: String) -> Bool {
+        return !requestId.isEmpty
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AppHarness/PlanCardEngine.swift"),
+            r#"
+public struct PlanCardEngine {
+    /// Recommends who runs a plan, replacing a busy agent with an idle one.
+    public func buildPlanCard(preferred: String, activeLoad: [String: Int], fallbacks: [String]) -> String {
+        if (activeLoad[preferred] ?? 0) >= 2, let idle = fallbacks.first(where: { (activeLoad[$0] ?? 0) == 0 }) {
+            return idle
+        }
+        return preferred
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AppHarness/SecretVault.swift"),
+            r#"
+/// Prevents an agent from leaking secrets stored in the Apple keychain vault.
+public struct SecretVault {
+    public func guardSecretLeak(token: String) -> Bool {
+        return !token.isEmpty
+    }
+}
+/// Scrubs credentials and API keys before logging or tool output.
+public struct SecretScrubber {
+    public static func scrub(_ text: String) -> String {
+        return text.replacingOccurrences(of: "sk-", with: "[REDACTED]")
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AppUI/VaultGraphLayout.swift"),
+            r#"
+public enum VaultGraphLayout {
+    /// Computes force-directed positions for every note node in the vault graph.
+    public static func positions(noteCount: Int) -> [(Double, Double)] {
+        return (0..<noteCount).map { (Double($0) * 10.0, 0.0) }
+    }
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/AppUI/VaultGraphModel.swift"),
+            r#"
+public struct VaultGraphModel {
+    /// Maximum number of notes drawn in the vault graph canvas.
+    public static let noteLimit = 5000
+}
+"#,
+        )?;
+        fs::write(
+            repo_dir
+                .path()
+                .join("Sources/AppHarness/OnboardingProfileStore.swift"),
+            r#"
+public struct OnboardingProfileStore {
+    /// Detects installed agents and CLI tools on this computer during onboarding.
+    public func detectInstalledEcosystem() -> [String] {
+        return ["claude", "codex", "memento"]
+    }
+}
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create(store_dir.path())?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let regression_cases: &[(&str, &str)] = &[
+            (
+                "how is the number of saved tokens decided when a response is stored in the response cache",
+                "response_cache.rs",
+            ),
+            (
+                "which code rejects a pairing invitation whose address is public",
+                "HostConnection.swift",
+            ),
+            (
+                "how does a busy agent get replaced by an idle one when recommending who runs a plan",
+                "PlanCardEngine.swift",
+            ),
+            (
+                "when the connection drops before the reply, what stops the same request from running twice",
+                "turns.rs",
+            ),
+            (
+                "which protections keep an agent from leaking a secret",
+                "privacy.rs",
+            ),
+            (
+                "como são calculadas as posições das notas no grafo",
+                "VaultGraphLayout.swift",
+            ),
+            (
+                "quais agentes instalados o onboarding encontra neste computador",
+                "OnboardingProfileStore.swift",
+            ),
+            (
+                "por quanto tempo uma resposta em cache vale antes de expirar",
+                "response_cache.rs",
+            ),
+            (
+                "onde fica definido o máximo de notas desenhadas no grafo do vault",
+                "VaultGraphModel.swift",
+            ),
+            ("response cache put", "response_cache.rs"),
+            (
+                "Apple app reject pairing invitation with public address",
+                "HostConnection.swift",
+            ),
+            (
+                "where is the maximum number of notes drawn in the vault graph set",
+                "VaultGraphModel.swift",
+            ),
+            (
+                "how long can a cached response live before it expires",
+                "response_cache.rs",
+            ),
+            ("HostAddress", "HostConnection.swift"),
+            ("SecretScrubber", "SecretVault.swift"),
+        ];
+
+        let mut passed = 0usize;
+        let mut failures = Vec::new();
+        for (query, expected_file) in regression_cases {
+            let out = store.search_rich(query, Some("demo"), None, false, &[], 6, 6)?;
+            let top3 = &out.hits[..out.hits.len().min(3)];
+            if top3.iter().any(|h| h.file_path.contains(expected_file)) {
+                passed += 1;
+            } else {
+                failures.push(format!(
+                    "query={query:?} expected={expected_file} got={:?}",
+                    top3.iter()
+                        .map(|h| (&h.file_path, &h.qualified_name))
+                        .collect::<Vec<_>>()
+                ));
+            }
+        }
+        assert!(
+            passed >= 14,
+            "P1-4 fixed 15-query regression suite must pass >= 14/15 (got {passed}/15):\n{}",
+            failures.join("\n")
         );
         Ok(())
     }

@@ -15,8 +15,13 @@ name = "mementod"
 path = "src/main.rs"
 
 [dependencies]
-libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
 memento-ipc = { path = "../memento-ipc" }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "metal"] }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["json"] }
 hyper = { version = "1", features = ["full"] }

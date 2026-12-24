@@ -180,6 +180,18 @@ pub enum CodeSubcommand {
         /// Disable dense semantic embeddings for this query (pure BM25 baseline)
         #[arg(long, default_value_t = false)]
         bm25_only: bool,
+        /// Use dense vector retrieval only (ablation mode)
+        #[arg(long, default_value_t = false)]
+        vectors_only: bool,
+        /// Disable local query translation (ablation mode)
+        #[arg(long, default_value_t = false)]
+        no_translate: bool,
+        /// Disable local cross-encoder reranker (ablation mode)
+        #[arg(long, default_value_t = false)]
+        no_rerank: bool,
+        /// Include per-stage latency timings in JSON output
+        #[arg(long, default_value_t = false)]
+        timings: bool,
         /// Emit raw daemon JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -727,6 +739,10 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             include_tests,
             limit,
             bm25_only,
+            vectors_only,
+            no_translate,
+            no_rerank,
+            timings,
             json: as_json,
         } => {
             let (session_id, client) = resolve_cli_session_and_client();
@@ -737,6 +753,10 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 "include_tests": include_tests,
                 "limit": limit,
                 "bm25_only": bm25_only,
+                "vectors_only": vectors_only,
+                "no_translate": no_translate,
+                "no_rerank": no_rerank,
+                "include_timings": timings,
                 "session_id": session_id,
                 "client": client,
             });

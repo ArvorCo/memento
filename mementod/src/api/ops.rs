@@ -1092,6 +1092,14 @@ pub struct CodeSearchRequest {
     #[serde(default)]
     pub bm25_only: bool,
     #[serde(default)]
+    pub vectors_only: bool,
+    #[serde(default)]
+    pub no_translate: bool,
+    #[serde(default)]
+    pub no_rerank: bool,
+    #[serde(default)]
+    pub include_timings: bool,
+    #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub client: Option<String>,
@@ -1110,11 +1118,13 @@ pub struct CodeSearchResponse {
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<libmemento::code_memory::CodeSearchTimings>,
     pub took_ms: f64,
 }
 
 pub async fn code_search_post(
-    State(mgr): State<Arc<MementoManager>>,
+    State(_mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
     Json(req): Json<CodeSearchRequest>,
 ) -> Result<Json<CodeSearchResponse>, (StatusCode, String)> {
@@ -1123,18 +1133,26 @@ pub async fn code_search_post(
     if req.query.trim().is_empty() {
         return Err(bad_req("query cannot be empty"));
     }
-    let semantic_terms = mgr.semantic_expansion_terms(&req.query, 6).await;
+    // P2-5: Do NOT expand code queries through the Obsidian vault eigenvector matrix
+    // (saved 250-1200ms per query and prevented vault words from polluting code search).
     let code = Arc::clone(&layer.code);
+    let search_opts = libmemento::code_memory::CodeSearchOptions {
+        bm25_only: req.bm25_only,
+        vectors_only: req.vectors_only,
+        no_translate: req.no_translate,
+        no_rerank: req.no_rerank,
+        include_timings: req.include_timings,
+    };
     let outcome = tokio::task::spawn_blocking(move || {
-        code.search_rich_with_mode(
+        code.search_rich_with_options(
             &req.query,
             req.repo.as_deref(),
             req.kind.as_deref(),
             req.include_tests,
-            &semantic_terms,
+            &[],
             req.limit,
-            3,
-            req.bm25_only,
+            6,
+            search_opts,
         )
     })
     .await
@@ -1147,6 +1165,7 @@ pub async fn code_search_post(
         warnings: outcome.warnings,
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
+        timings: outcome.timings,
         took_ms,
     };
     let tokens_sent = serde_json::to_string(&resp)
