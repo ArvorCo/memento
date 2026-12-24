@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{InitializeRequestParams, InitializeResult};
+use rmcp::model::{InitializeRequestParams, InitializeResult, MetaObject};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde_json::Value;
@@ -69,6 +69,11 @@ impl MementoMcp {
             for name in to_remove {
                 router.remove_route(&name);
             }
+        }
+        if let Some(route) = router.map.get_mut("memento_search_code") {
+            let mut meta = serde_json::Map::new();
+            meta.insert("anthropic/alwaysLoad".to_owned(), Value::Bool(true));
+            route.attr.meta = Some(MetaObject(meta));
         }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -441,7 +446,7 @@ impl MementoMcp {
         serde_json::to_string(&val).map_err(|e| e.to_string())
     }
 
-    /// Search indexed code by concept or question; returns masked code snippets for top 1-3 hits and 1-liners for the rest.
+    /// Use before grep when you know what the code does but not its name. Returns the function body with line numbers.
     #[tool(
         name = "memento_search_code",
         annotations(
@@ -687,14 +692,31 @@ fn format_compact_code_search(val: &Value) -> String {
         out.push_str(notice);
         return out;
     }
+
+    // Group hits by file_path (preserving first-seen order) so multiple functions from the same
+    // file share a single file header and save tokens.
+    let mut file_order: Vec<String> = Vec::new();
+    let mut grouped: std::collections::HashMap<String, Vec<(usize, &Value)>> =
+        std::collections::HashMap::new();
     for (idx, h) in hits.iter().enumerate() {
-        let path = h["file_path"].as_str().unwrap_or("");
-        let l1 = h["line_start"].as_u64().unwrap_or(0);
-        let l2 = h["line_end"].as_u64().unwrap_or(0);
-        let qn = h["qualified_name"].as_str().unwrap_or("");
-        let kind = h["kind"].as_str().unwrap_or("");
-        let lang = h["lang"].as_str().unwrap_or("");
-        if idx < 3 {
+        let path = h["file_path"].as_str().unwrap_or("").to_owned();
+        if !grouped.contains_key(&path) {
+            file_order.push(path.clone());
+        }
+        grouped.entry(path).or_default().push((idx, h));
+    }
+
+    for path in file_order {
+        let Some(entries) = grouped.get(&path) else {
+            continue;
+        };
+        if entries.len() == 1 {
+            let (idx, h) = entries[0];
+            let l1 = h["line_start"].as_u64().unwrap_or(0);
+            let l2 = h["line_end"].as_u64().unwrap_or(0);
+            let qn = h["qualified_name"].as_str().unwrap_or("");
+            let kind = h["kind"].as_str().unwrap_or("");
+            let lang = h["lang"].as_str().unwrap_or("");
             out.push_str(&format!("{}. {path}:L{l1}-L{l2} `{qn}` ({kind})", idx + 1));
             if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
                 let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
@@ -705,11 +727,56 @@ fn format_compact_code_search(val: &Value) -> String {
             out.push('\n');
             if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
                 out.push_str(&format!("```{lang}\n{snip}\n```\n"));
-            } else if let Some(sig) = h.get("signature").and_then(Value::as_str) {
+            } else if let Some(sig) = h
+                .get("signature")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 out.push_str(&format!("  sig: {sig}\n"));
             }
+            if let Some(others) = h.get("other_symbols").and_then(Value::as_array) {
+                let os: Vec<&str> = others.iter().filter_map(Value::as_str).collect();
+                if !os.is_empty() {
+                    out.push_str(&format!("  other candidates: {}\n", os.join(", ")));
+                }
+            }
         } else {
-            out.push_str(&format!("{}. {path}:L{l1}-L{l2} {qn} ({kind})\n", idx + 1));
+            out.push_str(&format!("### {path}\n"));
+            let mut file_others: Vec<&str> = Vec::new();
+            for &(idx, h) in entries {
+                let l1 = h["line_start"].as_u64().unwrap_or(0);
+                let l2 = h["line_end"].as_u64().unwrap_or(0);
+                let qn = h["qualified_name"].as_str().unwrap_or("");
+                let kind = h["kind"].as_str().unwrap_or("");
+                let lang = h["lang"].as_str().unwrap_or("");
+                out.push_str(&format!("{}. L{l1}-L{l2} `{qn}` ({kind})", idx + 1));
+                if let Some(tests) = h.get("related_tests").and_then(Value::as_array) {
+                    let ts: Vec<&str> = tests.iter().take(2).filter_map(Value::as_str).collect();
+                    if !ts.is_empty() {
+                        out.push_str(&format!(" | tests: {}", ts.join(", ")));
+                    }
+                }
+                out.push('\n');
+                if let Some(snip) = h.get("snippet").and_then(Value::as_str) {
+                    out.push_str(&format!("```{lang}\n{snip}\n```\n"));
+                } else if let Some(sig) = h
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push_str(&format!("  sig: {sig}\n"));
+                }
+                if let Some(others) = h.get("other_symbols").and_then(Value::as_array) {
+                    for s in others.iter().filter_map(Value::as_str) {
+                        if !file_others.contains(&s) {
+                            file_others.push(s);
+                        }
+                    }
+                }
+            }
+            if !file_others.is_empty() {
+                out.push_str(&format!("  other candidates: {}\n", file_others.join(", ")));
+            }
         }
     }
     out.trim_end().to_owned()
@@ -898,6 +965,117 @@ mod tests {
                 || instructions.contains("text search"),
             "instructions must clarify when direct text search suffices for known identifiers"
         );
+    }
+
+    #[tokio::test]
+    async fn tdd_p0_2_always_load_meta_only_on_search_code_under_250_tokens() -> anyhow::Result<()>
+    {
+        for profile in [McpProfile::Full, McpProfile::Minimal] {
+            let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                MementoMcp::with_profile(profile)
+                    .serve(server_transport)
+                    .await?
+                    .waiting()
+                    .await?;
+                anyhow::Ok(())
+            });
+            let client = ().serve(client_transport).await?;
+            let catalog = client.list_tools(None).await?;
+
+            let mut saw_search_code = false;
+            for tool in &catalog.tools {
+                let raw = serde_json::to_value(tool)?;
+                let always_load = raw
+                    .get("_meta")
+                    .and_then(|m| m.get("anthropic/alwaysLoad"))
+                    .and_then(Value::as_bool);
+                if tool.name == "memento_search_code" {
+                    saw_search_code = true;
+                    assert_eq!(
+                        always_load,
+                        Some(true),
+                        "memento_search_code must carry _meta[\"anthropic/alwaysLoad\"] = true, got: {raw}"
+                    );
+                    assert_eq!(
+                        tool.description.as_deref(),
+                        Some("Use before grep when you know what the code does but not its name. Returns the function body with line numbers."),
+                        "memento_search_code description mismatch"
+                    );
+                    let serialized = serde_json::to_string(&raw)?;
+                    let est_tokens = serialized.chars().count().div_ceil(4);
+                    assert!(
+                        est_tokens < 250,
+                        "memento_search_code tool definition must be < 250 tokens, got {est_tokens} ({} chars):\n{serialized}",
+                        serialized.len()
+                    );
+                } else {
+                    assert!(
+                        always_load.is_none(),
+                        "only memento_search_code may have anthropic/alwaysLoad, found on {}: {raw}",
+                        tool.name
+                    );
+                }
+            }
+            assert!(saw_search_code, "memento_search_code missing from catalog");
+
+            client.cancel().await?;
+            server.await??;
+        }
+
+        // Also verify compact code search groups same-file hits under one header and shows other_symbols
+        let sample = serde_json::json!({
+            "hits": [
+                {
+                    "repo": "demo",
+                    "file_path": "src/billing.rs",
+                    "lang": "rust",
+                    "symbol": "fn_a",
+                    "qualified_name": "fn_a",
+                    "kind": "fn",
+                    "line_start": 10,
+                    "line_end": 20,
+                    "score": 0.9,
+                    "snippet": "10: pub fn fn_a() {}",
+                    "other_symbols": ["fn_d (L70-L80)", "fn_e (L90-L100)"]
+                },
+                {
+                    "repo": "demo",
+                    "file_path": "src/other.rs",
+                    "lang": "rust",
+                    "symbol": "fn_x",
+                    "qualified_name": "fn_x",
+                    "kind": "fn",
+                    "line_start": 5,
+                    "line_end": 12,
+                    "score": 0.85,
+                    "snippet": "5: pub fn fn_x() {}"
+                },
+                {
+                    "repo": "demo",
+                    "file_path": "src/billing.rs",
+                    "lang": "rust",
+                    "symbol": "fn_b",
+                    "qualified_name": "fn_b",
+                    "kind": "fn",
+                    "line_start": 30,
+                    "line_end": 42,
+                    "score": 0.8,
+                    "snippet": "30: pub fn fn_b() {}"
+                }
+            ]
+        });
+        let rendered = format_compact_code_search(&sample);
+        assert_eq!(
+            rendered.matches("src/billing.rs").count(),
+            1,
+            "same-file hits must be grouped under a single file header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("fn_d (L70-L80)"),
+            "rendered output must include other candidate symbols line:\n{rendered}"
+        );
+        Ok(())
     }
 
     #[test]

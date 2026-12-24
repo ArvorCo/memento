@@ -782,44 +782,83 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 return Ok(());
             }
             println!("Code Symbols ({}, {:.2} ms):", hits.len(), took);
+            let mut file_order: Vec<String> = Vec::new();
+            let mut grouped: std::collections::HashMap<String, Vec<(usize, &Value)>> =
+                std::collections::HashMap::new();
             for (idx, hit) in hits.iter().enumerate() {
-                println!(
-                    "  {}. [{}:{}] {} ({}:L{}-L{}) score={:.2}",
-                    idx + 1,
-                    hit["repo"].as_str().unwrap_or(""),
-                    hit["kind"].as_str().unwrap_or(""),
-                    hit["qualified_name"].as_str().unwrap_or(""),
-                    hit["file_path"].as_str().unwrap_or(""),
-                    hit["line_start"].as_u64().unwrap_or(0),
-                    hit["line_end"].as_u64().unwrap_or(0),
-                    hit["score"].as_f64().unwrap_or(0.0),
-                );
-                if let Some(snip) = hit.get("snippet").and_then(Value::as_str) {
-                    for line in snip.lines() {
-                        println!("     | {line}");
+                let fp = hit["file_path"].as_str().unwrap_or("").to_owned();
+                if !grouped.contains_key(&fp) {
+                    file_order.push(fp.clone());
+                }
+                grouped.entry(fp).or_default().push((idx, hit));
+            }
+            for fp in file_order {
+                let Some(entries) = grouped.get(&fp) else {
+                    continue;
+                };
+                let multi = entries.len() > 1;
+                if multi {
+                    let repo_lbl = entries[0].1["repo"].as_str().unwrap_or("");
+                    println!("  [{repo_lbl}] {fp}");
+                }
+                let mut file_others: Vec<&str> = Vec::new();
+                for &(idx, hit) in entries {
+                    if multi {
+                        println!(
+                            "    {}. [{}] {} (L{}-L{}) score={:.2}",
+                            idx + 1,
+                            hit["kind"].as_str().unwrap_or(""),
+                            hit["qualified_name"].as_str().unwrap_or(""),
+                            hit["line_start"].as_u64().unwrap_or(0),
+                            hit["line_end"].as_u64().unwrap_or(0),
+                            hit["score"].as_f64().unwrap_or(0.0),
+                        );
+                    } else {
+                        println!(
+                            "  {}. [{}:{}] {} ({}:L{}-L{}) score={:.2}",
+                            idx + 1,
+                            hit["repo"].as_str().unwrap_or(""),
+                            hit["kind"].as_str().unwrap_or(""),
+                            hit["qualified_name"].as_str().unwrap_or(""),
+                            fp,
+                            hit["line_start"].as_u64().unwrap_or(0),
+                            hit["line_end"].as_u64().unwrap_or(0),
+                            hit["score"].as_f64().unwrap_or(0.0),
+                        );
                     }
-                } else if let Some(sig) = hit
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    println!("     sig: {sig}");
+                    if let Some(snip) = hit.get("snippet").and_then(Value::as_str) {
+                        for line in snip.lines() {
+                            println!("     | {line}");
+                        }
+                    } else if let Some(sig) = hit
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        println!("     sig: {sig}");
+                    }
+                    if let Some(others) = hit.get("other_symbols").and_then(Value::as_array) {
+                        for s in others.iter().filter_map(Value::as_str) {
+                            if !file_others.contains(&s) {
+                                file_others.push(s);
+                            }
+                        }
+                    }
+                    if let Some(callers) = hit.get("callers").and_then(Value::as_array) {
+                        let cs: Vec<&str> = callers.iter().filter_map(Value::as_str).collect();
+                        if !cs.is_empty() {
+                            println!("     callers: {}", cs.join(", "));
+                        }
+                    }
+                    if let Some(tests) = hit.get("related_tests").and_then(Value::as_array) {
+                        let ts: Vec<&str> = tests.iter().filter_map(Value::as_str).collect();
+                        if !ts.is_empty() {
+                            println!("     tests: {}", ts.join(", "));
+                        }
+                    }
                 }
-                if let Some(callers) = hit
-                    .get("callers")
-                    .and_then(Value::as_array)
-                    .filter(|a| !a.is_empty())
-                {
-                    let list: Vec<&str> = callers.iter().filter_map(Value::as_str).collect();
-                    println!("     callers: {}", list.join(", "));
-                }
-                if let Some(tests) = hit
-                    .get("related_tests")
-                    .and_then(Value::as_array)
-                    .filter(|a| !a.is_empty())
-                {
-                    let list: Vec<&str> = tests.iter().filter_map(Value::as_str).collect();
-                    println!("     tests: {}", list.join(", "));
+                if !file_others.is_empty() {
+                    println!("     other candidates: {}", file_others.join(", "));
                 }
             }
             Ok(())

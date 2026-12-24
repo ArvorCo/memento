@@ -731,55 +731,95 @@ fn pack_preflight(
             );
         }
     } else {
-        // Reserve fair per-snippet cap so up to 3 snippets fit comfortably inside the budget
+        // Reserve fair per-snippet cap so top hits fit comfortably inside the budget,
+        // grouping multiple functions from the same file under one header to save tokens.
         let remaining_for_code = prompt_budget.saturating_sub(used_tokens);
         let per_snippet_char_cap = ((remaining_for_code * 4) / 3).clamp(400, 1_400);
+        let top_hits: Vec<CodeHit> = code_candidates.into_iter().take(6).collect();
+        let mut file_order: Vec<String> = Vec::new();
+        let mut by_file: std::collections::HashMap<String, Vec<(usize, CodeHit)>> =
+            std::collections::HashMap::new();
+        for (rank, hit) in top_hits.into_iter().enumerate() {
+            let fp = hit.file_path.clone();
+            if !by_file.contains_key(&fp) {
+                file_order.push(fp.clone());
+            }
+            by_file.entry(fp).or_default().push((rank, hit));
+        }
 
-        for (rank, mut hit) in code_candidates.into_iter().take(6).enumerate() {
-            if rank < 3 {
-                let mut header = format!(
-                    "- {}:L{}-L{} `{}` ({})",
-                    hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
+        for fp in file_order {
+            let Some(entries) = by_file.remove(&fp) else {
+                continue;
+            };
+            let multi = entries.len() > 1;
+            if multi {
+                let _ = try_push(
+                    &mut used_tokens,
+                    prompt_budget,
+                    &mut sec,
+                    &format!("#### {fp}"),
                 );
-                if !hit.related_tests.is_empty() {
-                    header.push_str(&format!(
-                        " | tests: {}",
-                        hit.related_tests
-                            .iter()
-                            .take(2)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+            }
+            let mut file_others: Vec<String> = Vec::new();
+            for (rank, mut hit) in entries {
+                for o in &hit.other_symbols {
+                    if !file_others.contains(o) {
+                        file_others.push(o.clone());
+                    }
                 }
-                let block = if let Some(snip) = &hit.snippet {
-                    let bounded = truncate_snippet_chars(snip, per_snippet_char_cap);
-                    format!("{header}\n```{}\n{bounded}\n```", hit.lang)
+                let loc = if multi {
+                    format!("L{}-L{}", hit.line_start, hit.line_end)
                 } else {
-                    format!("{header} — `{}`", compact_line(&hit.signature, 120))
+                    format!("{}:L{}-L{}", hit.file_path, hit.line_start, hit.line_end)
                 };
-                if try_push(&mut used_tokens, prompt_budget, &mut sec, &block) {
-                    code_symbols.push(hit);
+                if rank < 3 || hit.snippet.is_some() {
+                    let mut header = format!("- {loc} `{}` ({})", hit.qualified_name, hit.kind);
+                    if !hit.related_tests.is_empty() {
+                        header.push_str(&format!(
+                            " | tests: {}",
+                            hit.related_tests
+                                .iter()
+                                .take(2)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    let cap = if rank < 3 {
+                        per_snippet_char_cap
+                    } else {
+                        per_snippet_char_cap.min(360)
+                    };
+                    let block = if let Some(snip) = &hit.snippet {
+                        let bounded = truncate_snippet_chars(snip, cap);
+                        format!("{header}\n```{}\n{bounded}\n```", hit.lang)
+                    } else {
+                        format!("{header} — `{}`", compact_line(&hit.signature, 120))
+                    };
+                    if try_push(&mut used_tokens, prompt_budget, &mut sec, &block) {
+                        code_symbols.push(hit);
+                    } else {
+                        hit.snippet = None;
+                        let short = format!("- {loc} {} ({})", hit.qualified_name, hit.kind);
+                        if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
+                            code_symbols.push(hit);
+                        }
+                    }
                 } else {
-                    // Fallback to compact 1-liner if full snippet didn't fit
                     hit.snippet = None;
-                    let short = format!(
-                        "- {}:L{}-L{} {} ({})",
-                        hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
-                    );
+                    let short = format!("- {loc} {} ({})", hit.qualified_name, hit.kind);
                     if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
                         code_symbols.push(hit);
                     }
                 }
-            } else {
-                hit.snippet = None;
-                let short = format!(
-                    "- {}:L{}-L{} {} ({})",
-                    hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
+            }
+            if !file_others.is_empty() {
+                let _ = try_push(
+                    &mut used_tokens,
+                    prompt_budget,
+                    &mut sec,
+                    &format!("  other candidates: {}", file_others.join(", ")),
                 );
-                if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
-                    code_symbols.push(hit);
-                }
             }
         }
     }

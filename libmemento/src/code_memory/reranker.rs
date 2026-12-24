@@ -47,6 +47,10 @@ const QWEN3_CODE_RERANK_INSTRUCTION: &str =
 pub trait SemanticReranker: Send + Sync {
     fn model_id(&self) -> &str;
     fn is_enabled(&self) -> bool;
+    /// Optional human-readable reason why the reranker is disabled.
+    fn disable_reason(&self) -> Option<&str> {
+        None
+    }
     /// Score each candidate document against `query`, returning probabilities in `[0.0, 1.0]`
     /// aligned 1-to-1 with `documents`.
     fn score(&self, query: &str, documents: &[String]) -> Result<Vec<f32>>;
@@ -787,6 +791,30 @@ impl SemanticReranker for DisabledReranker {
         false
     }
 
+    fn disable_reason(&self) -> Option<&str> {
+        Some("reranker disabled")
+    }
+
+    fn score(&self, _query: &str, _documents: &[String]) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+}
+
+struct DisabledRerankerWithReason(&'static str);
+
+impl SemanticReranker for DisabledRerankerWithReason {
+    fn model_id(&self) -> &str {
+        "disabled"
+    }
+
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn disable_reason(&self) -> Option<&str> {
+        Some(self.0)
+    }
+
     fn score(&self, _query: &str, _documents: &[String]) -> Result<Vec<f32>> {
         Ok(Vec::new())
     }
@@ -794,7 +822,9 @@ impl SemanticReranker for DisabledReranker {
 
 pub fn default_reranker(code_dir: &Path, embedder_model_id: &str) -> Arc<dyn SemanticReranker> {
     if is_rerank_disabled_env() {
-        return Arc::new(DisabledReranker);
+        return Arc::new(DisabledRerankerWithReason(
+            "disabled via MEMENTO_RERANK_DISABLE=1",
+        ));
     }
     let explicit_model = std::env::var("MEMENTO_RERANK_MODEL")
         .ok()
@@ -804,7 +834,9 @@ pub fn default_reranker(code_dir: &Path, embedder_model_id: &str) -> Arc<dyn Sem
     // web-prose cross-encoders (`mmarco-L12`, `bge-m3`) on code search while using 2.7x less RAM
     // and 3x lower latency. Keep reranking automatic for `e5-base` or explicit `MEMENTO_RERANK_MODEL`.
     if explicit_model.is_none() && embedder_model_id.starts_with("qwen3-") {
-        return Arc::new(DisabledReranker);
+        return Arc::new(DisabledRerankerWithReason(
+            "disabled by default with qwen3 embedder (set MEMENTO_RERANK_MODEL to enable)",
+        ));
     }
     let cache_dir = resolve_model_cache_dir(code_dir);
     let key = format!(

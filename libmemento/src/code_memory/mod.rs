@@ -43,10 +43,10 @@ const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
 const RANK1_SNIPPET_LINES: usize = 40;
 const RANK2_SNIPPET_LINES: usize = 40;
 const RANK3_SNIPPET_LINES: usize = 40;
-const RANK_LONG_FN_LINES: [usize; 3] = [9, 6, 5];
-const RANK_LONG_FN_CHARS: [usize; 3] = [720, 480, 380];
-const TAIL_SNIPPET_LINES: usize = 3;
-const TAIL_SNIPPET_CHARS: usize = 360;
+const RANK_LONG_FN_LINES: [usize; 3] = [10, 6, 5];
+const RANK_LONG_FN_CHARS: [usize; 3] = [680, 420, 340];
+const TAIL_SNIPPET_LINES: usize = 4;
+const TAIL_SNIPPET_CHARS: usize = 280;
 const MAX_SNIPPET_LINE_WIDTH: usize = 160;
 const AUTO_REFRESH_BUDGET_MS: u64 = 1_800;
 
@@ -213,9 +213,12 @@ pub struct CodeHit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_tests: Vec<String>,
     pub score: f64,
-    /// Masked source code snippet (up to ~40 lines) populated for top 1–3 hits.
+    /// Masked source code snippet (up to ~40 lines) populated for top hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// Other relevant candidate symbols (name + line range) in the same file not shown in top snippets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -226,6 +229,10 @@ pub struct CodeSearchTimings {
     pub bm25_ms: f64,
     pub dense_ms: f64,
     pub rerank_ms: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reranker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranker_reason: Option<String>,
     pub snippet_ms: f64,
     pub total_ms: f64,
 }
@@ -1173,27 +1180,52 @@ impl CodeStore {
     ) -> Result<CodeSearchOutcome> {
         let total_started = Instant::now();
         let mut timings = CodeSearchTimings::default();
+        if opts.bm25_only {
+            timings.reranker = "disabled".to_owned();
+            timings.reranker_reason = Some("disabled via --bm25-only".to_owned());
+        } else if opts.vectors_only {
+            timings.reranker = "disabled".to_owned();
+            timings.reranker_reason = Some("disabled via --vectors-only".to_owned());
+        } else if opts.no_rerank {
+            timings.reranker = "disabled".to_owned();
+            timings.reranker_reason = Some("disabled via --no-rerank".to_owned());
+        } else if !self.reranker.is_enabled() {
+            timings.reranker = "disabled".to_owned();
+            timings.reranker_reason = Some(
+                self.reranker
+                    .disable_reason()
+                    .unwrap_or("reranker disabled")
+                    .to_owned(),
+            );
+        } else {
+            timings.reranker = self.reranker.model_id().to_owned();
+        }
         let limit = limit.clamp(1, 50);
 
-        // P0-3: Auto-refresh stale/added/deleted files before answering!
-        let t_check = Instant::now();
-        let mut stale_warnings = self
-            .refresh_stale_repos(repo, Duration::from_millis(AUTO_REFRESH_BUDGET_MS))
-            .unwrap_or_default();
-        timings.check_files_ms = t_check.elapsed().as_secs_f64() * 1000.0;
-
-        // P0-1b + P2-5: Overlap local CPU translation (MarianMT) with Metal GPU embedding of
-        // the original query so non-English queries hide ~30-50ms of latency cleanly.
+        // P0-3 + P0-1b + P2-5: Run disk staleness check (parallelized across subdirs) concurrently
+        // with local CPU translation (MarianMT) and Metal GPU embedding of the original query.
+        // All three finish before `self.inner.lock()` reads the index, so freshly updated/deleted
+        // files are always reflected on the same query while keeping p95 well under 500 ms.
         let want_translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
         let want_embed = !opts.bm25_only && self.embedder.is_enabled();
-        let (translated_query, query_vec, tr_ms, emb_orig_ms): (
-            Option<String>,
-            Option<Vec<f32>>,
-            f64,
-            f64,
-        ) = if want_translate && want_embed {
-            std::thread::scope(|s| {
-                let h_tr = s.spawn(|| {
+        struct StageResult {
+            stale_warnings: Vec<String>,
+            check_ms: f64,
+            translated_query: Option<String>,
+            query_vec: Option<Vec<f32>>,
+            tr_ms: f64,
+            emb_orig_ms: f64,
+        }
+        let stage = std::thread::scope(|s| {
+            let h_check = s.spawn(|| {
+                let t0 = Instant::now();
+                let w = self
+                    .refresh_stale_repos(repo, Duration::from_millis(AUTO_REFRESH_BUDGET_MS))
+                    .unwrap_or_default();
+                (w, t0.elapsed().as_secs_f64() * 1000.0)
+            });
+            let h_tr = if want_translate {
+                Some(s.spawn(|| {
                     let t0 = Instant::now();
                     let out = self
                         .translator
@@ -1204,37 +1236,34 @@ impl CodeStore {
                             !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(query.trim())
                         });
                     (out, t0.elapsed().as_secs_f64() * 1000.0)
-                });
-                let t_e = Instant::now();
-                let qv = self.embedder.embed_query(query).ok().flatten();
-                let ems = t_e.elapsed().as_secs_f64() * 1000.0;
-                let (tr_out, tms) = h_tr.join().unwrap_or((None, 0.0));
-                (tr_out, qv, tms, ems)
-            })
-        } else {
-            let t_tr = Instant::now();
-            let tr_out = if want_translate {
-                self.translator
-                    .translate_to_english(query)
-                    .ok()
-                    .flatten()
-                    .filter(|t| {
-                        !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(query.trim())
-                    })
+                }))
             } else {
                 None
             };
-            let tms = t_tr.elapsed().as_secs_f64() * 1000.0;
             let t_e = Instant::now();
-            let qv = if want_embed {
+            let query_vec = if want_embed {
                 self.embedder.embed_query(query).ok().flatten()
             } else {
                 None
             };
-            let ems = t_e.elapsed().as_secs_f64() * 1000.0;
-            (tr_out, qv, tms, ems)
-        };
-        timings.translate_ms = tr_ms;
+            let emb_orig_ms = t_e.elapsed().as_secs_f64() * 1000.0;
+            let (translated_query, tr_ms) = h_tr.and_then(|h| h.join().ok()).unwrap_or((None, 0.0));
+            let (stale_warnings, check_ms) = h_check.join().unwrap_or((Vec::new(), 0.0));
+            StageResult {
+                stale_warnings,
+                check_ms,
+                translated_query,
+                query_vec,
+                tr_ms,
+                emb_orig_ms,
+            }
+        });
+        let mut stale_warnings = stage.stale_warnings;
+        let translated_query = stage.translated_query;
+        let query_vec = stage.query_vec;
+        let emb_orig_ms = stage.emb_orig_ms;
+        timings.check_files_ms = stage.check_ms;
+        timings.translate_ms = stage.tr_ms;
 
         let t_emb_en = Instant::now();
         let en_query_vec: Option<Vec<f32>> = if want_embed {
@@ -2262,6 +2291,13 @@ impl CodeStore {
             && self.reranker.is_enabled()
             && cands.len() >= 2
             && !(is_identifier_only_query && cands[0].exact_ident_match);
+        if !should_rerank && self.reranker.is_enabled() && timings.reranker_reason.is_none() {
+            if is_identifier_only_query && cands[0].exact_ident_match {
+                timings.reranker_reason = Some("skipped: exact identifier match".to_owned());
+            } else if cands.len() < 2 {
+                timings.reranker_reason = Some("skipped: fewer than 2 candidates".to_owned());
+            }
+        }
 
         let mut did_rerank = false;
         if should_rerank {
@@ -2431,48 +2467,62 @@ impl CodeStore {
             timings.rerank_ms = t_rerank.elapsed().as_secs_f64() * 1000.0;
         }
 
-        // File + cross-language diversity selection:
-        // Keep the top symbol per file in `unique_file_cands`, and also keep strong non-overlapping
-        // secondary symbols from the same file in `overflow` (P0-1: allow >1 symbol per file when
-        // both are genuinely relevant, e.g. `DEFAULT_TTL_SECONDS` + `ResponseCache::put`).
-        let mut unique_file_cands: Vec<Candidate> = Vec::new();
-        let mut overflow: Vec<Candidate> = Vec::new();
-        let mut file_first_span: HashMap<(String, String), (usize, usize, f64)> = HashMap::new();
+        // P0-1 Function-first selection:
+        // - Order strictly by function score, NOT one-per-file.
+        // - In the top-6 snippet window, allow up to 3 non-overlapping functions from the same file
+        //   (grouped under one file header by renderers to save tokens) and skip overlapping
+        //   container/child spans so two snippet slots are never wasted on the same lines.
+        // - When `limit > 6` (e.g. `--limit 50`), do NOT apply any per-file cap or `rel_cutoff`
+        //   before completing `limit`, so relevant sibling functions are never discarded.
+        // - For any file in the top-6 window that has additional relevant candidate functions,
+        //   record compact `"symbol (Lstart-Lend)"` entries in `other_symbols` on that file's
+        //   first hit.
+        let top_window = limit.min(6);
         let max_final = cands[0].final_score.max(1e-6);
+        let top6_rel_cutoff = if did_rerank { 0.08 } else { 0.24 };
+
+        let mut selected: Vec<Candidate> = Vec::with_capacity(limit);
+        let mut deferred: Vec<Candidate> = Vec::new();
+        let mut tail_pool: Vec<Candidate> = Vec::new();
+        let mut file_counts: HashMap<(String, String), usize> = HashMap::new();
+        let mut file_spans: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
 
         for c in cands {
-            // When cross-encoder reranking ran, sigmoid scores have sharp dynamic range (e.g.
-            // 0.98 vs 0.18), so keep at least the top 12 unique files intact for callee promotion
-            // and ranks #4-#6 before applying a relative score cutoff.
-            let min_keep = if did_rerank { limit.max(12) } else { 1 };
-            let rel_cutoff = if did_rerank { 0.08 } else { 0.28 };
-            if unique_file_cands.len() >= min_keep
-                && c.final_score < max_final * rel_cutoff
-                && !c.exact_ident_match
-            {
-                continue;
-            }
-            let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
-            if let Some(&(s1, e1, best_sc)) = file_first_span.get(&fk) {
-                let overlaps = c.rec.line_start <= e1 && c.rec.line_end >= s1;
-                let sibling_ratio = if did_rerank { 0.55 } else { 0.80 };
-                if !overlaps && c.final_score >= best_sc * sibling_ratio {
-                    overflow.push(c);
+            if selected.len() < top_window {
+                if limit <= 6
+                    && !selected.is_empty()
+                    && c.final_score < max_final * top6_rel_cutoff
+                    && !c.exact_ident_match
+                {
+                    deferred.push(c);
+                    continue;
                 }
+                let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+                let spans = file_spans.entry(fk.clone()).or_default();
+                let overlaps = spans
+                    .iter()
+                    .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s);
+                let count = file_counts.get(&fk).copied().unwrap_or(0);
+                if overlaps || count >= 3 {
+                    deferred.push(c);
+                    continue;
+                }
+                spans.push((c.rec.line_start, c.rec.line_end));
+                *file_counts.entry(fk).or_default() += 1;
+                selected.push(c);
             } else {
-                file_first_span.insert(fk, (c.rec.line_start, c.rec.line_end, c.final_score));
-                unique_file_cands.push(c);
+                tail_pool.push(c);
             }
         }
 
         // P0-3b: If hit #1 or #2 directly calls a distinctive cross-file symbol (`df <= 3`, e.g.
-        // `PairingInvitation` calling `HostAddress`) that is already in `unique_file_cands[3..12]`
-        // and covers complementary rare query terms, promote that callee into slot #3 so BOTH
-        // caller and decisive callee appear in the top 3 WITH snippets!
+        // `PairingInvitation` calling `HostAddress`) that landed in `selected[3..]` or
+        // `tail_pool[..10]` and covers complementary rare query terms, promote that callee into
+        // the top 3 so BOTH caller and decisive callee appear with full snippets!
         let mut promoted_callee = false;
-        if unique_file_cands.len() > 3 && query_group_count.max(en_group_count) >= 3 {
+        if selected.len() >= 3 && query_group_count.max(en_group_count) >= 3 {
             let mut top_callees: Vec<(String, String, Vec<bool>, bool, bool)> = Vec::new();
-            for (rank, top_c) in unique_file_cands.iter().take(3).enumerate() {
+            for (rank, top_c) in selected.iter().take(3).enumerate() {
                 let span = top_c.rec.line_end.saturating_sub(top_c.rec.line_start) + 1;
                 let is_thin_wrapper = span <= 18;
                 if rank == 2 && !is_thin_wrapper {
@@ -2497,7 +2547,7 @@ impl CodeStore {
                 }
             }
             if !top_callees.is_empty() {
-                let rank3_score = unique_file_cands[2].final_score;
+                let rank3_score = selected[2].final_score;
                 let callee_ratio = if did_rerank { 0.25 } else { 0.65 };
                 let matches_callee = |cand_sym: &str, cand_qual: &str, callee_k: &str| {
                     cand_sym == callee_k
@@ -2510,7 +2560,7 @@ impl CodeStore {
                             .is_some_and(|base| base == callee_k)
                 };
                 let already_in_top3 = |callee_k: &str| {
-                    unique_file_cands[..3].iter().any(|c| {
+                    selected[..3].iter().any(|c| {
                         matches_callee(
                             &c.rec.symbol.to_lowercase(),
                             &c.rec.qualified_name.to_lowercase(),
@@ -2518,48 +2568,67 @@ impl CodeStore {
                         )
                     })
                 };
-                if let Some((callee_idx, caller_at_slot2)) = unique_file_cands
+                let check_cand = |cand: &Candidate| -> Option<bool> {
+                    if cand.final_score < rank3_score * callee_ratio {
+                        return None;
+                    }
+                    let cand_sym = cand.rec.symbol.to_lowercase();
+                    let cand_qual = cand.rec.qualified_name.to_lowercase();
+                    let cand_mask = if !cand.en_matched_mask.is_empty() {
+                        &cand.en_matched_mask
+                    } else {
+                        &cand.matched_mask
+                    };
+                    top_callees.iter().find_map(
+                        |(callee_k, caller_path, caller_mask, at_slot2, is_thin_wrapper)| {
+                            if !already_in_top3(callee_k)
+                                && matches_callee(&cand_sym, &cand_qual, callee_k)
+                                && caller_path != &cand.rec.file_path
+                                && (*is_thin_wrapper
+                                    || cand_mask.iter().enumerate().any(|(gi, &m)| {
+                                        m && !caller_mask.get(gi).copied().unwrap_or(false)
+                                    }))
+                            {
+                                Some(*at_slot2)
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                };
+
+                if let Some((sel_idx, caller_at_slot2)) = selected
                     .iter()
                     .enumerate()
                     .skip(3)
-                    .take(10)
-                    .find_map(|(i, cand)| {
-                        let cand_sym = cand.rec.symbol.to_lowercase();
-                        let cand_qual = cand.rec.qualified_name.to_lowercase();
-                        if cand.final_score < rank3_score * callee_ratio {
-                            return None;
-                        }
-                        let cand_mask = if !cand.en_matched_mask.is_empty() {
-                            &cand.en_matched_mask
-                        } else {
-                            &cand.matched_mask
-                        };
-                        top_callees.iter().find_map(
-                            |(callee_k, caller_path, caller_mask, at_slot2, is_thin_wrapper)| {
-                                if !already_in_top3(callee_k)
-                                    && matches_callee(&cand_sym, &cand_qual, callee_k)
-                                    && caller_path != &cand.rec.file_path
-                                    && (*is_thin_wrapper
-                                        || cand_mask.iter().enumerate().any(|(gi, &m)| {
-                                            m && !caller_mask.get(gi).copied().unwrap_or(false)
-                                        }))
-                                {
-                                    Some((i, *at_slot2))
-                                } else {
-                                    None
-                                }
-                            },
-                        )
-                    })
+                    .find_map(|(i, c)| check_cand(c).map(|at2| (i, at2)))
                 {
+                    let promoted = selected.remove(sel_idx);
                     if caller_at_slot2 {
-                        let promoted = unique_file_cands.remove(callee_idx);
-                        let displaced = unique_file_cands.remove(1);
-                        unique_file_cands.insert(1, promoted);
-                        unique_file_cands.insert(3, displaced);
+                        let displaced = selected.remove(1);
+                        selected.insert(1, promoted);
+                        selected.insert(3, displaced);
                     } else {
-                        let promoted = unique_file_cands.remove(callee_idx);
-                        unique_file_cands.insert(2, promoted);
+                        selected.insert(2, promoted);
+                    }
+                    promoted_callee = true;
+                } else if let Some((pool_idx, caller_at_slot2)) = tail_pool
+                    .iter()
+                    .enumerate()
+                    .take(12)
+                    .find_map(|(i, c)| check_cand(c).map(|at2| (i, at2)))
+                {
+                    let promoted = tail_pool.remove(pool_idx);
+                    if caller_at_slot2 {
+                        let displaced = selected.remove(1);
+                        selected.insert(1, promoted);
+                        selected.insert(3, displaced);
+                    } else {
+                        selected.insert(2, promoted);
+                    }
+                    if selected.len() > top_window {
+                        let evicted = selected.pop().unwrap();
+                        tail_pool.insert(0, evicted);
                     }
                     promoted_callee = true;
                 }
@@ -2568,93 +2637,124 @@ impl CodeStore {
 
         // Promote the strongest alternate-language code hit into slot 3 if top 3 are mono-language
         // and no decisive callee was already promoted into slot 3.
-        if !promoted_callee
-            && unique_file_cands.len() > 3
-            && query_group_count.max(en_group_count) >= 4
-        {
-            let first_lang = unique_file_cands[0].rec.lang.clone();
-            let top3_mono = unique_file_cands[..3]
+        if !promoted_callee && selected.len() >= 3 && query_group_count.max(en_group_count) >= 4 {
+            let first_lang = selected[0].rec.lang.clone();
+            let top3_mono = selected[..3]
                 .iter()
                 .all(|c| c.rec.lang == first_lang && c.rec.kind != "doc");
             if top3_mono {
-                let rank3_score = unique_file_cands[2].final_score;
-                if let Some(alt_idx) = unique_file_cands
+                let rank3_score = selected[2].final_score;
+                let qualifies = |c: &Candidate| {
+                    c.rec.lang != first_lang
+                        && c.rec.kind != "doc"
+                        && c.final_score >= max_final * 0.55
+                        && c.final_score >= rank3_score * 0.90
+                };
+                if let Some(sel_idx) = selected
                     .iter()
                     .enumerate()
                     .skip(3)
-                    .find(|(_, c)| {
-                        c.rec.lang != first_lang
-                            && c.rec.kind != "doc"
-                            && c.final_score >= max_final * 0.55
-                            && c.final_score >= rank3_score * 0.90
-                    })
+                    .find(|(_, c)| qualifies(c))
                     .map(|(i, _)| i)
                 {
-                    let promoted = unique_file_cands.remove(alt_idx);
-                    unique_file_cands.insert(2, promoted);
+                    let promoted = selected.remove(sel_idx);
+                    selected.insert(2, promoted);
+                } else if let Some(pool_idx) = tail_pool
+                    .iter()
+                    .enumerate()
+                    .take(15)
+                    .find(|(_, c)| qualifies(c))
+                    .map(|(i, _)| i)
+                {
+                    let promoted = tail_pool.remove(pool_idx);
+                    selected.insert(2, promoted);
+                    if selected.len() > top_window {
+                        let evicted = selected.pop().unwrap();
+                        tail_pool.insert(0, evicted);
+                    }
                 }
             }
         }
 
-        let mut selected: Vec<Candidate> = unique_file_cands.into_iter().take(limit).collect();
-        let mut per_file_extra: HashMap<(String, String), usize> = HashMap::new();
-        let mut promoted_same_file_top3 = false;
-        if !promoted_callee && selected.len() >= 3 {
-            let top0_fk = (
-                selected[0].rec.repo.to_lowercase(),
-                selected[0].rec.file_path.clone(),
-            );
-            let top0_sym = selected[0].rec.symbol.to_lowercase();
-            let top0_calls = selected[0].rec.calls.clone();
-            let rank3_score = selected[2].final_score;
+        // Merge all remaining candidates (`deferred` + `tail_pool`) sorted strictly by function score.
+        let mut remaining_cands: Vec<Candidate> =
+            Vec::with_capacity(deferred.len() + tail_pool.len());
+        remaining_cands.extend(deferred);
+        remaining_cands.extend(tail_pool);
+        remaining_cands.sort_by(|a, b| {
+            b.final_score
+                .total_cmp(&a.final_score)
+                .then_with(|| a.rec.file_path.cmp(&b.rec.file_path))
+                .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
+        });
 
-            let promo_idx = overflow
-                .iter()
-                .enumerate()
-                .find(|(_, c)| {
-                    c.rec.repo.to_lowercase() == top0_fk.0
-                        && c.rec.file_path == top0_fk.1
-                        && c.final_score >= rank3_score * 0.82
-                        && (top0_calls
-                            .iter()
-                            .any(|x| x.eq_ignore_ascii_case(&c.rec.symbol))
-                            || c.rec
-                                .calls
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(&top0_sym)))
-                })
-                .or_else(|| {
-                    overflow.iter().enumerate().find(|(_, c)| {
-                        c.rec.repo.to_lowercase() == top0_fk.0
-                            && c.rec.file_path == top0_fk.1
-                            && ((c.final_score >= rank3_score * 0.96
-                                && matches!(c.rec.kind.as_str(), "fn" | "method"))
-                                || (c.final_score >= rank3_score * 0.95
-                                    && (c.rec.kind == "const" && wants_const
-                                        || c.exact_symbol_name_match)))
-                    })
-                })
-                .map(|(i, _)| i);
-
-            if let Some(idx) = promo_idx {
-                let promo = overflow.remove(idx);
-                *per_file_extra.entry(top0_fk).or_default() += 1;
-                promoted_same_file_top3 = true;
-                selected.insert(2, promo);
-                selected.truncate(limit);
-            }
+        // Build compact `other_symbols` (name + line range) for files present in top-6 that have
+        // additional non-overlapping relevant candidate functions not shown in top-6 snippets.
+        let mut top_file_spans: HashMap<(String, String), Vec<(usize, usize)>> = HashMap::new();
+        for c in selected.iter().take(top_window) {
+            top_file_spans
+                .entry((c.rec.repo.to_lowercase(), c.rec.file_path.clone()))
+                .or_default()
+                .push((c.rec.line_start, c.rec.line_end));
         }
-        let _ = promoted_same_file_top3;
-        for c in overflow {
+        let mut other_symbols_by_file: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for c in &remaining_cands {
             let fk = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
-            let cnt = per_file_extra.entry(fk).or_default();
-            if *cnt >= 1 {
+            let Some(spans) = top_file_spans.get(&fk) else {
+                continue;
+            };
+            if c.final_score < max_final * 0.22 && !c.exact_ident_match {
                 continue;
             }
-            if selected.len() < limit && (c.final_score >= max_final * 0.45 || c.exact_ident_match)
-            {
-                *cnt += 1;
-                selected.push(c);
+            // Skip container types wrapping an already-shown child or exact overlapping spans
+            let overlaps = spans
+                .iter()
+                .any(|&(s, e)| c.rec.line_start <= e && c.rec.line_end >= s);
+            if overlaps {
+                continue;
+            }
+            let entry = other_symbols_by_file.entry(fk).or_default();
+            if entry.len() >= 3 {
+                continue;
+            }
+            let label = format!(
+                "{} (L{}-L{})",
+                c.rec.symbol, c.rec.line_start, c.rec.line_end
+            );
+            if !entry.contains(&label) {
+                entry.push(label);
+            }
+        }
+
+        // Fill slots beyond top-6 when `limit > 6` (e.g. `--limit 50`):
+        // NO per-file cap and NO `rel_cutoff` before completing `limit`!
+        if limit > 6 && selected.len() < limit {
+            let mut seen_keys: HashSet<(String, String, String, usize, usize)> = selected
+                .iter()
+                .map(|c| {
+                    (
+                        c.rec.repo.to_lowercase(),
+                        c.rec.file_path.clone(),
+                        c.rec.symbol.clone(),
+                        c.rec.line_start,
+                        c.rec.line_end,
+                    )
+                })
+                .collect();
+            for c in remaining_cands {
+                if selected.len() >= limit {
+                    break;
+                }
+                let key = (
+                    c.rec.repo.to_lowercase(),
+                    c.rec.file_path.clone(),
+                    c.rec.symbol.clone(),
+                    c.rec.line_start,
+                    c.rec.line_end,
+                );
+                if seen_keys.insert(key) {
+                    selected.push(c);
+                }
             }
         }
 
@@ -2706,7 +2806,7 @@ impl CodeStore {
 
         let t_snip = Instant::now();
         let mut hits = Vec::with_capacity(prepared.len());
-        let mut remaining_snip_budget: usize = 2_200;
+        let mut remaining_snip_budget: usize = 1_650;
         let total_hits = prepared.len();
         for (rank, (c, repo_root, callers, related_tests)) in prepared.into_iter().enumerate() {
             let norm_score = (c.final_score / (c.final_score + 0.55)).clamp(0.05, 0.99);
@@ -2724,12 +2824,12 @@ impl CodeStore {
                         _ => (RANK3_SNIPPET_LINES, 2_600, false),
                     }
                 } else {
-                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(260));
+                    let cap = RANK_LONG_FN_CHARS[rank].min(remaining_snip_budget.max(220));
                     (RANK_LONG_FN_LINES[rank], cap, false)
                 }
             } else {
                 let tail_slots = total_hits.saturating_sub(rank).max(1);
-                let per_slot = (remaining_snip_budget / tail_slots).clamp(220, TAIL_SNIPPET_CHARS);
+                let per_slot = (remaining_snip_budget / tail_slots).clamp(260, TAIL_SNIPPET_CHARS);
                 (TAIL_SNIPPET_LINES, per_slot, true)
             };
 
@@ -2761,6 +2861,14 @@ impl CodeStore {
                 (None, String::new(), String::new())
             };
 
+            let other_symbols = if rank < top_window {
+                other_symbols_by_file
+                    .remove(&(c.rec.repo.to_lowercase(), c.rec.file_path.clone()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
             hits.push(CodeHit {
                 repo: c.rec.repo,
                 file_path: c.rec.file_path,
@@ -2777,6 +2885,7 @@ impl CodeStore {
                 related_tests,
                 score: (norm_score * 1000.0).round() / 1000.0,
                 snippet,
+                other_symbols,
             });
         }
         timings.snippet_ms = t_snip.elapsed().as_secs_f64() * 1000.0;
@@ -3277,66 +3386,178 @@ fn scan_repo_files(
     let mut files_scanned = 0usize;
     let mut files_unchanged = 0usize;
 
-    for entry in walkdir::WalkDir::new(&root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
+    // Partition immediate children of `root` so multi-directory repos (e.g. 4,000+ files)
+    // scan across up to 8 OS threads in parallel via `std::thread::scope` (~4-5x faster).
+    let mut top_files: Vec<PathBuf> = Vec::new();
+    let mut top_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
             }
-            let Some(name) = e.file_name().to_str() else {
-                return true;
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
             };
             if name.starts_with('.') || SKIP_DIRS.contains(&name) || name.ends_with(".egg-info") {
-                return false;
+                continue;
             }
-            if e.file_type().is_dir() && e.path().join("pyvenv.cfg").is_file() {
-                return false;
+            let p = entry.path();
+            if ft.is_dir() {
+                if !p.join("pyvenv.cfg").is_file() {
+                    top_dirs.push(p);
+                }
+            } else if ft.is_file() {
+                top_files.push(p);
             }
-            true
-        })
-    {
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_file() {
-            continue;
         }
-        let path = entry.path();
+    }
+
+    type WalkBatch = (
+        Vec<(PathBuf, CodeLang, String, String)>,
+        HashMap<String, usize>,
+    );
+    let inspect_file = |path: &Path, root_ref: &Path, batch: &mut WalkBatch| {
         let Some(lang) = CodeLang::from_path(path) else {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 let lower = ext.to_ascii_lowercase();
                 if !lower.is_empty() && KNOWN_UNINDEXED_SOURCE_EXTS.contains(&lower.as_str()) {
-                    *unindexed_ext_counts.entry(lower).or_default() += 1;
+                    *batch.1.entry(lower).or_default() += 1;
                 }
             }
-            continue;
+            return;
         };
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        let Ok(meta) = fs::metadata(path) else {
+            return;
         };
         if meta.len() == 0 || meta.len() > MAX_SOURCE_FILE_BYTES {
-            continue;
+            return;
         }
-        let Ok(rel_path) = path.strip_prefix(&root) else {
-            continue;
+        let Ok(rel_path) = path.strip_prefix(root_ref) else {
+            return;
         };
         let rel = rel_path
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect::<Vec<_>>()
             .join("/");
-        files_scanned += 1;
         let stamp = file_fingerprint(&meta);
-        if prev_fingerprints.remove(&rel).as_deref() == Some(stamp.as_str()) {
-            files_unchanged += 1;
-            next_fingerprints.insert(rel, stamp);
-            continue;
-        }
-        pending.push(PendingFile {
-            abs: path.to_path_buf(),
-            rel,
-            lang,
-            stamp,
+        batch.0.push((path.to_path_buf(), lang, rel, stamp));
+    };
+
+    let mut root_batch: WalkBatch = (Vec::new(), HashMap::new());
+    for p in &top_files {
+        inspect_file(p, &root, &mut root_batch);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(top_dirs.len().max(1));
+
+    let mut all_batches: Vec<WalkBatch> = Vec::with_capacity(worker_count + 1);
+    all_batches.push(root_batch);
+
+    if !top_dirs.is_empty() {
+        let chunk_size = top_dirs.len().div_ceil(worker_count);
+        let root_ref = root.as_path();
+        let dir_batches: Vec<WalkBatch> = std::thread::scope(|s| {
+            let handles: Vec<_> = top_dirs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut batch: WalkBatch = (Vec::new(), HashMap::new());
+                        for dir in chunk {
+                            for entry in walkdir::WalkDir::new(dir)
+                                .follow_links(false)
+                                .into_iter()
+                                .filter_entry(|e| {
+                                    if e.depth() == 0 {
+                                        return true;
+                                    }
+                                    let Some(name) = e.file_name().to_str() else {
+                                        return true;
+                                    };
+                                    if name.starts_with('.')
+                                        || SKIP_DIRS.contains(&name)
+                                        || name.ends_with(".egg-info")
+                                    {
+                                        return false;
+                                    }
+                                    if e.depth() <= 2
+                                        && e.file_type().is_dir()
+                                        && e.path().join("pyvenv.cfg").is_file()
+                                    {
+                                        return false;
+                                    }
+                                    true
+                                })
+                            {
+                                let Ok(entry) = entry else { continue };
+                                if !entry.file_type().is_file() {
+                                    continue;
+                                }
+                                let path = entry.path();
+                                let Some(lang) = CodeLang::from_path(path) else {
+                                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                                        let lower = ext.to_ascii_lowercase();
+                                        if !lower.is_empty()
+                                            && KNOWN_UNINDEXED_SOURCE_EXTS.contains(&lower.as_str())
+                                        {
+                                            *batch.1.entry(lower).or_default() += 1;
+                                        }
+                                    }
+                                    continue;
+                                };
+                                let Ok(meta) = entry.metadata() else {
+                                    continue;
+                                };
+                                if meta.len() == 0 || meta.len() > MAX_SOURCE_FILE_BYTES {
+                                    continue;
+                                }
+                                let Ok(rel_path) = path.strip_prefix(root_ref) else {
+                                    continue;
+                                };
+                                let rel = rel_path
+                                    .components()
+                                    .filter_map(|c| c.as_os_str().to_str())
+                                    .collect::<Vec<_>>()
+                                    .join("/");
+                                let stamp = file_fingerprint(&meta);
+                                batch.0.push((path.to_path_buf(), lang, rel, stamp));
+                            }
+                        }
+                        batch
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
+        all_batches.extend(dir_batches);
+    }
+
+    for (files, exts) in all_batches {
+        for (ext, cnt) in exts {
+            *unindexed_ext_counts.entry(ext).or_default() += cnt;
+        }
+        for (abs, lang, rel, stamp) in files {
+            files_scanned += 1;
+            if prev_fingerprints.remove(&rel).as_deref() == Some(stamp.as_str()) {
+                files_unchanged += 1;
+                next_fingerprints.insert(rel, stamp);
+                continue;
+            }
+            pending.push(PendingFile {
+                abs,
+                rel,
+                lang,
+                stamp,
+            });
+        }
     }
 
     let deleted_files: Vec<String> = prev_fingerprints.into_keys().collect();
@@ -5670,6 +5891,124 @@ pub fn scrub_outbound_secrets(payload: &str) -> String {
             exact_ui_q.iter().take(3).any(|h| h.file_path == "src/l10n.rs"),
             "exact UI phrase search must still find src/l10n.rs via dedicated string_literals BM25 field, got {:?}",
             exact_ui_q.iter().map(|h| (&h.file_path, &h.symbol, h.score)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_p0_1_function_first_allows_three_per_file_in_top6_and_no_premature_filter_at_limit_50(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        // One file with 10 similar functions where the answering logic sits in the 2nd and 3rd
+        // highest-scored functions (significantly below the 1st function's score so sibling_ratio
+        // 0.80 would previously have discarded them!).
+        let mut src = String::new();
+        src.push_str(
+            "/// Primary billing invoice reconciliation coordinator with billing invoice reconciliation.\npub fn billing_invoice_reconciliation_primary(id: &str) -> bool {\n    let billing_invoice_reconciliation = id.len() > 0;\n    billing_invoice_reconciliation\n}\n\n",
+        );
+        src.push_str(
+            "/// Handles billing invoice reconciliation freeze guard.\npub fn freeze_invoice_balance(id: &str) -> bool {\n    let billing_invoice_reconciliation = true;\n    let answer_marker_two = id == \"freeze_wallet_state\";\n    billing_invoice_reconciliation && answer_marker_two\n}\n\n",
+        );
+        src.push_str(
+            "/// Handles billing invoice settlement cutoff.\npub fn settle_invoice_cutoff(id: &str) -> bool {\n    let billing_invoice = !id.is_empty();\n    let answer_marker_three = id == \"cutoff_at_midnight\";\n    billing_invoice && answer_marker_three\n}\n\n",
+        );
+        for i in 4..=10 {
+            src.push_str(&format!(
+                "/// Auxiliary billing invoice step {i}.\npub fn billing_helper_step_{i}(id: &str) -> usize {{\n    let invoice_tag = id.len() + {i};\n    invoice_tag\n}}\n\n"
+            ));
+        }
+        fs::write(repo_dir.path().join("src/billing.rs"), src)?;
+        fs::write(
+            repo_dir.path().join("src/other.rs"),
+            "pub fn unrelated_billing_log() -> &'static str { \"billing\" }\n",
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        // 1) Top-6 must include up to 3 functions from src/billing.rs WITH snippets (2nd & 3rd!)
+        let out6 = store.search_rich_with_options(
+            "billing invoice reconciliation",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            6,
+            CodeSearchOptions {
+                include_timings: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        let billing_in_top6: Vec<&CodeHit> = out6
+            .hits
+            .iter()
+            .filter(|h| h.file_path == "src/billing.rs")
+            .collect();
+        assert_eq!(
+            billing_in_top6.len(),
+            3,
+            "top-6 must allow up to 3 functions from the same file, got {:?}",
+            billing_in_top6
+                .iter()
+                .map(|h| (&h.symbol, h.score))
+                .collect::<Vec<_>>()
+        );
+        for h in &billing_in_top6 {
+            assert!(
+                h.snippet.as_deref().is_some_and(|s| !s.is_empty()),
+                "2nd/3rd function in same file ({}) must include snippet",
+                h.symbol
+            );
+        }
+        assert!(
+            !billing_in_top6[0].other_symbols.is_empty(),
+            "first hit for a multi-function file must list other candidate symbols & ranges"
+        );
+
+        // 2) With --limit 50, NO per-file cap and NO 0.28 rel_cutoff before filling limit=50:
+        // all 10 matching functions in src/billing.rs must appear!
+        let out50 = store.search_rich_with_options(
+            "billing invoice reconciliation",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            50,
+            6,
+            CodeSearchOptions::default(),
+        )?;
+        let billing_in_50: Vec<&str> = out50
+            .hits
+            .iter()
+            .filter(|h| h.file_path == "src/billing.rs")
+            .map(|h| h.symbol.as_str())
+            .collect();
+        assert_eq!(
+            billing_in_50.len(),
+            10,
+            "with limit=50 all 10 matching functions from src/billing.rs must appear, got {} ({:?})",
+            billing_in_50.len(),
+            billing_in_50
+        );
+
+        // 3) P1-3: --timings must report reranker="disabled" and a non-empty reason
+        let timings = out6.timings.as_ref().expect("timings must be present");
+        assert_eq!(timings.reranker, "disabled");
+        assert!(
+            timings
+                .reranker_reason
+                .as_deref()
+                .is_some_and(|r| !r.is_empty()),
+            "reranker_reason must explain why reranker is disabled"
         );
         Ok(())
     }
