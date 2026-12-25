@@ -55,6 +55,7 @@ is loaded on each feeder invocation.
 | `MEMENTO_HTTP_TOKEN` | Daemon HTTP | Supplies the bearer token without reading/writing the token file |
 | `MEMENTO_VAULT_SYNC_CONFIG` | Feeder | Selects feeder TOML when `--config` is absent |
 | `MEMENTO_REPO_ROOT` | Scheduler | Helps resolve a source-checkout feeder runner |
+| `MEMENTO_DOC_TIMEOUT_SECS` | Daemon | Seconds one project document may take to become text (default `120`; character recognition gets five times as long). A document given up on is read again when it changes |
 | `MEMENTO_VAULT_ROOT` | Scheduled feeder | Injected by the scheduler for child-process context |
 | `RUST_LOG` | Daemon | Rust tracing filter, for example `mementod=debug` |
 
