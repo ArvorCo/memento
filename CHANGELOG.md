@@ -3,6 +3,30 @@
 All notable changes to Memento are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- credentials are now masked whatever surrounds their name (`STRIPE_SECRET_KEY`,
+  `dbPassword`, `AWS_SECRET_ACCESS_KEY`, `senha`), in the columns of a table and as
+  whole JSON values; Stripe, Supabase, GitLab, npm, SendGrid, and Telegram keys and
+  JSON Web Tokens are recognized without a name. The document index of the projects is
+  discarded and built again on the next `memento code index`, because it may hold
+  values that the previous rules let through
+- updated `rmcp`, `serde_json`, `url`, `zstd`, `tokio`, and `rustix` to versions without
+  known advisories
+
+### Fixed
+
+- one broken document can no longer hold the index: text extraction stops after
+  120 seconds and character recognition after 600, along with every program they
+  started (`MEMENTO_DOC_TIMEOUT_SECS`)
+- agent sessions kept in SQLite are read without the `sqlite3` program, which Windows
+  and minimal Linux systems do not have; their sessions were silently missing there
+- `vs_corpus` and `vs_orphans` load on Windows, with a lock that works there too
+- the release check installs the published Homebrew formula through a local, trusted tap,
+  as Homebrew no longer accepts loose formula files
+
 ## [0.4.8] - 2026-12-25
 
 ### Added
