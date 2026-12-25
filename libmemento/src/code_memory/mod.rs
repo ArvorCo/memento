@@ -912,7 +912,7 @@ impl CodeStore {
             }
 
             writer.commit()?;
-            drop(writer);
+            writer.wait_merging_threads()?;
         }
 
         // Brief lock (<5 ms): reload reader, swap in-memory vectors + repo meta, snapshot vectors.
@@ -1204,7 +1204,7 @@ impl CodeStore {
                 }
             }
             writer.commit()?;
-            drop(writer);
+            writer.wait_merging_threads()?;
         }
 
         let mut guard = self
@@ -1411,7 +1411,7 @@ impl CodeStore {
                                 }
                             }
                             let _ = writer.commit();
-                            drop(writer);
+                            let _ = writer.wait_merging_threads();
                         }
                     }
                     let vec_snap = {

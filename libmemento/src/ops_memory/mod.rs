@@ -381,6 +381,7 @@ impl OpsStore {
                 writer.add_document(record_to_doc(rec, fields))?;
             }
             writer.commit()?;
+            writer.wait_merging_threads()?;
         }
 
         let reader = index
@@ -546,6 +547,7 @@ impl OpsStore {
             writer.delete_term(Term::from_field_text(fields.id, &record.id));
             writer.add_document(record_to_doc(&record, fields))?;
             writer.commit()?;
+            writer.wait_merging_threads()?;
         }
         guard.reader.reload()?;
         guard.records.insert(record.id.clone(), record.clone());

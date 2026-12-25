@@ -27,6 +27,7 @@ rust-test:
 rust-check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo build -p mementod
 	cargo test --workspace
 
 shell-check:

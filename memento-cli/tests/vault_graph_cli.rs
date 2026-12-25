@@ -202,9 +202,23 @@ fn tdd_045_item9_fresh_machine_creates_data_dir_0700_and_starts_daemon() {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    // Use a short /tmp path so the Unix socket never hits macOS sun_len limits.
+    let memento_path = PathBuf::from(env!("CARGO_BIN_EXE_memento"));
+    let mementod_path = memento_path.with_file_name(if cfg!(windows) {
+        "mementod.exe"
+    } else {
+        "mementod"
+    });
+    if !mementod_path.is_file() {
+        return;
+    }
+
+    // Use a short /tmp path on Unix so the Unix socket never hits macOS sun_len limits.
     let stamp = std::process::id();
-    let root = PathBuf::from(format!("/tmp/m9-cli-{stamp}"));
+    let root = if cfg!(windows) {
+        std::env::temp_dir().join(format!("m9-cli-{stamp}"))
+    } else {
+        PathBuf::from(format!("/tmp/m9-cli-{stamp}"))
+    };
     let _ = fs::remove_dir_all(&root);
     let fake_home = root.join("home");
     let data_dir = root.join("data"); // intentionally NOT created beforehand!
@@ -218,6 +232,10 @@ fn tdd_045_item9_fresh_machine_creates_data_dir_0700_and_starts_daemon() {
                     #[cfg(unix)]
                     let _ = std::process::Command::new("kill")
                         .args(["-TERM", &pid.to_string()])
+                        .status();
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
                         .status();
                 }
             }

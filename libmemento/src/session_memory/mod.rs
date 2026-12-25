@@ -1132,7 +1132,7 @@ impl SessionStore {
         }
 
         writer.commit()?;
-        drop(writer);
+        writer.wait_merging_threads()?;
         guard.reader.reload()?;
         recompute_agent_counts_from_sources(&mut guard.meta);
         guard.meta.last_indexed_at = chrono::Utc::now().timestamp();
@@ -2342,7 +2342,7 @@ mod tests {
             writer.add_document(session_to_doc(&r1, "t3::db", f))?;
             writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
             writer.commit()?;
-            drop(writer);
+            writer.wait_merging_threads()?;
             guard.reader.reload()?;
             guard.meta.source_counts.insert("t3::db".to_owned(), 1);
             guard
@@ -2749,7 +2749,7 @@ mod tests {
                 ))?;
             }
             writer.commit()?;
-            drop(writer);
+            writer.wait_merging_threads()?;
             guard.reader.reload()?;
             guard
                 .meta
