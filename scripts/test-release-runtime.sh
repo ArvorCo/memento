@@ -100,20 +100,21 @@ memento_smoke_assert_contains() {
 }
 
 memento_smoke_capture "memento version" "$memento_smoke_bin_dir/memento" --version
-memento_smoke_cli_version="${memento_smoke_output##* }"
+memento_smoke_cli_full="${memento_smoke_output#* }"
+memento_smoke_cli_version="${memento_smoke_cli_full%% *}"
 memento_smoke_capture "mementod version" "$memento_smoke_bin_dir/mementod" --version
-memento_smoke_daemon_version="${memento_smoke_output##* }"
+memento_smoke_daemon_full="${memento_smoke_output#* }"
 memento_smoke_capture "memento-mcp version" "$memento_smoke_bin_dir/memento-mcp" --version
-memento_smoke_mcp_version="${memento_smoke_output##* }"
+memento_smoke_mcp_full="${memento_smoke_output#* }"
 
 if [[ ! "$memento_smoke_cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-  printf 'Release CLI returned a malformed version: %s\n' "$memento_smoke_cli_version" >&2
+  printf 'Release CLI returned a malformed version: %s\n' "$memento_smoke_cli_full" >&2
   exit 1
 fi
-if [[ "$memento_smoke_cli_version" != "$memento_smoke_daemon_version" ]] || \
-  [[ "$memento_smoke_cli_version" != "$memento_smoke_mcp_version" ]]; then
+if [[ "$memento_smoke_cli_full" != "$memento_smoke_daemon_full" ]] || \
+  [[ "$memento_smoke_cli_full" != "$memento_smoke_mcp_full" ]]; then
   printf 'Release binary versions differ: CLI=%s daemon=%s MCP=%s\n' \
-    "$memento_smoke_cli_version" "$memento_smoke_daemon_version" "$memento_smoke_mcp_version" >&2
+    "$memento_smoke_cli_full" "$memento_smoke_daemon_full" "$memento_smoke_mcp_full" >&2
   exit 1
 fi
 

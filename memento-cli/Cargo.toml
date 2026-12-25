@@ -16,12 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = "0.4"
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "metal"] }
 percent-encoding = "2"
 memento-ipc = { path = "../memento-ipc" }
 tokio = { version = "1", features = ["full"] }
@@ -36,6 +30,15 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 toml = "0.8"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "onnx"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "onnx", "metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

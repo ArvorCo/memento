@@ -16,12 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 memento-ipc = { path = "../memento-ipc" }
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "metal"] }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["json"] }
 hyper = { version = "1", features = ["full"] }
@@ -43,6 +37,15 @@ chrono = "0.4"
 zstd = "0.13"
 bincode = "1.3"
 toml = "0.8"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "onnx"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory", "onnx", "metal"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+libmemento = { path = "../libmemento", features = ["vault-search", "code-memory"] }
 
 [dev-dependencies]
 tempfile = "3"

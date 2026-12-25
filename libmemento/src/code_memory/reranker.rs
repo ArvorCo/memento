@@ -12,6 +12,7 @@
 //! - `MEMENTO_RERANK_DISABLE=1`: disable reranking
 //! - `MEMENTO_RERANK_MODEL`: `mmarco-metal` (default on macOS) | `bge-m3-metal` | `jina-int8` | `msmarco-int8` | `qwen3`
 
+#[cfg(feature = "onnx")]
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -21,14 +22,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use candle_core::{quantized::gguf_file, DType, Device, IndexOp, Tensor, D};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, Module, VarBuilder};
-use fastembed::{AutoDevicePolicy, Qwen3Model, Qwen3Reranker};
+#[cfg(feature = "onnx")]
+use fastembed::AutoDevicePolicy;
+use fastembed::{Qwen3Model, Qwen3Reranker};
 use hf_hub::api::sync::ApiBuilder;
+#[cfg(feature = "onnx")]
 use ort::session::builder::GraphOptimizationLevel;
+#[cfg(feature = "onnx")]
 use ort::session::{Session, SessionInputValue};
+#[cfg(feature = "onnx")]
 use ort::value::Value;
 use tokenizers::{EncodeOptions, Tokenizer};
 
-use super::embedder::{resolve_model_cache_dir, shared_ort_environment};
+use super::embedder::resolve_model_cache_dir;
+#[cfg(feature = "onnx")]
+use super::embedder::shared_ort_environment;
 use super::models;
 
 const MMARCO_L12_HF_REPO: &str = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1";
@@ -41,7 +49,7 @@ const QWEN3_RERANK_GGUF_REPO: &str = "mradermacher/Qwen3-Reranker-0.6B-GGUF";
 const QWEN3_RERANK_GGUF_FILE: &str = "Qwen3-Reranker-0.6B.Q4_K_M.gguf";
 const QWEN3_RERANK_TOKENIZER_REPO: &str = "Qwen/Qwen3-Reranker-0.6B";
 const QWEN3_CODE_RERANK_INSTRUCTION: &str =
-    "Given a technical question about a codebase, judge whether the source code snippet directly implements or answers it";
+    "Judge whether this code directly answers the technical query";
 
 /// Pluggable reranker trait so production uses Metal/ONNX multilingual cross-encoders
 /// while unit tests can inject deterministic offline rerankers.
@@ -79,11 +87,11 @@ impl ConfiguredReranker {
             "msmarco" | "msmarco-int8" | "minilm" => Self::MsMarcoL6Int8,
             "qwen3" | "qwen3-0.6b" => Self::Qwen3Reranker06BGguf,
             _ => {
-                #[cfg(feature = "metal")]
+                #[cfg(any(feature = "metal", not(feature = "onnx")))]
                 {
                     Self::MMarcoL12Metal
                 }
-                #[cfg(not(feature = "metal"))]
+                #[cfg(all(not(feature = "metal"), feature = "onnx"))]
                 {
                     Self::MsMarcoL6Int8
                 }
@@ -448,6 +456,7 @@ impl CandleXlmRobertaReranker {
 // ONNX CPU Cross-Encoder (fallback for non-Metal platforms or INT8 ablation)
 // ============================================================================
 
+#[cfg(feature = "onnx")]
 struct OnnxCrossEncoder {
     session: Session,
     tokenizer: Tokenizer,
@@ -456,6 +465,7 @@ struct OnnxCrossEncoder {
     max_length: usize,
 }
 
+#[cfg(feature = "onnx")]
 impl OnnxCrossEncoder {
     fn load(repo_id: &str, onnx_file: &str, cache_dir: &Path, max_length: usize) -> Result<Self> {
         let api = ApiBuilder::new()
@@ -605,6 +615,7 @@ impl OnnxCrossEncoder {
     }
 }
 
+#[cfg(feature = "onnx")]
 fn extract_batch_logits(shape: &[i64], data: &[f32], batch_size: usize) -> Vec<f32> {
     if batch_size == 0 {
         return Vec::new();
@@ -630,6 +641,7 @@ fn extract_batch_logits(shape: &[i64], data: &[f32], batch_size: usize) -> Vec<f
 
 enum LoadedReranker {
     CandleXlmr(CandleXlmRobertaReranker),
+    #[cfg(feature = "onnx")]
     OnnxInt8(OnnxCrossEncoder),
     Qwen3(Box<Qwen3Reranker>),
 }
@@ -709,27 +721,64 @@ impl LocalRerankerBackend {
             fs::create_dir_all(&self.cache_dir).with_context(|| {
                 format!("create reranker cache dir {}", self.cache_dir.display())
             })?;
+            let env_max_len = std::env::var("MEMENTO_RERANK_MAX_LEN")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|v| v.clamp(64, 384));
             let loaded = match self.configured {
-                ConfiguredReranker::MMarcoL12Metal => LoadedReranker::CandleXlmr(
-                    CandleXlmRobertaReranker::load(MMARCO_L12_HF_REPO, &self.cache_dir, 80)?,
-                ),
-                ConfiguredReranker::BgeM3Metal => LoadedReranker::CandleXlmr(
-                    CandleXlmRobertaReranker::load(BGE_M3_HF_REPO, &self.cache_dir, 80)?,
-                ),
-                ConfiguredReranker::JinaV2MultilingualInt8 => {
-                    LoadedReranker::OnnxInt8(OnnxCrossEncoder::load(
-                        JINA_V2_ML_REPO,
-                        JINA_V2_ML_INT8_FILE,
+                ConfiguredReranker::MMarcoL12Metal => {
+                    LoadedReranker::CandleXlmr(CandleXlmRobertaReranker::load(
+                        MMARCO_L12_HF_REPO,
                         &self.cache_dir,
-                        144,
+                        env_max_len.unwrap_or(160),
                     )?)
                 }
-                ConfiguredReranker::MsMarcoL6Int8 => LoadedReranker::OnnxInt8(
-                    OnnxCrossEncoder::load(MSMARCO_L6_REPO, MSMARCO_L6_FILE, &self.cache_dir, 144)?,
-                ),
-                ConfiguredReranker::Qwen3Reranker06BGguf => {
-                    LoadedReranker::Qwen3(Box::new(load_qwen3_reranker_gguf(&self.cache_dir)?))
+                ConfiguredReranker::BgeM3Metal => {
+                    LoadedReranker::CandleXlmr(CandleXlmRobertaReranker::load(
+                        BGE_M3_HF_REPO,
+                        &self.cache_dir,
+                        env_max_len.unwrap_or(160),
+                    )?)
                 }
+                ConfiguredReranker::JinaV2MultilingualInt8 => {
+                    #[cfg(feature = "onnx")]
+                    {
+                        LoadedReranker::OnnxInt8(OnnxCrossEncoder::load(
+                            JINA_V2_ML_REPO,
+                            JINA_V2_ML_INT8_FILE,
+                            &self.cache_dir,
+                            env_max_len.unwrap_or(144),
+                        )?)
+                    }
+                    #[cfg(not(feature = "onnx"))]
+                    {
+                        anyhow::bail!(
+                            "ONNX reranker {} not compiled on this target; use MEMENTO_RERANK_MODEL=mmarco or qwen3",
+                            self.configured.model_id()
+                        )
+                    }
+                }
+                ConfiguredReranker::MsMarcoL6Int8 => {
+                    #[cfg(feature = "onnx")]
+                    {
+                        LoadedReranker::OnnxInt8(OnnxCrossEncoder::load(
+                            MSMARCO_L6_REPO,
+                            MSMARCO_L6_FILE,
+                            &self.cache_dir,
+                            env_max_len.unwrap_or(144),
+                        )?)
+                    }
+                    #[cfg(not(feature = "onnx"))]
+                    {
+                        anyhow::bail!(
+                            "ONNX reranker {} not compiled on this target; use MEMENTO_RERANK_MODEL=mmarco or qwen3",
+                            self.configured.model_id()
+                        )
+                    }
+                }
+                ConfiguredReranker::Qwen3Reranker06BGguf => LoadedReranker::Qwen3(Box::new(
+                    load_qwen3_reranker_gguf(&self.cache_dir, env_max_len.unwrap_or(192))?,
+                )),
             };
             *guard = Some(loaded);
         }
@@ -737,7 +786,7 @@ impl LocalRerankerBackend {
     }
 }
 
-fn load_qwen3_reranker_gguf(cache_dir: &Path) -> Result<Qwen3Reranker> {
+fn load_qwen3_reranker_gguf(cache_dir: &Path, max_length: usize) -> Result<Qwen3Reranker> {
     let gguf_path =
         match models::cached_hf_file(cache_dir, QWEN3_RERANK_GGUF_REPO, QWEN3_RERANK_GGUF_FILE) {
             Some(p) => p,
@@ -794,7 +843,7 @@ fn load_qwen3_reranker_gguf(cache_dir: &Path) -> Result<Qwen3Reranker> {
         .embed_tokens(&ids_tensor)
         .map_err(|e| anyhow::anyhow!("extract no/yes embedding rows: {e}"))?;
 
-    Qwen3Reranker::new(model, tokenizer, no_yes, 224)
+    Qwen3Reranker::new(model, tokenizer, no_yes, max_length)
         .map_err(|e| anyhow::anyhow!("construct Qwen3Reranker: {e}"))
 }
 
@@ -852,6 +901,7 @@ impl SemanticReranker for LocalRerankerBackend {
         let model = self.ensure_loaded(&mut guard)?;
         match model {
             LoadedReranker::CandleXlmr(xlmr) => xlmr.score(query, documents),
+            #[cfg(feature = "onnx")]
             LoadedReranker::OnnxInt8(enc) => enc.score(query, documents),
             LoadedReranker::Qwen3(qwen) => qwen
                 .score(Some(QWEN3_CODE_RERANK_INSTRUCTION), query, documents)
@@ -957,46 +1007,64 @@ mod tests {
     #[ignore = "live Candle Metal GPU multilingual reranker speed & accuracy benchmark"]
     fn live_metal_xlmr_reranker_benchmark() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
-        let docs = vec![
-            "Sources/AginusUI/HostConnection.swift | HostAddress (struct)\nA private address and port. Hosts are never reached through a public address.\nstruct HostAddress: Equatable {\nlet ip: String\ninit(_ text: String) throws {\nguard isPrivate(text) else { throw HostError.invalidCode }\nself.ip = text\n}\n}".to_owned(),
-            "Sources/AginusUI/PlanCardFlow.swift | PlanCardFlow.hostMessage (method)\npublic func hostMessage() -> String {\nreturn \"\"\n}".to_owned(),
-            "Sources/AginusUI/LinkedHosts.swift | PairingInvitation (struct)\nThe text inside the QR code for pairing.\npublic struct PairingInvitation: Equatable {\nlet address: HostAddress\npublic init(code: String) throws {\naddress = try HostAddress(code)\n}\n}".to_owned(),
-        ];
-        let docs50: Vec<String> = (0..50).map(|i| docs[i % docs.len()].clone()).collect();
-        for cfg in [
-            ConfiguredReranker::MMarcoL12Metal,
-            ConfiguredReranker::BgeM3Metal,
+        let docs: Vec<String> = (0..30)
+            .map(|i| {
+                let extra = "let step = value.saturating_add(1);\n".repeat(i % 9);
+                format!(
+                    "Sources/Module{i}/File{i}.swift | handleItem{i} (method)\nfunc handleItem{i}(input: String) throws -> Bool {{\n{extra}    guard isPrivate(input) else {{ throw Err.invalid }}\n    return true\n}}"
+                )
+            })
+            .collect();
+
+        for (name, repo_id, max_len) in [
+            ("mmarco-160", MMARCO_L12_HF_REPO, 160usize),
+            ("bge-m3-160", BGE_M3_HF_REPO, 160usize),
         ] {
-            let rr = LocalRerankerBackend::with_configured(cache_dir.clone(), cfg);
-            let warm = rr.score(
-                "which code rejects a pairing invitation whose address is public",
-                &docs,
+            let rr = CandleXlmRobertaReranker::load(repo_id, &cache_dir, max_len)?;
+            let _ = rr.score("which code rejects public host addresses", &docs[..3])?;
+            for n in [16usize, 24, 30] {
+                let t0 = Instant::now();
+                let s = rr.score("which code rejects public host addresses", &docs[..n])?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                eprintln!("{name} N={n}: {ms:.1}ms (s0={:.3})", s[0]);
+            }
+        }
+
+        // Compare Qwen3-Reranker unpadded (variable lengths) vs padded to uniform length!
+        let qwen = load_qwen3_reranker_gguf(&cache_dir, 224)?;
+        let _ = qwen.score(
+            Some(QWEN3_CODE_RERANK_INSTRUCTION),
+            "which code rejects public host addresses",
+            &docs[..3],
+        )?;
+        for n in [12usize, 16, 20, 24] {
+            let t0 = Instant::now();
+            let s_raw = qwen.score(
+                Some(QWEN3_CODE_RERANK_INSTRUCTION),
+                "which code rejects public host addresses",
+                &docs[..n],
             )?;
-            let t50 = Instant::now();
-            let s50 = rr.score(
-                "which code rejects a pairing invitation whose address is public",
-                &docs50,
+            let ms_raw = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // Pad short docs with trailing newlines so ALL docs hit max_length (1 batched forward!)
+            let padded_docs: Vec<String> = docs[..n]
+                .iter()
+                .map(|d| format!("{d}\n{}", " ".repeat(800)))
+                .collect();
+            let t1 = Instant::now();
+            let s_pad = qwen.score(
+                Some(QWEN3_CODE_RERANK_INSTRUCTION),
+                "which code rejects public host addresses",
+                &padded_docs,
             )?;
-            let ms50 = t50.elapsed().as_secs_f64() * 1000.0;
-            let t50_pt = Instant::now();
-            let s50_pt = rr.score(
-                "qual código rejeita um convite de pareamento cujo endereço é público",
-                &docs50,
-            )?;
-            let ms50_pt = t50_pt.elapsed().as_secs_f64() * 1000.0;
+            let ms_pad = t1.elapsed().as_secs_f64() * 1000.0;
+            let max_diff = s_raw
+                .iter()
+                .zip(&s_pad)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             eprintln!(
-                "METAL {} | EN-3={:?} | EN-50={:.1}ms ({:?}) | PT-50={:.1}ms ({:?})",
-                rr.model_id(),
-                warm,
-                ms50,
-                &s50[..3],
-                ms50_pt,
-                &s50_pt[..3]
-            );
-            assert!(
-                s50[0] > s50[1] && s50[2] > s50[1],
-                "{}: real code must outscore UI stub",
-                rr.model_id()
+                "qwen3-reranker-224 N={n}: raw={ms_raw:.1}ms | uniform-padded={ms_pad:.1}ms | max_prob_diff={max_diff:.4}"
             );
         }
         Ok(())

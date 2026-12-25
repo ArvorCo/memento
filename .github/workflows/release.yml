@@ -15,7 +15,7 @@ jobs:
       version: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@stable
       - id: version
         name: Validate release version
         shell: bash
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -69,9 +69,9 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-gnu
           - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
           - os: windows-2025
@@ -83,36 +83,20 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - name: Configure self-contained MUSL build
-        if: contains(matrix.target, 'linux-musl')
+      - name: Install Linux native TLS build dependencies
+        if: contains(matrix.target, 'linux-gnu')
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils file musl-tools
-          cc_var="CC_$(printf '%s' '${{ matrix.target }}' | tr '-' '_')"
-          rustflags_var="CARGO_TARGET_$(printf '%s' '${{ matrix.target }}' | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
-          echo "${cc_var}=musl-gcc" >> "$GITHUB_ENV"
-          echo "${rustflags_var}=-C link-self-contained=yes" >> "$GITHUB_ENV"
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
       - name: Build core binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p memento-cli -p mementod -p memento-mcp
-      - name: Verify self-contained Linux binaries
-        if: contains(matrix.target, 'linux-musl')
-        shell: bash
-        run: |
-          for binary in memento mementod memento-mcp; do
-            path="target/${{ matrix.target }}/release/${binary}"
-            file "$path"
-            if readelf -l "$path" | grep -F INTERP >/dev/null; then
-              echo "$path requires a dynamic loader" >&2
-              exit 1
-            fi
-          done
       - name: Test native Unix runtime
         if: runner.os != 'Windows'
         shell: bash
@@ -208,8 +192,8 @@ jobs:
           version="${{ needs.validate.outputs.version }}"
           sha_macos_arm64="$(sha256sum "dist/memento-v${version}-aarch64-apple-darwin.tar.gz" | cut -d' ' -f1)"
           sha_macos_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-apple-darwin.tar.gz" | cut -d' ' -f1)"
-          sha_linux_arm64="$(sha256sum "dist/memento-v${version}-aarch64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)"
-          sha_linux_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)"
+          sha_linux_arm64="$(sha256sum "dist/memento-v${version}-aarch64-unknown-linux-gnu.tar.gz" | cut -d' ' -f1)"
+          sha_linux_x86_64="$(sha256sum "dist/memento-v${version}-x86_64-unknown-linux-gnu.tar.gz" | cut -d' ' -f1)"
           scripts/render-homebrew-formula.sh \
             "$version" \
             "$sha_macos_arm64" \

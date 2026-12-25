@@ -274,8 +274,8 @@ release_target() {
   case "$kernel:$architecture" in
     Darwin:arm64) printf 'aarch64-apple-darwin\n' ;;
     Darwin:x86_64) printf 'x86_64-apple-darwin\n' ;;
-    Linux:aarch64 | Linux:arm64) printf 'aarch64-unknown-linux-musl\n' ;;
-    Linux:x86_64 | Linux:amd64) printf 'x86_64-unknown-linux-musl\n' ;;
+    Linux:aarch64 | Linux:arm64) printf 'aarch64-unknown-linux-gnu\n' ;;
+    Linux:x86_64 | Linux:amd64) printf 'x86_64-unknown-linux-gnu\n' ;;
     *) die "no prebuilt release for $kernel/$architecture; use --program source" ;;
   esac
 }

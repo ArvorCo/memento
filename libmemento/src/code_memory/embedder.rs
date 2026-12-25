@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use fastembed::{
-    AutoDevicePolicy, EmbeddingModel, Qwen3TextEmbedding, TextEmbedding, TextInitOptions,
-};
+use fastembed::Qwen3TextEmbedding;
+#[cfg(feature = "onnx")]
+use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions};
 use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,7 @@ pub(crate) const QWEN3_CODE_SEARCH_INSTRUCTION: &str =
 
 /// Process-wide shared ONNX Runtime `Environment` so `fastembed` (`TextEmbedding` / `TextRerank`)
 /// and our ONNX `translator` never collide on ORT's single-environment restriction.
+#[cfg(feature = "onnx")]
 pub(crate) fn shared_ort_environment() -> Result<ort::environment::Environment> {
     static ORT_ENV: OnceLock<Mutex<Option<ort::environment::Environment>>> = OnceLock::new();
     let cell = ORT_ENV.get_or_init(|| Mutex::new(None));
@@ -168,11 +169,11 @@ impl ConfiguredModel {
             "multilingual-e5-base" | "e5-base" => Self::MultilingualE5Base,
             "paraphrase-ml-minilm-q" | "minilm-q" | "paraphrase" => Self::ParaphraseMlMiniLmQ,
             _ => {
-                #[cfg(feature = "metal")]
+                #[cfg(any(feature = "metal", not(feature = "onnx")))]
                 {
                     Self::Qwen3Embedding06B
                 }
-                #[cfg(not(feature = "metal"))]
+                #[cfg(all(not(feature = "metal"), feature = "onnx"))]
                 {
                     Self::MultilingualE5Base
                 }
@@ -189,6 +190,7 @@ impl ConfiguredModel {
         }
     }
 
+    #[cfg(feature = "onnx")]
     fn fastembed_model(self) -> Option<EmbeddingModel> {
         match self {
             Self::Qwen3Embedding06B => None,
@@ -231,6 +233,7 @@ impl ConfiguredModel {
 }
 
 enum LoadedEmbedder {
+    #[cfg(feature = "onnx")]
     Onnx(TextEmbedding),
     Qwen3(Box<Qwen3TextEmbedding>),
 }
@@ -245,6 +248,32 @@ pub struct FastEmbedBackend {
 }
 
 impl FastEmbedBackend {
+    pub fn bm25_warning_for_state(
+        no_download_var: Option<&'static str>,
+        embed_disabled: bool,
+        locally_cached: bool,
+        auto_download: bool,
+    ) -> Option<String> {
+        if let Some(var) = no_download_var {
+            return Some(format!(
+                "modo somente BM25 (busca semântica desativada por {var}=1)"
+            ));
+        }
+        if embed_disabled {
+            return Some(
+                "modo somente BM25 (busca semântica desativada por MEMENTO_EMBED_DISABLE=1)"
+                    .to_owned(),
+            );
+        }
+        if locally_cached || auto_download {
+            return None;
+        }
+        Some(
+            "modo somente BM25 (modelos semânticos não baixados, ~800 MB); rode `memento models download` para ativar busca híbrida"
+                .to_owned(),
+        )
+    }
+
     pub fn new(cache_dir: PathBuf) -> Self {
         let disabled = is_embed_disabled_env();
         Self {
@@ -357,27 +386,37 @@ impl FastEmbedBackend {
                     LoadedEmbedder::Qwen3(Box::new(qwen))
                 }
                 _ => {
-                    let fe_model = self
-                        .configured
-                        .fastembed_model()
-                        .expect("non-Qwen3 configured model");
-                    let intra_threads = std::thread::available_parallelism()
-                        .map(|n| n.get().clamp(2, 6))
-                        .unwrap_or(4);
-                    let env = shared_ort_environment()?;
-                    // Force CPU execution provider so macOS CoreML does not compile & cache
-                    // hundreds of dynamic-shape ANE graphs (which leaks tens of GB of RAM).
-                    let opts = TextInitOptions::new(fe_model)
-                        .with_cache_dir(self.cache_dir.clone())
-                        .with_show_download_progress(false)
-                        .with_environment(env)
-                        .with_auto_device(AutoDevicePolicy::PreferCPU)
-                        .with_max_length(192)
-                        .with_intra_threads(intra_threads);
-                    let onnx = TextEmbedding::try_new(opts).with_context(|| {
-                        format!("load local embedding model {}", self.configured.model_id())
-                    })?;
-                    LoadedEmbedder::Onnx(onnx)
+                    #[cfg(feature = "onnx")]
+                    {
+                        let fe_model = self
+                            .configured
+                            .fastembed_model()
+                            .expect("non-Qwen3 configured model");
+                        let intra_threads = std::thread::available_parallelism()
+                            .map(|n| n.get().clamp(2, 6))
+                            .unwrap_or(4);
+                        let env = shared_ort_environment()?;
+                        // Force CPU execution provider so macOS CoreML does not compile & cache
+                        // hundreds of dynamic-shape ANE graphs (which leaks tens of GB of RAM).
+                        let opts = TextInitOptions::new(fe_model)
+                            .with_cache_dir(self.cache_dir.clone())
+                            .with_show_download_progress(false)
+                            .with_environment(env)
+                            .with_auto_device(AutoDevicePolicy::PreferCPU)
+                            .with_max_length(192)
+                            .with_intra_threads(intra_threads);
+                        let onnx = TextEmbedding::try_new(opts).with_context(|| {
+                            format!("load local embedding model {}", self.configured.model_id())
+                        })?;
+                        LoadedEmbedder::Onnx(onnx)
+                    }
+                    #[cfg(not(feature = "onnx"))]
+                    {
+                        anyhow::bail!(
+                            "embedding model {} requires ONNX support (not compiled on this target); use MEMENTO_EMBED_MODEL=qwen3-0.6b",
+                            self.configured.model_id()
+                        )
+                    }
                 }
             };
             *guard = Some(loaded);
@@ -399,17 +438,11 @@ impl SemanticEmbedder for FastEmbedBackend {
     }
 
     fn missing_model_warning(&self) -> Option<String> {
-        if self.disabled
-            || is_embed_disabled_env()
-            || models::is_no_download_mode()
-            || self.is_locally_cached()
-            || models::is_auto_download_allowed()
-        {
-            return None;
-        }
-        Some(
-            "modo somente BM25 (modelos semânticos não baixados, ~800 MB); rode `memento models download` para ativar busca híbrida"
-                .to_owned(),
+        Self::bm25_warning_for_state(
+            models::active_no_download_var(),
+            self.disabled || is_embed_disabled_env(),
+            self.is_locally_cached(),
+            models::is_auto_download_allowed(),
         )
     }
 
@@ -433,6 +466,7 @@ impl SemanticEmbedder for FastEmbedBackend {
             .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
         let model = self.ensure_loaded(&mut guard)?;
         let mut out = match model {
+            #[cfg(feature = "onnx")]
             LoadedEmbedder::Onnx(m) => m.embed([prefixed], Some(1))?,
             LoadedEmbedder::Qwen3(m) => m
                 .embed(&[prefixed])
@@ -467,6 +501,7 @@ impl SemanticEmbedder for FastEmbedBackend {
             .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
         let model = self.ensure_loaded(&mut guard)?;
         let vecs = match model {
+            #[cfg(feature = "onnx")]
             LoadedEmbedder::Onnx(m) => {
                 let refs: Vec<&str> = inputs.iter().map(|s| s.as_str()).collect();
                 m.embed(refs, Some(inputs.len()))?
@@ -487,13 +522,14 @@ impl SemanticEmbedder for FastEmbedBackend {
         // Inline/foreground indexing must NOT wait on `priority_gate` (a search may itself
         // trigger a tiny inline refresh while holding `query_priority`), though it still
         // releases `self.model` between chunks so concurrent queries don't starve.
-        self.embed_passages_batched(passages, 12, 12, false)
+        self.embed_passages_batched(passages, 8, 12, false)
     }
 
     fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
-        // Tiny micro-batches (4 passages ~= 25-50 ms on Metal) releasing the model lock and
-        // yielding to waiting queries between EVERY batch so searches never stall!
-        self.embed_passages_batched(passages, 4, 4, true)
+        // Length-sorted micro-batches (8 padded passages ~= 40-80 ms on Metal GPU) releasing the
+        // model lock and yielding to waiting live queries between EVERY batch so searches across
+        // already-indexed repos stay well under 500 ms during initial repo indexing & refreshes!
+        self.embed_passages_batched(passages, 8, 4, true)
     }
 }
 
@@ -536,10 +572,21 @@ impl FastEmbedBackend {
                     .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
                 let model = self.ensure_loaded(&mut guard)?;
                 match model {
+                    #[cfg(feature = "onnx")]
                     LoadedEmbedder::Onnx(m) => m.embed(batch, Some(batch_size))?,
-                    LoadedEmbedder::Qwen3(m) => m
-                        .embed(&batch)
-                        .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?,
+                    LoadedEmbedder::Qwen3(m) => {
+                        // Passages are already sorted by byte length so adjacent items have nearly
+                        // identical token counts; `embed_padded` runs the entire micro-batch in ONE
+                        // GPU forward instead of splitting unique lengths into batch=1 launches
+                        // (5-10x faster indexing, ~40-80ms per micro-batch for fast query preemption).
+                        if batch.len() > 1 {
+                            m.embed_padded(&batch)
+                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?
+                        } else {
+                            m.embed(&batch)
+                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?
+                        }
+                    }
                 }
             };
             for (&orig_idx, mut v) in chunk.iter().zip(vecs.drain(..)) {
@@ -572,6 +619,11 @@ impl SemanticEmbedder for DisabledEmbedder {
 
     fn embed_passages(&self, _passages: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(Vec::new())
+    }
+
+    fn missing_model_warning(&self) -> Option<String> {
+        models::active_no_download_var()
+            .map(|var| format!("modo somente BM25 (busca semântica desativada por {var}=1)"))
     }
 }
 

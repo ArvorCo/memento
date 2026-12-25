@@ -56,6 +56,8 @@ pub struct SessionRecord {
     pub working: bool,
     #[serde(default)]
     pub is_subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -148,6 +150,21 @@ pub fn parse_claude_jsonl(
     let mut branch: Option<String> = None;
     let mut is_subagent =
         session_id.starts_with("agent-") || path.components().any(|c| c.as_os_str() == "subagents");
+    let mut parent_session_id: Option<String> = if path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        == Some("subagents")
+    {
+        path.parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != session_id)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
@@ -177,6 +194,14 @@ pub fn parse_claude_jsonl(
         {
             is_subagent = true;
         }
+        if is_subagent {
+            if let Some(parent_sid) = val.get("sessionId").and_then(Value::as_str) {
+                let trimmed = parent_sid.trim();
+                if !trimmed.is_empty() && trimmed != session_id {
+                    parent_session_id = Some(trimmed.to_owned());
+                }
+            }
+        }
         if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
             repo = infer_repo_from_path(cwd, known_repos);
         }
@@ -191,6 +216,10 @@ pub fn parse_claude_jsonl(
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
                 latest_ts = latest_ts.max(dt.timestamp());
             }
+        }
+        // Skip Claude local-command caveat / meta injection records completely.
+        if val.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
         }
 
         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -241,7 +270,8 @@ pub fn parse_claude_jsonl(
         files_touched.into_iter().take(40).collect(),
         latest_ts,
     );
-    rec.is_subagent = is_subagent;
+    rec.is_subagent = is_subagent || parent_session_id.is_some();
+    rec.parent_session_id = parent_session_id;
     Ok(Some(rec))
 }
 
@@ -346,6 +376,7 @@ pub fn parse_codex_jsonl_with_archived(
     let mut repo = "global".to_owned();
     let mut branch: Option<String> = None;
     let mut is_subagent = false;
+    let mut parent_session_id: Option<String> = None;
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
@@ -402,6 +433,30 @@ pub fn parse_codex_jsonl_with_archived(
                         .is_some_and(|o| o.contains_key("subagent"))
                 {
                     is_subagent = true;
+                }
+                let extracted_parent = payload
+                    .get("parent_thread_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        payload
+                            .get("source")
+                            .and_then(|s| s.get("subagent"))
+                            .and_then(|s| s.get("thread_spawn"))
+                            .and_then(|s| s.get("parent_thread_id"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        if is_subagent {
+                            payload.get("session_id").and_then(Value::as_str)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(pid) = extracted_parent.map(str::trim).filter(|s| !s.is_empty()) {
+                    if pid != session_id {
+                        parent_session_id = Some(pid.to_owned());
+                        is_subagent = true;
+                    }
                 }
             }
             if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
@@ -499,7 +554,8 @@ pub fn parse_codex_jsonl_with_archived(
         latest_ts,
     );
     rec.archived = archived;
-    rec.is_subagent = is_subagent;
+    rec.is_subagent = is_subagent || parent_session_id.is_some();
+    rec.parent_session_id = parent_session_id;
     Ok(Some(rec))
 }
 
@@ -589,7 +645,7 @@ pub fn parse_droid_jsonl(
     if title.is_empty() {
         title = format!("Droid session {session_id}");
     }
-    Ok(Some(finalize_record(
+    let rec = finalize_record(
         format!("droid::{session_id}"),
         session_id,
         "droid".to_owned(),
@@ -601,7 +657,330 @@ pub fn parse_droid_jsonl(
         None,
         files_touched.into_iter().take(40).collect(),
         latest_ts,
-    )))
+    );
+    Ok(Some(rec))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LegacyOpenClawSessionMeta {
+    pub session_key: String,
+    pub is_whatsapp: bool,
+    pub title: Option<String>,
+    pub is_subagent: bool,
+    pub parent_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LegacyOpenClawManifest {
+    pub by_session_id: HashMap<String, LegacyOpenClawSessionMeta>,
+    pub by_filename: HashMap<String, LegacyOpenClawSessionMeta>,
+}
+
+impl LegacyOpenClawManifest {
+    pub fn lookup(&self, path: &Path) -> Option<&LegacyOpenClawSessionMeta> {
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if let Some(m) = self.by_filename.get(fname) {
+                return Some(m);
+            }
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if let Some(m) = self.by_session_id.get(stem) {
+                return Some(m);
+            }
+        }
+        None
+    }
+}
+
+/// Load legacy OpenClaw `sessions.json` metadata (`~/.openclaw/agents/<agent>/sessions/sessions.json`)
+/// so `:whatsapp:` keys / `channel: "whatsapp"` entries are excluded and titles/parent links are kept.
+pub fn load_openclaw_legacy_manifest(sessions_dir: &Path) -> LegacyOpenClawManifest {
+    let mut manifest = LegacyOpenClawManifest::default();
+    let manifest_path = sessions_dir.join("sessions.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return manifest;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return manifest;
+    };
+
+    let mut raw_entries: Vec<(String, &Value)> = Vec::new();
+    match &root {
+        Value::Object(map) => {
+            if let Some(arr) = map.get("sessions").and_then(Value::as_array) {
+                for item in arr {
+                    let key = item
+                        .get("sessionKey")
+                        .or_else(|| item.get("key"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    raw_entries.push((key, item));
+                }
+            } else {
+                for (k, v) in map {
+                    if v.is_object() {
+                        raw_entries.push((k.clone(), v));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let key = item
+                    .get("sessionKey")
+                    .or_else(|| item.get("key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                raw_entries.push((key, item));
+            }
+        }
+        _ => {}
+    }
+
+    // First pass: map session_key -> sessionId so `parentSessionKey` / `spawnedBy` resolve to IDs.
+    let mut key_to_sid: HashMap<String, String> = HashMap::new();
+    for (skey, val) in &raw_entries {
+        if let Some(sid) = val
+            .get("sessionId")
+            .or_else(|| val.get("session_id"))
+            .or_else(|| val.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !skey.is_empty() {
+                key_to_sid.insert(skey.clone(), sid.to_owned());
+            }
+        }
+    }
+
+    for (skey, val) in raw_entries {
+        let skey_l = skey.to_ascii_lowercase();
+        let chan_fields = [
+            val.get("channel").and_then(Value::as_str),
+            val.get("lastChannel").and_then(Value::as_str),
+            val.get("origin")
+                .and_then(|o| o.get("provider"))
+                .and_then(Value::as_str),
+            val.get("origin")
+                .and_then(|o| o.get("surface"))
+                .and_then(Value::as_str),
+            val.get("deliveryContext")
+                .and_then(|o| o.get("channel"))
+                .and_then(Value::as_str),
+        ];
+        let is_whatsapp = skey_l.contains(":whatsapp:")
+            || chan_fields
+                .into_iter()
+                .flatten()
+                .any(|c| c.trim().to_ascii_lowercase().starts_with("whatsapp"));
+
+        let sid = val
+            .get("sessionId")
+            .or_else(|| val.get("session_id"))
+            .or_else(|| val.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let fname = val
+            .get("sessionFile")
+            .or_else(|| val.get("session_file"))
+            .and_then(Value::as_str)
+            .and_then(|p| Path::new(p).file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        let title = val
+            .get("displayName")
+            .or_else(|| val.get("label"))
+            .or_else(|| val.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let parent_raw = val
+            .get("parentSessionKey")
+            .or_else(|| val.get("parent_session_key"))
+            .or_else(|| val.get("spawnedBy"))
+            .or_else(|| val.get("spawned_by"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let parent_session_id = parent_raw
+            .map(|p| key_to_sid.get(p).cloned().unwrap_or_else(|| p.to_owned()))
+            .filter(|p| sid.as_deref() != Some(p.as_str()));
+        let is_subagent = skey_l.contains(":subagent:") || parent_session_id.is_some();
+
+        let meta = LegacyOpenClawSessionMeta {
+            session_key: skey,
+            is_whatsapp,
+            title,
+            is_subagent,
+            parent_session_id,
+        };
+        if let Some(id) = sid {
+            manifest.by_session_id.insert(id, meta.clone());
+        }
+        if let Some(f) = fname {
+            manifest.by_filename.insert(f, meta);
+        }
+    }
+    manifest
+}
+
+/// Parse a legacy OpenClaw `.jsonl` session file (`~/.openclaw/agents/<agent>/sessions/*.jsonl`),
+/// excluding WhatsApp sessions and tagging the record under `openclaw/<agent>` (never `droid`).
+pub fn parse_openclaw_legacy_jsonl(
+    path: &Path,
+    agent_name: &str,
+    meta_opt: Option<&LegacyOpenClawSessionMeta>,
+    known_repos: &HashMap<String, String>,
+) -> Result<Option<SessionRecord>> {
+    if agent_name.to_ascii_lowercase().starts_with("wa_") || meta_opt.is_some_and(|m| m.is_whatsapp)
+    {
+        return Ok(None);
+    }
+    let file = File::open(path)?;
+    let fmeta = file.metadata()?;
+    let reader = BufReader::with_capacity(32 * 1024, file);
+
+    let mut session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("openclaw-session")
+        .to_owned();
+    let mut repo = "vault".to_owned();
+    let mut title = meta_opt.and_then(|m| m.title.clone()).unwrap_or_default();
+    let mut is_subagent = meta_opt.is_some_and(|m| m.is_subagent);
+    let mut parent_session_id = meta_opt.and_then(|m| m.parent_session_id.clone());
+    let mut turns: Vec<String> = Vec::new();
+    let mut files_touched: BTreeSet<String> = BTreeSet::new();
+    let mut latest_ts = meta_unix_secs(&fmeta);
+    let mut total_chars = 0usize;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { continue };
+        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Defense in depth: if the JSONL itself carries a `:whatsapp:` key or `whatsapp` channel, skip it!
+        for k in ["sessionKey", "session_key", "key"] {
+            if let Some(s) = val.get(k).and_then(Value::as_str) {
+                let sl = s.to_ascii_lowercase();
+                if sl.contains(":whatsapp:") {
+                    return Ok(None);
+                }
+                if sl.contains(":subagent:") {
+                    is_subagent = true;
+                }
+            }
+        }
+        for k in ["channel", "provider", "source"] {
+            if let Some(s) = val.get(k).and_then(Value::as_str) {
+                if s.trim().to_ascii_lowercase().starts_with("whatsapp") {
+                    return Ok(None);
+                }
+            }
+        }
+        if matches!(
+            val.get("type").and_then(Value::as_str),
+            Some("session_start" | "session")
+        ) {
+            if let Some(id) = val.get("id").and_then(Value::as_str) {
+                if !id.trim().is_empty() {
+                    session_id = id.trim().to_owned();
+                }
+            }
+            if title.is_empty() {
+                if let Some(t) = val.get("title").and_then(Value::as_str) {
+                    if !t.is_empty() && t != "New Session" {
+                        title = t.to_owned();
+                    }
+                }
+            }
+            if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
+                repo = infer_repo_from_path(cwd, known_repos);
+            }
+            if parent_session_id.is_none() {
+                if let Some(p) = val
+                    .get("parentSessionId")
+                    .or_else(|| val.get("parent_session_id"))
+                    .or_else(|| val.get("spawnedBy"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != session_id)
+                {
+                    parent_session_id = Some(p.to_owned());
+                    is_subagent = true;
+                }
+            }
+            continue;
+        }
+        if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+                latest_ts = latest_ts.max(dt.timestamp());
+            }
+        }
+        let msg = val.get("message").unwrap_or(&val);
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let (text, touched) = extract_anthropic_message_content(msg);
+        if text.contains("[Subagent Context]") {
+            is_subagent = true;
+        }
+        for f in touched {
+            files_touched.insert(f);
+        }
+        let clean = clean_turn_text(&text);
+        if clean.is_empty() {
+            continue;
+        }
+        if role == "user" && title.is_empty() {
+            title = truncate_chars(&clean, 140);
+        }
+        if turns.len() < MAX_TURNS_PER_SESSION && total_chars < MAX_DISTILLED_CHARS {
+            let tag = if role == "user" { "U" } else { "A" };
+            let clipped = truncate_chars(&clean, 500);
+            total_chars += clipped.len();
+            turns.push(format!("{tag}: {clipped}"));
+            if turns.len() >= MAX_TURNS_PER_SESSION || total_chars >= MAX_DISTILLED_CHARS {
+                break;
+            }
+        }
+    }
+
+    if turns.is_empty() {
+        return Ok(None);
+    }
+    let clean_title = clean_turn_text(&title);
+    let final_title = if clean_title.is_empty() {
+        format!("OpenClaw {agent_name} session {session_id}")
+    } else {
+        clean_title
+    };
+    let mut rec = finalize_record(
+        format!("openclaw-jsonl::{agent_name}::{session_id}"),
+        session_id,
+        format!("openclaw/{agent_name}"),
+        repo,
+        truncate_chars(&final_title, 140),
+        turns,
+        path.display().to_string(),
+        None,
+        None,
+        files_touched.into_iter().take(40).collect(),
+        latest_ts,
+    );
+    rec.is_subagent = is_subagent || parent_session_id.is_some();
+    rec.parent_session_id = parent_session_id;
+    Ok(Some(rec))
 }
 
 /// Parse an OpenClaw session markdown export (`~/.openclaw/agents/<name>/qmd/sessions/*.md`).
@@ -809,7 +1188,34 @@ pub fn parse_t3_sqlite(
     }
     let thread_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_threads");
     let has_archived_at = thread_cols.iter().any(|c| c == "archived_at");
+    let has_payload_json = thread_cols.iter().any(|c| c == "payload_json");
     let has_runs = !sqlite_table_columns(db_path, "orchestration_v2_projection_runs").is_empty();
+    let subagent_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_subagents");
+    let mut subagent_parent_map: HashMap<String, String> = HashMap::new();
+    if subagent_cols.iter().any(|c| c == "child_thread_id")
+        && subagent_cols.iter().any(|c| c == "thread_id")
+    {
+        let sub_sql = "SELECT child_thread_id, thread_id FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL AND thread_id IS NOT NULL;";
+        if let Some(sub_rows) = run_sqlite_json(db_path, sub_sql)? {
+            for r in sub_rows {
+                if let (Some(child), Some(parent)) = (
+                    r.get("child_thread_id").and_then(Value::as_str),
+                    r.get("thread_id").and_then(Value::as_str),
+                ) {
+                    let c = child.trim();
+                    let p = parent.trim();
+                    if !c.is_empty() && !p.is_empty() && c != p {
+                        subagent_parent_map.insert(c.to_owned(), p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let parent_payload_expr = if has_payload_json {
+        "COALESCE(json_extract(t.payload_json, '$.parentThreadId'), json_extract(t.payload_json, '$.parent_thread_id'), '')"
+    } else {
+        "''"
+    };
     let archived_expr = if has_archived_at {
         "CASE WHEN t.archived_at IS NOT NULL THEN 1 ELSE 0 END"
     } else {
@@ -829,6 +1235,7 @@ SELECT
   COALESCE(t.updated_at, t.created_at, '') AS updated_at,
   {archived_expr} AS is_archived,
   {working_expr} AS is_working,
+  {parent_payload_expr} AS parent_thread_id,
   COALESCE(p.title, '') AS project_title,
   COALESCE(p.workspace_root, '') AS workspace_root,
   m.role,
@@ -853,6 +1260,7 @@ ORDER BY t.thread_id, m.created_at;
         updated_at: i64,
         archived: bool,
         working: bool,
+        parent_thread_id: Option<String>,
         turns: Vec<String>,
         files: BTreeSet<String>,
         chars: usize,
@@ -894,6 +1302,13 @@ ORDER BY t.thread_id, m.created_at;
             let archived = row.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
             let working =
                 !archived && row.get("is_working").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let parent_thread_id = subagent_parent_map.get(tid).cloned().or_else(|| {
+                row.get("parent_thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != tid)
+                    .map(str::to_owned)
+            });
             Acc {
                 title: row
                     .get("title")
@@ -909,6 +1324,7 @@ ORDER BY t.thread_id, m.created_at;
                 updated_at: ts,
                 archived,
                 working,
+                parent_thread_id,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
                 chars: 0,
@@ -937,8 +1353,9 @@ ORDER BY t.thread_id, m.created_at;
         } else {
             title_clean
         };
-        let is_subagent =
-            tid.starts_with("thread:delegated-task:") || tid.starts_with("thread:subagent:");
+        let is_subagent = acc.parent_thread_id.is_some()
+            || tid.starts_with("thread:delegated-task:")
+            || tid.starts_with("thread:subagent:");
         let mut rec = finalize_record(
             format!("t3::{tid}"),
             tid.clone(),
@@ -955,6 +1372,7 @@ ORDER BY t.thread_id, m.created_at;
         rec.archived = acc.archived;
         rec.working = acc.working;
         rec.is_subagent = is_subagent;
+        rec.parent_session_id = acc.parent_thread_id;
         out.push(rec);
     }
     Ok(out)
@@ -1013,6 +1431,11 @@ pub fn parse_hermes_sqlite(
     } else {
         "'hermes'"
     };
+    let parent_expr = if has("parent_session_id") {
+        "COALESCE(s.parent_session_id, '')"
+    } else {
+        "''"
+    };
     let whatsapp_filter = if has("source") {
         "AND LOWER(COALESCE(s.source, '')) NOT LIKE 'whatsapp%'"
     } else {
@@ -1024,6 +1447,7 @@ pub fn parse_hermes_sqlite(
 SELECT
   s.id AS session_id,
   {src_expr} AS src,
+  {parent_expr} AS parent_session_id,
   {title_expr} AS title,
   {repo_expr} AS repo_path,
   {branch_expr} AS branch,
@@ -1045,6 +1469,7 @@ ORDER BY s.id, m.id;
 
     struct Acc {
         src: String,
+        parent_session_id: Option<String>,
         title: String,
         repo: String,
         branch: Option<String>,
@@ -1087,12 +1512,19 @@ ORDER BY s.id, m.id;
             };
             let archived = row.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
             let is_open = row.get("is_open").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let parent_session_id = row
+                .get("parent_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != sid)
+                .map(str::to_owned);
             Acc {
                 src: row
                     .get("src")
                     .and_then(Value::as_str)
                     .unwrap_or("local")
                     .to_owned(),
+                parent_session_id,
                 title: row
                     .get("title")
                     .and_then(Value::as_str)
@@ -1140,7 +1572,8 @@ ORDER BY s.id, m.id;
             None => (format!("hermes::{sid}"), format!("hermes/{}", acc.src)),
         };
         let working = !acc.archived && acc.is_open && (now_ts - acc.updated_at).abs() <= 900;
-        let is_subagent = acc.src.to_ascii_lowercase().contains("subagent");
+        let is_subagent =
+            acc.parent_session_id.is_some() || acc.src.to_ascii_lowercase().contains("subagent");
         let mut rec = finalize_record(
             rec_id,
             sid.clone(),
@@ -1157,6 +1590,7 @@ ORDER BY s.id, m.id;
         rec.archived = acc.archived;
         rec.working = working;
         rec.is_subagent = is_subagent;
+        rec.parent_session_id = acc.parent_session_id;
         out.push(rec);
     }
     Ok(out)
@@ -1181,9 +1615,11 @@ pub fn parse_openclaw_sqlite(
         archived: bool,
         working: bool,
         is_subagent: bool,
+        parent_session_id: Option<String>,
         updated_at: i64,
     }
     let mut node_meta: HashMap<String, NodeMeta> = HashMap::new();
+    let mut key_to_sid: HashMap<String, String> = HashMap::new();
     let mut blocked_whatsapp_sids: HashSet<String> = HashSet::new();
     let node_cols = sqlite_table_columns(db_path, "session_nodes");
     if !node_cols.is_empty() {
@@ -1195,6 +1631,16 @@ pub fn parse_openclaw_sqlite(
         };
         let chan_expr = if has("channel") {
             "COALESCE(channel, '')"
+        } else {
+            "''"
+        };
+        let parent_key_expr = if has("parent_session_key") {
+            "COALESCE(parent_session_key, '')"
+        } else {
+            "''"
+        };
+        let spawned_expr = if has("spawned_by") {
+            "COALESCE(spawned_by, '')"
         } else {
             "''"
         };
@@ -1226,9 +1672,19 @@ pub fn parse_openclaw_sqlite(
             (false, false) => "0",
         };
         let sql_nodes = format!(
-            "SELECT current_session_id AS session_id, {key_expr} AS session_key, {chan_expr} AS channel, {title_expr} AS title, {proj_expr} AS project_id, {status_expr} AS status, {arch_expr} AS is_archived, {ts_expr} AS updated_at FROM session_nodes WHERE current_session_id IS NOT NULL;"
+            "SELECT current_session_id AS session_id, {key_expr} AS session_key, {chan_expr} AS channel, {parent_key_expr} AS parent_session_key, {spawned_expr} AS spawned_by, {title_expr} AS title, {proj_expr} AS project_id, {status_expr} AS status, {arch_expr} AS is_archived, {ts_expr} AS updated_at FROM session_nodes WHERE current_session_id IS NOT NULL;"
         );
         if let Some(rows) = run_sqlite_json(db_path, &sql_nodes)? {
+            for r in &rows {
+                if let (Some(k), Some(sid)) = (
+                    r.get("session_key").and_then(Value::as_str).map(str::trim),
+                    r.get("session_id").and_then(Value::as_str).map(str::trim),
+                ) {
+                    if !k.is_empty() && !sid.is_empty() {
+                        key_to_sid.insert(k.to_owned(), sid.to_owned());
+                    }
+                }
+            }
             for r in rows {
                 let Some(sid) = r.get("session_id").and_then(Value::as_str) else {
                     continue;
@@ -1264,7 +1720,25 @@ pub fn parse_openclaw_sqlite(
                         status.as_str(),
                         "running" | "working" | "active" | "in_progress" | "streaming"
                     );
-                let is_subagent = skey.contains(":subagent:");
+                let pkey = r
+                    .get("parent_session_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let spawned = r
+                    .get("spawned_by")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let parent_session_id = pkey
+                    .and_then(|pk| key_to_sid.get(pk).cloned())
+                    .or_else(|| {
+                        spawned
+                            .map(|sp| key_to_sid.get(sp).cloned().unwrap_or_else(|| sp.to_owned()))
+                    })
+                    .or_else(|| pkey.map(str::to_owned))
+                    .filter(|p| p != sid);
+                let is_subagent = skey.contains(":subagent:") || parent_session_id.is_some();
                 let raw_ts = r.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
                 let ts = if raw_ts > 10_000_000_000 {
                     raw_ts / 1000
@@ -1283,6 +1757,7 @@ pub fn parse_openclaw_sqlite(
                         archived,
                         working,
                         is_subagent,
+                        parent_session_id,
                         updated_at: ts,
                     },
                 );
@@ -1325,6 +1800,7 @@ pub fn parse_openclaw_sqlite(
         archived: bool,
         working: bool,
         is_subagent: bool,
+        parent_session_id: Option<String>,
         latest_ts: i64,
         turns: Vec<String>,
         files: BTreeSet<String>,
@@ -1339,6 +1815,7 @@ pub fn parse_openclaw_sqlite(
                 archived: m.archived,
                 working: m.working,
                 is_subagent: m.is_subagent,
+                parent_session_id: m.parent_session_id.clone(),
                 latest_ts: ts.max(m.updated_at),
                 turns: Vec::new(),
                 files: BTreeSet::new(),
@@ -1351,6 +1828,7 @@ pub fn parse_openclaw_sqlite(
                 archived: false,
                 working: false,
                 is_subagent: false,
+                parent_session_id: None,
                 latest_ts: ts,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
@@ -1613,7 +2091,8 @@ WHERE session_id IS NOT NULL;
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
-        rec.is_subagent = acc.is_subagent;
+        rec.is_subagent = acc.is_subagent || acc.parent_session_id.is_some();
+        rec.parent_session_id = acc.parent_session_id;
         out.push(rec);
     }
     Ok(out)
@@ -1917,11 +2396,15 @@ fn clean_turn_text(raw: &str) -> String {
     }
 
     let trimmed = text.trim();
+    let trimmed_lower = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.starts_with("# AGENTS.md instructions")
         || trimmed.starts_with("<local-command-")
         || trimmed.starts_with("<system-reminder>")
         || trimmed.starts_with("<t3_code_instructions>")
+        || trimmed_lower.starts_with(
+            "caveat: the messages below were generated by the user while running local",
+        )
     {
         return String::new();
     }
@@ -1992,6 +2475,7 @@ fn finalize_record(
         archived: false,
         working: false,
         is_subagent: false,
+        parent_session_id: None,
     }
 }
 

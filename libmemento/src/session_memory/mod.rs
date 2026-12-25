@@ -382,13 +382,13 @@ impl SessionStore {
             guard.meta.fingerprints.clone()
         };
 
-        // Track stale keys that should be purged (e.g. previously indexed private `wa_*` OpenClaw
-        // agents or Antigravity artifacts mistakenly indexed under `openclaw`).
+        // Track keys that should always be purged (private `wa_*` OpenClaw agents or
+        // Antigravity artifacts unless opted in). Missing-source pruning runs after discovery.
         let explicit_antigravity = cfg
             .sources
             .iter()
             .any(|s| s.eq_ignore_ascii_case("antigravity"));
-        let purge_keys: Vec<String> = prev_fp
+        let mut purge_keys: Vec<String> = prev_fp
             .keys()
             .filter(|k| {
                 is_private_openclaw_source_key(k)
@@ -396,6 +396,7 @@ impl SessionStore {
             })
             .cloned()
             .collect();
+        let mut seen_keys: HashSet<String> = HashSet::new();
 
         enum PendingJob {
             T3Sqlite {
@@ -435,6 +436,13 @@ impl SessionStore {
                 agent: String,
                 path: PathBuf,
                 stamp: String,
+            },
+            OpenClawJsonl {
+                key: String,
+                agent: String,
+                path: PathBuf,
+                stamp: String,
+                meta: Option<parsers::LegacyOpenClawSessionMeta>,
             },
             OpenClawSqlite {
                 key: String,
@@ -478,12 +486,13 @@ impl SessionStore {
                 if let Ok(m) = fs::metadata(&hermes_db) {
                     sources_scanned += 1;
                     let key = format!("hermes::{}", hermes_db.display());
+                    seen_keys.insert(key.clone());
                     let wal_path = PathBuf::from(format!("{}-wal", hermes_db.display()));
                     let wal_stamp = fs::metadata(&wal_path)
                         .ok()
                         .map(|wm| parsers::file_stamp(&wm))
                         .unwrap_or_default();
-                    let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
+                    let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -504,12 +513,13 @@ impl SessionStore {
             if let Ok(m) = fs::metadata(&t3_db) {
                 sources_scanned += 1;
                 let key = format!("t3::{}", t3_db.display());
+                seen_keys.insert(key.clone());
                 // Include WAL mtime if present so live updates are caught immediately!
                 let wal_stamp = fs::metadata(home.join(".t3/userdata/statev2.sqlite-wal"))
                     .ok()
                     .map(|wm| parsers::file_stamp(&wm))
                     .unwrap_or_default();
-                let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
+                let stamp = format!("v4|{}|{wal_stamp}", parsers::file_stamp(&m));
                 if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                     sources_unchanged += 1;
                 } else {
@@ -551,6 +561,7 @@ impl SessionStore {
                     let Ok(m) = entry.metadata() else { continue };
                     sources_scanned += 1;
                     let key = format!("aginus::{}", canon.display());
+                    seen_keys.insert(key.clone());
                     let wal_path = PathBuf::from(format!("{}-wal", canon.display()));
                     let wal_stamp = fs::metadata(&wal_path)
                         .ok()
@@ -625,6 +636,7 @@ impl SessionStore {
                     };
                     sources_scanned += 1;
                     let key = format!("entire::{}", canon.display());
+                    seen_keys.insert(key.clone());
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -668,7 +680,8 @@ impl SessionStore {
                     }
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
-                    let stamp = format!("v2|{}", parsers::file_stamp(&m));
+                    seen_keys.insert(key.clone());
+                    let stamp = format!("v3|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -714,6 +727,7 @@ impl SessionStore {
                     }
                     sources_scanned += 1;
                     let key = format!("codex::{}", p.display());
+                    seen_keys.insert(key.clone());
                     let fname_no_zst = fname.strip_suffix(".zst").unwrap_or(fname);
                     let full_str = p.to_string_lossy();
                     let full_no_zst = full_str.strip_suffix(".zst").unwrap_or(&full_str);
@@ -724,7 +738,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "v2|{}:arch={}",
+                        "v3|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
@@ -770,6 +784,7 @@ impl SessionStore {
                     }
                     sources_scanned += 1;
                     let key = format!("{tag}::{}", p.display());
+                    seen_keys.insert(key.clone());
                     let stamp = parsers::file_stamp(&m);
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
@@ -804,12 +819,13 @@ impl SessionStore {
                         if let Ok(m) = fs::metadata(&oc_db) {
                             sources_scanned += 1;
                             let key = format!("openclaw::{}", oc_db.display());
+                            seen_keys.insert(key.clone());
                             let wal_path = PathBuf::from(format!("{}-wal", oc_db.display()));
                             let wal_stamp = fs::metadata(&wal_path)
                                 .ok()
                                 .map(|wm| parsers::file_stamp(&wm))
                                 .unwrap_or_default();
-                            let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
+                            let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
                             if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                                 sources_unchanged += 1;
                             } else {
@@ -826,6 +842,11 @@ impl SessionStore {
                             if !sess_dir.is_dir() {
                                 continue;
                             }
+                            let manifest = parsers::load_openclaw_legacy_manifest(&sess_dir);
+                            let manifest_stamp = fs::metadata(sess_dir.join("sessions.json"))
+                                .ok()
+                                .map(|mm| parsers::file_stamp(&mm))
+                                .unwrap_or_default();
                             for entry in walkdir::WalkDir::new(&sess_dir)
                                 .max_depth(2)
                                 .into_iter()
@@ -843,9 +864,22 @@ impl SessionStore {
                                 if m.len() < 80 {
                                     continue;
                                 }
+                                let legacy_meta = if ext == "jsonl" {
+                                    manifest.lookup(p).cloned()
+                                } else {
+                                    None
+                                };
+                                if legacy_meta.as_ref().is_some_and(|lm| lm.is_whatsapp) {
+                                    continue;
+                                }
                                 sources_scanned += 1;
                                 let key = format!("openclaw::{}", p.display());
-                                let stamp = parsers::file_stamp(&m);
+                                seen_keys.insert(key.clone());
+                                let stamp = if ext == "jsonl" {
+                                    format!("v3|{}|{manifest_stamp}", parsers::file_stamp(&m))
+                                } else {
+                                    parsers::file_stamp(&m)
+                                };
                                 if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                                     sources_unchanged += 1;
                                 } else if ext == "md" {
@@ -856,10 +890,12 @@ impl SessionStore {
                                         stamp,
                                     });
                                 } else {
-                                    jobs.push(PendingJob::DroidJsonl {
+                                    jobs.push(PendingJob::OpenClawJsonl {
                                         key,
+                                        agent: agent_name.clone(),
                                         path: p.to_path_buf(),
                                         stamp,
+                                        meta: legacy_meta,
                                     });
                                 }
                             }
@@ -892,6 +928,7 @@ impl SessionStore {
                     }
                     sources_scanned += 1;
                     let key = format!("antigravity::{}", p.display());
+                    seen_keys.insert(key.clone());
                     let stamp = parsers::file_stamp(&m);
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
@@ -904,6 +941,17 @@ impl SessionStore {
                         });
                     }
                 }
+            }
+        }
+
+        // Item 2: Prune sessions whose source file/DB was deleted on disk, while ONLY hiding
+        // (preserving in index) sessions whose entire containing root/external mount vanished.
+        for prev_key in prev_fp.keys() {
+            if seen_keys.contains(prev_key) || purge_keys.contains(prev_key) {
+                continue;
+            }
+            if should_purge_missing_source_key(prev_key, cfg, home) {
+                purge_keys.push(prev_key.clone());
             }
         }
 
@@ -930,7 +978,7 @@ impl SessionStore {
             .map(|n| n.get().clamp(1, 6))
             .unwrap_or(2)
             .min(jobs.len().max(1));
-        let chunk_size = jobs.len().div_ceil(worker_count);
+        let chunk_size = jobs.len().div_ceil(worker_count).max(1);
 
         type ParsedJob = (String, String, Vec<SessionRecord>);
         let parsed_batches: Vec<Vec<ParsedJob>> = std::thread::scope(|scope| {
@@ -1002,6 +1050,25 @@ impl SessionStore {
                                     .flatten()
                                     .into_iter()
                                     .collect();
+                                local.push((key.clone(), stamp.clone(), recs));
+                            }
+                            PendingJob::OpenClawJsonl {
+                                key,
+                                agent,
+                                path,
+                                stamp,
+                                meta,
+                            } => {
+                                let recs = parsers::parse_openclaw_legacy_jsonl(
+                                    path,
+                                    agent,
+                                    meta.as_ref(),
+                                    repos_ref,
+                                )
+                                .ok()
+                                .flatten()
+                                .into_iter()
+                                .collect();
                                 local.push((key.clone(), stamp.clone(), recs));
                             }
                             PendingJob::OpenClawSqlite {
@@ -1270,8 +1337,33 @@ impl SessionStore {
             });
         }
         let max_raw = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
+        let total_docs = (searcher.num_docs() as f64).max(1.0);
+        let token_df = |tok: &str| -> u64 {
+            let d_t = searcher
+                .doc_freq(&Term::from_field_text(fields.title_text, tok))
+                .unwrap_or(0);
+            let d_b = searcher
+                .doc_freq(&Term::from_field_text(fields.body_text, tok))
+                .unwrap_or(0);
+            let d_f = searcher
+                .doc_freq(&Term::from_field_text(fields.files_text, tok))
+                .unwrap_or(0);
+            let d_a = searcher
+                .doc_freq(&Term::from_field_text(fields.agent_ci, tok))
+                .unwrap_or(0);
+            d_t.max(d_b).max(d_f).max(d_a)
+        };
+        let token_idfs: Vec<f64> = tokens
+            .iter()
+            .map(|tok| {
+                let df = token_df(tok);
+                ((total_docs + 1.0) / (df as f64 + 1.0)).ln() + 1.0
+            })
+            .collect();
+        let total_idf: f64 = token_idfs.iter().sum::<f64>().max(1e-6);
 
-        let mut scored: Vec<(SessionHit, usize, f64)> = Vec::new();
+        let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut scored: Vec<(SessionHit, usize, f64, f64)> = Vec::new();
         for (raw, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
@@ -1280,7 +1372,9 @@ impl SessionStore {
             let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
                 continue;
             };
-            if is_whatsapp_session_record(&rec) {
+            if is_whatsapp_session_record(&rec)
+                || !source_path_is_available(&rec.source_path, &mut source_exists_cache)
+            {
                 continue;
             }
             if after_ts.is_some_and(|a| rec.timestamp < a)
@@ -1297,18 +1391,27 @@ impl SessionStore {
                 rec.checkpoint_id.as_deref().unwrap_or(""),
                 rec.files_touched.join(" ")
             ));
-            let matched_tokens = if tokens.is_empty() {
-                0
-            } else {
-                tokens
-                    .iter()
-                    .filter(|tok| hay_folded.contains(String::as_str(tok)))
-                    .count()
-            };
-            let cov = if tokens.is_empty() {
+            let hay_words: Vec<&str> = hay_folded
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let mut matched_tokens = 0usize;
+            let mut matched_idf = 0.0f64;
+            for (idx, tok) in tokens.iter().enumerate() {
+                let hit_tok = hay_words.iter().any(|w| {
+                    *w == tok.as_str()
+                        || (tok.len() >= 5 && w.starts_with(tok.as_str()))
+                        || (w.len() >= 5 && tok.starts_with(*w))
+                });
+                if hit_tok {
+                    matched_tokens += 1;
+                    matched_idf += token_idfs[idx];
+                }
+            }
+            let idf_cov = if tokens.is_empty() {
                 1.0
             } else {
-                matched_tokens as f64 / tokens.len() as f64
+                (matched_idf / total_idf).clamp(0.0, 1.0)
             };
             let bm25 = if has_query {
                 let rel = (raw as f64 / max_raw).clamp(0.0, 1.0);
@@ -1322,14 +1425,18 @@ impl SessionStore {
             } else {
                 0.0
             };
-            let score = if !has_query {
+            let mut score = if !has_query {
                 0.5
             } else if tokens.len() >= 2 {
-                // Blend BM25 with lexical query-term coverage so single-word coincidences drop cleanly.
-                (0.50 * bm25 + 0.50 * cov + entire_bonus).clamp(0.0, 1.0)
+                // Blend BM25 with IDF-weighted query-term coverage so matching only a single
+                // common word while rarer terms are absent drops cleanly into low confidence.
+                (0.42 * bm25 + 0.58 * idf_cov + entire_bonus).clamp(0.0, 1.0)
             } else {
-                (0.75 * bm25 + 0.25 * cov + entire_bonus).clamp(0.0, 1.0)
+                (0.75 * bm25 + 0.25 * idf_cov + entire_bonus).clamp(0.0, 1.0)
             };
+            if tokens.len() >= 2 && matched_tokens <= 1 && idf_cov < 0.62 {
+                score = (score * 0.68).min(0.49);
+            }
 
             scored.push((
                 SessionHit {
@@ -1349,11 +1456,12 @@ impl SessionStore {
                     archived: rec.archived,
                     working: rec.working,
                     is_subagent: rec.is_subagent,
-                    parent_session_id: None,
+                    parent_session_id: rec.parent_session_id,
                     linked_session_ids: Vec::new(),
                     score,
                 },
                 matched_tokens,
+                idf_cov,
                 raw as f64,
             ));
         }
@@ -1369,23 +1477,28 @@ impl SessionStore {
             scored.sort_by_key(|b| std::cmp::Reverse(b.0.timestamp));
         }
 
-        // Item 6: Score cutoff + low_confidence signaling so unrelated tail hits don't pad results.
+        // Item 6 + Item 4: Score cutoff + IDF-coverage-aware `low_confidence` signaling so
+        // unrelated tail hits and single-common-word coincidences are clearly flagged.
         let mut low_confidence = used_semantic_fallback;
         let mut notice = None;
         let filtered_hits: Vec<SessionHit> = if has_query && !scored.is_empty() {
             let top_score = scored[0].0.score;
             let top_matched = scored[0].1;
+            let top_idf_cov = scored[0].2;
             let multi_term = tokens.len() >= 2;
             let min_abs = 0.50;
             let min_rel = top_score * 0.65;
 
             let strong: Vec<SessionHit> = scored
                 .iter()
-                .filter(|(hit, matched, _raw)| {
+                .filter(|(hit, matched, idf_cov, _raw)| {
                     if hit.score < min_abs || hit.score < min_rel {
                         return false;
                     }
                     if multi_term && top_matched >= 2 && *matched < 2 && hit.score < 0.72 {
+                        return false;
+                    }
+                    if multi_term && *matched < 2 && *idf_cov < 0.62 {
                         return false;
                     }
                     if tokens.len() >= 3 && *matched <= 1 && hit.score < 0.75 {
@@ -1393,10 +1506,13 @@ impl SessionStore {
                     }
                     true
                 })
-                .map(|(h, _, _)| h.clone())
+                .map(|(h, _, _, _)| h.clone())
                 .collect();
 
-            if strong.is_empty() || (multi_term && top_matched == 0 && !used_semantic_fallback) {
+            if strong.is_empty()
+                || (multi_term && top_matched == 0 && !used_semantic_fallback)
+                || (multi_term && top_matched < 2 && top_idf_cov < 0.62)
+            {
                 low_confidence = true;
                 notice = Some(
                     "baixa confiança: nenhuma correspondência forte; exibindo melhores candidatos"
@@ -1404,15 +1520,15 @@ impl SessionStore {
                 );
                 scored
                     .into_iter()
-                    .filter(|(_, matched, raw)| *matched > 0 || *raw >= 4.0)
+                    .filter(|(_, matched, _, raw)| *matched > 0 || *raw >= 4.0)
                     .take(3)
-                    .map(|(h, _, _)| h)
+                    .map(|(h, _, _, _)| h)
                     .collect()
             } else {
                 strong
             }
         } else {
-            scored.into_iter().map(|(h, _, _)| h).collect()
+            scored.into_iter().map(|(h, _, _, _)| h).collect()
         };
 
         let mut deduped = if req.agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -1493,6 +1609,7 @@ impl SessionStore {
             .recent_days
             .map(|days| chrono::Utc::now().timestamp() - (days as i64).saturating_mul(86_400));
 
+        let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
         let mut out = Vec::with_capacity(limit.min(top.len()));
         for (_ts_val, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
@@ -1502,7 +1619,9 @@ impl SessionStore {
             let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
                 continue;
             };
-            if is_whatsapp_session_record(&rec) {
+            if is_whatsapp_session_record(&rec)
+                || !source_path_is_available(&rec.source_path, &mut source_exists_cache)
+            {
                 continue;
             }
             if min_ts.is_some_and(|cut| rec.timestamp < cut) {
@@ -1528,7 +1647,7 @@ impl SessionStore {
                 archived: rec.archived,
                 working: rec.working,
                 is_subagent: rec.is_subagent,
-                parent_session_id: None,
+                parent_session_id: rec.parent_session_id,
                 linked_session_ids: Vec::new(),
                 score: 1.0,
             });
@@ -1707,9 +1826,127 @@ fn propagate_t3_state_to_filtered(
         }
         if let Some((_, t3)) = best {
             hit.working = hit.working || t3.working;
-            hit.parent_session_id = Some(t3.session_id.clone());
+            if hit.parent_session_id.is_none() {
+                hit.parent_session_id = Some(t3.session_id.clone());
+            }
         }
     }
+}
+
+/// Fast per-call cached check whether a session's backing file/DB/repo path currently exists on disk.
+fn source_path_is_available(source_path: &str, cache: &mut HashMap<String, bool>) -> bool {
+    let base = source_path.split('#').next().unwrap_or("").trim();
+    let p = Path::new(base);
+    if base.is_empty() || !p.is_absolute() {
+        return true;
+    }
+    if let Some(&exists) = cache.get(base) {
+        return exists;
+    }
+    let exists = p.exists();
+    cache.insert(base.to_owned(), exists);
+    exists
+}
+
+/// True when `path` lives under an external volume mount (`/Volumes/<vol>`, `/mnt/<vol>`,
+/// `/media/<user>/<vol>`) whose mount point itself is currently absent (unmounted external disk).
+fn is_under_unmounted_volume(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    // macOS `/Volumes/<vol>/...` -> components: ["/", "Volumes", "<vol>", ...]
+    if comps.len() >= 3 && comps[1] == "Volumes" {
+        let mount = PathBuf::from("/").join(&comps[1]).join(&comps[2]);
+        return !mount.is_dir();
+    }
+    // Linux `/mnt/<vol>/...`
+    if comps.len() >= 3 && comps[1] == "mnt" {
+        let mount = PathBuf::from("/").join(&comps[1]).join(&comps[2]);
+        return !mount.is_dir();
+    }
+    // Linux `/media/<user>/<vol>/...`
+    if comps.len() >= 4 && comps[1] == "media" {
+        let mount = PathBuf::from("/")
+            .join(&comps[1])
+            .join(&comps[2])
+            .join(&comps[3]);
+        return !mount.is_dir();
+    }
+    false
+}
+
+/// Decide whether a `prev_fp` key that was NOT discovered in the current `index_all_in_home` scan
+/// should be permanently purged from the index (deleted file/DB) vs kept & hidden (whole folder
+/// or external volume unmounted).
+fn should_purge_missing_source_key(key: &str, cfg: &SessionDiscoverConfig, home: &Path) -> bool {
+    let Some((tag, raw_path)) = key.split_once("::") else {
+        return false;
+    };
+    if !cfg.allows(tag) {
+        return false;
+    }
+    let fs_path = Path::new(raw_path);
+    // If the file still exists on disk (e.g. now skipped as legacy WhatsApp or below min size),
+    // purge its stale index entry.
+    if fs_path.exists() {
+        return true;
+    }
+    // Never permanently purge sessions stored on an unmounted external drive.
+    if is_under_unmounted_volume(fs_path) {
+        return false;
+    }
+    // Check if the missing path belonged to a configured external `vault_roots` / `project_roots`
+    // directory whose entire root folder is currently missing -> hide only, do NOT purge!
+    for root in cfg.vault_roots.iter().chain(cfg.project_roots.iter()) {
+        if fs_path.starts_with(root) {
+            return root.is_dir();
+        }
+        // Also handle canonicalized `/private/var/...` vs `/var/...` on macOS
+        if let Some(root_str) = root.to_str() {
+            let alt = if let Some(s) = root_str.strip_prefix("/private") {
+                PathBuf::from(s)
+            } else {
+                PathBuf::from(format!("/private{root_str}"))
+            };
+            if fs_path.starts_with(&alt) {
+                return root.is_dir() || alt.is_dir();
+            }
+        }
+    }
+    // If the immediate parent directory still exists, the specific file/DB was deleted -> purge.
+    if fs_path.parent().is_some_and(Path::is_dir) {
+        return true;
+    }
+    // Otherwise check whether the top-level store root for this runtime still exists:
+    // if the store root exists (e.g. `~/.claude/projects`), only a subfolder/file was removed -> purge;
+    // if the entire store root vanished (e.g. unmounted external/synced folder), keep & hide.
+    let store_roots: Vec<PathBuf> = match tag {
+        "hermes" => vec![home.join(".hermes")],
+        "t3" => vec![home.join(".t3/userdata"), home.join(".t3")],
+        "aginus" => vec![home.join("Aginus"), home.join(".agnus/bots")],
+        "claude" => vec![
+            home.join(".claude/projects"),
+            home.join("Library/Application Support/Claude/claude-code-sessions"),
+            home.join("Library/Application Support/Claude/local-agent-mode-sessions"),
+        ],
+        "codex" => vec![
+            home.join(".codex/sessions"),
+            home.join(".codex/archived_sessions"),
+        ],
+        "droid" => vec![home.join(".factory/sessions")],
+        "pi" => vec![home.join(".pi/agent/sessions")],
+        "openclaw" => vec![home.join(".openclaw/agents")],
+        "antigravity" => vec![home.join(".gemini/antigravity/brain")],
+        _ => Vec::new(),
+    };
+    for sr in &store_roots {
+        if fs_path.starts_with(sr) {
+            return sr.is_dir();
+        }
+    }
+    // Unknown root: only purge if an ancestor directory right above parent exists (`home` itself).
+    fs_path.starts_with(home) && home.is_dir()
 }
 
 fn is_private_openclaw_source_key(key: &str) -> bool {
@@ -2078,6 +2315,7 @@ mod tests {
                 archived: false,
                 working: false,
                 is_subagent: false,
+                parent_session_id: None,
             };
             let r2 = SessionRecord {
                 id: "entire::PNAD::abc123".to_owned(),
@@ -2099,6 +2337,7 @@ mod tests {
                 archived: false,
                 working: false,
                 is_subagent: false,
+                parent_session_id: None,
             };
             writer.add_document(session_to_doc(&r1, "t3::db", f))?;
             writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
@@ -2475,7 +2714,7 @@ mod tests {
                 title: title.to_owned(),
                 summary: body.to_owned(),
                 transcript: body.to_owned(),
-                source_path: format!("/tmp/{id}.jsonl"),
+                source_path: dir.path().display().to_string(),
                 checkpoint_id: None,
                 branch: None,
                 files_touched: Vec::new(),
@@ -2486,6 +2725,7 @@ mod tests {
                 archived: false,
                 working: false,
                 is_subagent: false,
+                parent_session_id: None,
             };
             writer.add_document(session_to_doc(
                 &make_rec(
@@ -2674,6 +2914,455 @@ mod tests {
                 res
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_047_item2_deleted_sources_pruned_and_unmounted_folder_hidden_until_back() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let external_parent = tempdir()?;
+        let ext_vault = external_parent.path().join("ext_drive");
+        let ext_bot = ext_vault.join("mybot");
+        fs::create_dir_all(&ext_bot)?;
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let claude_proj = fake_home.path().join(".claude/projects/-Users-dev-aginus");
+        fs::create_dir_all(&claude_proj)?;
+        let keep_file = claude_proj.join("sess-keep.jsonl");
+        let del_file = claude_proj.join("sess-deleted.jsonl");
+        fs::write(
+            &keep_file,
+            r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:00Z","message":{"role":"user","content":"Keep this active session in the index permanently"}}
+{"type":"assistant","timestamp":"2026-12-24T10:00:10Z","message":{"role":"assistant","content":"Done keeping active session with enough content bytes."}}
+"#,
+        )?;
+        fs::write(
+            &del_file,
+            r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:05:00Z","message":{"role":"user","content":"Ephemeral session ghosttoken42 that will be deleted from disk"}}
+{"type":"assistant","timestamp":"2026-12-24T10:05:10Z","message":{"role":"assistant","content":"Done with ephemeral ghosttoken42 content bytes."}}
+"#,
+        )?;
+
+        // External-folder Aginus bot SQLite (simulating a mounted external volume / vault root)
+        let ext_db = ext_bot.join("sessions.sqlite");
+        let init_ext = format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, bot_id TEXT, title TEXT, summary TEXT, status TEXT, created_at INTEGER, updated_at INTEGER);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, created_at INTEGER);
+             INSERT INTO sessions VALUES ('ext-1', 'mybot', 'External drive session', 'externaldrivealpha work', 'done', {now_ts}, {now_ts});
+             INSERT INTO messages (session_id, role, content, created_at) VALUES ('ext-1', 'user', 'Work stored on externaldrivealpha mount', {now_ts});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&ext_db.display().to_string(), &init_ext])
+            .status()?
+            .success());
+
+        let cfg = SessionDiscoverConfig {
+            vault_roots: vec![ext_vault.clone()],
+            ..Default::default()
+        };
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let st1 = store.index_all_in_home(&cfg, fake_home.path())?;
+        assert_eq!(st1.total_sessions, 3);
+
+        // 1) Delete `del_file` while its parent dir still exists -> MUST be pruned from index!
+        fs::remove_file(&del_file)?;
+        let st2 = store.index_all_in_home(&cfg, fake_home.path())?;
+        assert_eq!(
+            st2.total_sessions, 2,
+            "Item 2: deleted file must be pruned from total_sessions, got {:?}",
+            st2
+        );
+        let listed2 = store.list_recent(&SessionListRequest {
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            !listed2.iter().any(|s| s.session_id == "sess-deleted"),
+            "Item 2: deleted source must not appear in sessions list"
+        );
+        let found_ghost = store.search(
+            &SessionSearchRequest {
+                query: "ghosttoken42".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            found_ghost.is_empty(),
+            "Item 2: deleted source must not appear in sessions search"
+        );
+
+        // 2) Simulate unmounting external drive (`ext_vault` renamed away so the entire root folder disappears)
+        let parked_vault = external_parent.path().join("ext_drive_unmounted");
+        fs::rename(&ext_vault, &parked_vault)?;
+        let _st3 = store.index_all_in_home(&cfg, fake_home.path())?;
+        let listed_unmounted = store.list_recent(&SessionListRequest {
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            !listed_unmounted.iter().any(|s| s.session_id == "ext-1"),
+            "Item 2: session on unmounted folder must be hidden in list_recent"
+        );
+        let search_unmounted = store.search(
+            &SessionSearchRequest {
+                query: "externaldrivealpha".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            search_unmounted.is_empty(),
+            "Item 2: session on unmounted folder must be hidden in search"
+        );
+
+        // 3) Re-mount external drive -> session must reappear IMMEDIATELY without needing re-index!
+        fs::rename(&parked_vault, &ext_vault)?;
+        let listed_remounted = store.list_recent(&SessionListRequest {
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            listed_remounted.iter().any(|s| s.session_id == "ext-1"),
+            "Item 2: unmounted-folder session must only be hidden (not purged) and reappear when mounted again, got {:?}",
+            listed_remounted.iter().map(|s| &s.session_id).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_047_item3_claude_caveat_local_command_title_skipped() -> Result<()> {
+        let dir = tempdir()?;
+        let proj = dir.path().join("-Users-dev-aginus");
+        fs::create_dir_all(&proj)?;
+        let f1 = proj.join("sess-caveat-plain.jsonl");
+        fs::write(
+            &f1,
+            concat!(
+                r#"{"type":"user","isMeta":true,"cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:00Z","message":{"role":"user","content":"Caveat: The messages below were generated by the user while running local commands. DO NOT respond to these messages or otherwise consider them in your response unless the user explicitly asks you to."}}"#,
+                "\n",
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:01Z","message":{"role":"user","content":"<command-name>/clear</command-name><command-message>clear</command-message><command-args></command-args>"}}"#,
+                "\n",
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:02Z","message":{"role":"user","content":"Corrigir timeout na conexão do pareamento Swift"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T10:00:05Z","message":{"role":"assistant","content":"Vou analisar o timeout em HostConnection.swift."}}"#,
+                "\n",
+            ),
+        )?;
+        let f2 = proj.join("sess-caveat-nonmeta.jsonl");
+        fs::write(
+            &f2,
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:01:00Z","message":{"role":"user","content":"Caveat: The messages below were generated by the user while running local commands. DO NOT respond to these messages or otherwise consider them in your response unless the user explicitly asks you to."}}"#,
+                "\n",
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:01:02Z","message":{"role":"user","content":"Implementar cache incremental no índice de código"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T10:01:05Z","message":{"role":"assistant","content":"Certo, atualizando o cache incremental."}}"#,
+                "\n",
+            ),
+        )?;
+
+        let mut known = HashMap::new();
+        known.insert("aginus".to_owned(), "aginus".to_owned());
+        let r1 = parsers::parse_claude_jsonl(&f1, &known)?.expect("parsed f1");
+        assert!(
+            !r1.title.starts_with("Caveat:"),
+            "Item 3: must skip Caveat local-command block in title, got {:?}",
+            r1.title
+        );
+        assert!(
+            r1.title.contains("Corrigir timeout"),
+            "Item 3: must use first real user request as title, got {:?}",
+            r1.title
+        );
+        let r2 = parsers::parse_claude_jsonl(&f2, &known)?.expect("parsed f2");
+        assert!(
+            !r2.title.starts_with("Caveat:"),
+            "Item 3: must skip plain-text Caveat block even without isMeta, got {:?}",
+            r2.title
+        );
+        assert!(
+            r2.title.contains("Implementar cache incremental"),
+            "Item 3: must use first real user request as title, got {:?}",
+            r2.title
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_047_item4_single_common_word_overlap_sets_low_confidence() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let proj = fake_home.path().join(".claude/projects/-Users-dev-memento");
+        fs::create_dir_all(&proj)?;
+
+        // Several unrelated sessions mentioning the common word "máquina" (never "aprendizado")
+        for i in 1..=6 {
+            let p = proj.join(format!("sess-mac-{i}.jsonl"));
+            let body = if i <= 2 {
+                format!(
+                    r#"{{"type":"user","cwd":"/tmp/memento","timestamp":"2026-12-24T10:0{i}:00Z","message":{{"role":"user","content":"Instalar o binário na máquina nova e reiniciar a máquina {i}"}}}}
+{{"type":"assistant","timestamp":"2026-12-24T10:0{i}:10Z","message":{{"role":"assistant","content":"Instalado na máquina {i} com sucesso, serviço ativo na máquina."}}}}
+"#
+                )
+            } else {
+                format!(
+                    r#"{{"type":"user","cwd":"/tmp/memento","timestamp":"2026-12-24T10:0{i}:00Z","message":{{"role":"user","content":"Ajustar rotina de backup {i} para o disco local da máquina"}}}}
+{{"type":"assistant","timestamp":"2026-12-24T10:0{i}:10Z","message":{{"role":"assistant","content":"Backup {i} validado sem erros no daemon."}}}}
+"#
+                )
+            };
+            fs::write(&p, body)?;
+        }
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        let out = store.search_rich(
+            &SessionSearchRequest {
+                query: "aprendizado de máquina".to_owned(),
+                limit: 8,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            out.low_confidence,
+            "Item 4: query matching only a single common word ('máquina') with 'aprendizado' absent MUST set low_confidence=true, got hits={:?}",
+            out.hits.iter().map(|h| (&h.title, h.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            out.notice.is_some(),
+            "Item 4: low_confidence search must include a notice"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_047_item7_parent_session_id_populated_across_subagents() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let now_ts = chrono::Utc::now().timestamp();
+        let now_ms = now_ts * 1000;
+
+        // 1) Claude subagent under `<parent_uuid>/subagents/agent-abc123.jsonl`
+        let claude_sub_dir = fake_home.path().join(
+            ".claude/projects/-Users-dev-aginus/8ef237c2-a151-49f2-b6c9-5e8a0b34232e/subagents",
+        );
+        fs::create_dir_all(&claude_sub_dir)?;
+        fs::write(
+            claude_sub_dir.join("agent-abc123.jsonl"),
+            r#"{"type":"user","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","cwd":"/tmp/aginus","timestamp":"2026-12-24T12:00:00Z","message":{"role":"user","content":"Audit Swift concurrency safety in HostConnection.swift"}}
+{"type":"assistant","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","timestamp":"2026-12-24T12:00:10Z","message":{"role":"assistant","content":"Completed audit of actor isolation in HostConnection.swift."}}
+"#,
+        )?;
+
+        // 2) Codex subagent with `parent_thread_id` in `session_meta.payload`
+        let codex_dir = fake_home.path().join(".codex/sessions/2026/12/24");
+        fs::create_dir_all(&codex_dir)?;
+        fs::write(
+            codex_dir
+                .join("rollout-2026-12-24T12-00-00-01a293cb-6632-7283-b2d9-1e17d58b31ba.jsonl"),
+            r#"{"type":"session_meta","payload":{"id":"01a293cb-6632-7283-b2d9-1e17d58b31ba","parent_thread_id":"01a29316-2671-7b50-bb80-617303b21cd5","cwd":"/tmp/aginus","source":{"subagent":{"thread_spawn":{"parent_thread_id":"01a29316-2671-7b50-bb80-617303b21cd5"}}}}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Inspect Codex subagent parent propagation"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"Checked subagent parent linkage."}}
+"#,
+        )?;
+
+        // 3) T3 Code subagent linked via `orchestration_v2_projection_subagents`
+        let t3_dir = fake_home.path().join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let init_t3 = r#"
+            CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT);
+            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT);
+            CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, search_text TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT, thread_id TEXT, child_thread_id TEXT, status TEXT);
+            INSERT INTO projection_projects VALUES ('p1', 'aginus', '/tmp/aginus');
+            INSERT INTO orchestration_v2_projection_threads VALUES ('t3-parent-1', 'p1', 'Main thread', 'claudeAgent', '2026-12-24T12:00:00Z', '2026-12-24T12:00:00Z', NULL, NULL);
+            INSERT INTO orchestration_v2_projection_messages VALUES ('t3-parent-1', 'user', 0, '2026-12-24T12:00:00Z', 'Coordinate security audit', NULL);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('thread:subagent:child99', 'p1', 'Security audit child', 'claudeAgent', '2026-12-24T12:01:00Z', '2026-12-24T12:01:00Z', NULL, NULL);
+            INSERT INTO orchestration_v2_projection_messages VALUES ('thread:subagent:child99', 'user', 0, '2026-12-24T12:01:00Z', 'Run security audit on aginus', NULL);
+            INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-1', 't3-parent-1', 'thread:subagent:child99', 'completed');
+        "#;
+        assert!(std::process::Command::new("sqlite3")
+            .args([&t3_db.display().to_string(), init_t3])
+            .status()?
+            .success());
+
+        // 4) Hermes subagent with `parent_session_id`
+        let hermes_dir = fake_home.path().join(".hermes");
+        fs::create_dir_all(&hermes_dir)?;
+        let hermes_db = hermes_dir.join("state.db");
+        let init_hermes = format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, parent_session_id TEXT, cwd TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('h-sub-1', 'subagent', 'Hermes child task', 'h-parent-0', '/tmp/aginus', {now_ts}, {now_ts}, {now_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-sub-1', 'user', 'Run hermes child analysis', {now_ts});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&hermes_db.display().to_string(), &init_hermes])
+            .status()?
+            .success());
+
+        // 5) OpenClaw SQLite subagent with `parent_session_key`
+        let oc_dir = fake_home.path().join(".openclaw/agents/main/agent");
+        fs::create_dir_all(&oc_dir)?;
+        let oc_db = oc_dir.join("openclaw-agent.sqlite");
+        let init_oc = format!(
+            "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, parent_session_key TEXT, spawned_by TEXT, display_name TEXT, label TEXT, project_id TEXT, status TEXT, archived_at INTEGER, updated_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE session_transcript_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 REAL);
+             INSERT INTO session_nodes VALUES ('agent:main:web', 'oc-parent-1', NULL, NULL, 'Parent web', NULL, 'aginus', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_transcript_fts_content VALUES (1, 'Parent orchestrator task', 'oc-parent-1', 'm1', 'user', {now_ms});
+             INSERT INTO session_nodes VALUES ('agent:main:subagent:child1', 'oc-sub-1', 'agent:main:web', 'oc-parent-1', 'Child worker', NULL, 'aginus', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_transcript_fts_content VALUES (2, 'Child subagent worker task', 'oc-sub-1', 'm2', 'user', {now_ms});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&oc_db.display().to_string(), &init_oc])
+            .status()?
+            .success());
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        let list = store.list_recent(&SessionListRequest {
+            limit: 50,
+            ..Default::default()
+        })?;
+        let find = |sid: &str| {
+            list.iter()
+                .find(|s| s.session_id == sid)
+                .unwrap_or_else(|| panic!("missing session {sid} in {list:?}"))
+        };
+
+        let claude_sub = find("agent-abc123");
+        assert!(claude_sub.is_subagent);
+        assert_eq!(
+            claude_sub.parent_session_id.as_deref(),
+            Some("8ef237c2-a151-49f2-b6c9-5e8a0b34232e"),
+            "Item 7: Claude subagent must populate parent_session_id"
+        );
+
+        let codex_sub = find("01a293cb-6632-7283-b2d9-1e17d58b31ba");
+        assert!(codex_sub.is_subagent);
+        assert_eq!(
+            codex_sub.parent_session_id.as_deref(),
+            Some("01a29316-2671-7b50-bb80-617303b21cd5"),
+            "Item 7: Codex subagent must populate parent_session_id"
+        );
+
+        let t3_sub = find("thread:subagent:child99");
+        assert!(t3_sub.is_subagent);
+        assert_eq!(
+            t3_sub.parent_session_id.as_deref(),
+            Some("t3-parent-1"),
+            "Item 7: T3 subagent must populate parent_session_id"
+        );
+
+        let hermes_sub = find("h-sub-1");
+        assert!(hermes_sub.is_subagent);
+        assert_eq!(
+            hermes_sub.parent_session_id.as_deref(),
+            Some("h-parent-0"),
+            "Item 7: Hermes subagent must populate parent_session_id"
+        );
+
+        let oc_sub = find("oc-sub-1");
+        assert!(oc_sub.is_subagent);
+        assert_eq!(
+            oc_sub.parent_session_id.as_deref(),
+            Some("oc-parent-1"),
+            "Item 7: OpenClaw subagent must populate parent_session_id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_047_item8_legacy_openclaw_jsonl_filters_whatsapp_and_keeps_openclaw_agent() -> Result<()>
+    {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let sess_dir = fake_home.path().join(".openclaw/agents/main/sessions");
+        fs::create_dir_all(&sess_dir)?;
+
+        let wa_jsonl = sess_dir.join("wa-legacy-01.jsonl");
+        let ok_jsonl = sess_dir.join("web-legacy-02.jsonl");
+        fs::write(
+            &wa_jsonl,
+            concat!(
+                r#"{"type":"session_start","id":"wa-legacy-01","timestamp":"2026-12-24T11:00:00Z"}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-12-24T11:00:05Z","message":{"role":"user","content":"legacywasecret999 private message from whatsapp"}}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-12-24T11:00:10Z","message":{"role":"assistant","content":"Private reply on whatsapp."}}"#,
+                "\n",
+            ),
+        )?;
+        fs::write(
+            &ok_jsonl,
+            concat!(
+                r#"{"type":"session_start","id":"web-legacy-02","timestamp":"2026-12-24T11:05:00Z"}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-12-24T11:05:05Z","message":{"role":"user","content":"Check legacy OpenClaw webchat deployment"}}"#,
+                "\n",
+                r#"{"type":"message","timestamp":"2026-12-24T11:05:10Z","message":{"role":"assistant","content":"Legacy OpenClaw webchat deployment looks healthy."}}"#,
+                "\n",
+            ),
+        )?;
+        fs::write(
+            sess_dir.join("sessions.json"),
+            format!(
+                r#"{{
+                  "agent:main:whatsapp:direct:+5511988887777": {{
+                    "sessionId": "wa-legacy-01",
+                    "sessionFile": "{}",
+                    "channel": "whatsapp",
+                    "displayName": "Private WhatsApp Legacy"
+                  }},
+                  "agent:main:webchat:ops": {{
+                    "sessionId": "web-legacy-02",
+                    "sessionFile": "{}",
+                    "channel": "webchat",
+                    "displayName": "OpenClaw Ops Legacy"
+                  }}
+                }}"#,
+                wa_jsonl.display(),
+                ok_jsonl.display()
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let stats = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        assert_eq!(
+            stats.total_sessions, 1,
+            "Item 8: legacy OpenClaw :whatsapp: session must NOT be indexed, got {:?}",
+            stats
+        );
+        let list = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, "web-legacy-02");
+        assert_eq!(
+            list[0].agent, "openclaw/main",
+            "Item 8: legacy OpenClaw jsonl must have agent 'openclaw/main', NOT 'droid', got {:?}",
+            list[0].agent
+        );
+        let wa_search = store.search(
+            &SessionSearchRequest {
+                query: "legacywasecret999".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            wa_search.is_empty(),
+            "Item 8: legacy OpenClaw :whatsapp: must never appear in search"
+        );
         Ok(())
     }
 }

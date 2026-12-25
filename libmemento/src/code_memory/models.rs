@@ -147,13 +147,15 @@ const QWEN3_RERANKER_FILES: &[ModelFileSpec] = &[
 
 /// Return the canonical catalog of local models managed by Memento.
 pub fn model_catalog() -> Vec<ModelSpec> {
-    let metal_default = cfg!(feature = "metal");
+    let qwen_default = cfg!(any(feature = "metal", not(feature = "onnx")));
+    let onnx_enabled = cfg!(feature = "onnx");
     vec![
         ModelSpec {
             id: "qwen3-embedding",
             role: "embedder",
-            description: "Qwen3-Embedding-0.6B (Q8_0, 512-dim, code + 100+ languages, Metal GPU)",
-            default_for_platform: metal_default,
+            description:
+                "Qwen3-Embedding-0.6B (Q8_0, 512-dim, code + 100+ languages, Metal GPU/CPU)",
+            default_for_platform: qwen_default,
             estimated_bytes: QWEN3_EMBED_FILES.iter().map(|f| f.estimated_bytes).sum(),
             files: QWEN3_EMBED_FILES,
         },
@@ -161,7 +163,7 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             id: "multilingual-e5-base",
             role: "embedder",
             description: "Multilingual E5-base (ONNX CPU, 100 languages)",
-            default_for_platform: !metal_default,
+            default_for_platform: !qwen_default,
             estimated_bytes: E5_BASE_FILES.iter().map(|f| f.estimated_bytes).sum(),
             files: E5_BASE_FILES,
         },
@@ -169,7 +171,7 @@ pub fn model_catalog() -> Vec<ModelSpec> {
             id: "translator-romance",
             role: "translator",
             description: "MarianMT Romance->English INT8 local query translator (PT/ES/FR/IT)",
-            default_for_platform: true,
+            default_for_platform: onnx_enabled,
             estimated_bytes: TRANSLATOR_ROMANCE_FILES
                 .iter()
                 .map(|f| f.estimated_bytes)
@@ -206,8 +208,8 @@ pub fn cache_dir_for_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("fastembed")
 }
 
-/// True when the user explicitly forced BM25-only / offline / no-download mode via env var.
-pub fn is_no_download_mode() -> bool {
+/// Return the first active env var forcing no-download / BM25-only / offline mode, if any.
+pub fn active_no_download_var() -> Option<&'static str> {
     for var in [
         "MEMENTO_NO_DOWNLOAD",
         "MEMENTO_BM25_ONLY",
@@ -221,10 +223,15 @@ pub fn is_no_download_mode() -> bool {
                 .as_str(),
             "1" | "true" | "yes"
         ) {
-            return true;
+            return Some(var);
         }
     }
-    false
+    None
+}
+
+/// True when the user explicitly forced BM25-only / offline / no-download mode via env var.
+pub fn is_no_download_mode() -> bool {
+    active_no_download_var().is_some()
 }
 
 /// True ONLY when automatic silent model downloads have been explicitly enabled via env var
@@ -445,11 +452,61 @@ pub struct DownloadSummary {
     pub dry_run: bool,
 }
 
+/// Build a pure-offline `DownloadEvent::Plan` (ZERO network I/O) for previewing or consent gating.
+pub fn plan_models_download(
+    cache_dir: &Path,
+    selector: &str,
+    dry_run: bool,
+) -> Result<DownloadEvent> {
+    let specs = select_models(selector)?;
+    let mut estimated_bytes = 0u64;
+    let mut remaining_estimated_bytes = 0u64;
+    let mut cached_files = 0usize;
+    let mut total_files = 0usize;
+
+    for spec in &specs {
+        for f in spec.files {
+            total_files += 1;
+            estimated_bytes += f.estimated_bytes;
+            if cached_hf_file(cache_dir, f.repo_id, f.filename).is_some() {
+                cached_files += 1;
+            } else {
+                remaining_estimated_bytes += f.estimated_bytes;
+            }
+        }
+    }
+
+    Ok(DownloadEvent::Plan {
+        cache_dir: cache_dir.display().to_string(),
+        models: specs.iter().map(|s| s.id.to_owned()).collect(),
+        total_files,
+        cached_files,
+        estimated_bytes,
+        remaining_estimated_bytes,
+        dry_run,
+    })
+}
+
 /// Download selected models with real-time byte-level progress events (or preview plan when `dry_run=true`).
 pub fn download_models_with_progress<F>(
     cache_dir: &Path,
     selector: &str,
     dry_run: bool,
+    on_event: F,
+) -> Result<DownloadSummary>
+where
+    F: FnMut(DownloadEvent),
+{
+    download_models_with_progress_opts(cache_dir, selector, dry_run, true, on_event)
+}
+
+/// Same as `download_models_with_progress`, allowing callers that already emitted `Plan` (e.g.
+/// interactive confirmation prompt) to suppress a duplicate `Plan` event.
+pub fn download_models_with_progress_opts<F>(
+    cache_dir: &Path,
+    selector: &str,
+    dry_run: bool,
+    emit_plan: bool,
     mut on_event: F,
 ) -> Result<DownloadSummary>
 where
@@ -477,15 +534,17 @@ where
 
     let model_ids: Vec<String> = specs.iter().map(|s| s.id.to_owned()).collect();
     let total_files = flat_files.len();
-    on_event(DownloadEvent::Plan {
-        cache_dir: cache_dir.display().to_string(),
-        models: model_ids.clone(),
-        total_files,
-        cached_files,
-        estimated_bytes,
-        remaining_estimated_bytes,
-        dry_run,
-    });
+    if emit_plan {
+        on_event(DownloadEvent::Plan {
+            cache_dir: cache_dir.display().to_string(),
+            models: model_ids.clone(),
+            total_files,
+            cached_files,
+            estimated_bytes,
+            remaining_estimated_bytes,
+            dry_run,
+        });
+    }
 
     if dry_run {
         return Ok(DownloadSummary {

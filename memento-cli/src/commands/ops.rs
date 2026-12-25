@@ -174,12 +174,15 @@ pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
         ModelsSubcommand::Download {
             model,
             dry_run,
-            yes: _yes,
+            yes,
             json: as_json,
         } => {
-            use libmemento::code_memory::models::{download_models_with_progress, DownloadEvent};
-            use std::io::Write;
-            let _summary = download_models_with_progress(&cache_dir, &model, dry_run, |ev| {
+            use libmemento::code_memory::models::{
+                download_models_with_progress_opts, plan_models_download, DownloadEvent,
+            };
+            use std::io::{IsTerminal, Write};
+
+            let render_event = |ev: DownloadEvent| {
                 if as_json {
                     if let Ok(line) = serde_json::to_string(&ev) {
                         println!("{line}");
@@ -196,13 +199,13 @@ pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
                             ..
                         } => {
                             println!(
-                                    "{} models: {} ({} files, {} already cached, ~{:.1} MB to download)",
-                                    if dry_run { "Dry-run" } else { "Downloading" },
-                                    models.join(", "),
-                                    total_files,
-                                    cached_files,
-                                    remaining_estimated_bytes as f64 / 1_048_576.0
-                                );
+                                "{} models: {} ({} files, {} already cached, ~{:.1} MB to download)",
+                                if dry_run { "Dry-run" } else { "Downloading" },
+                                models.join(", "),
+                                total_files,
+                                cached_files,
+                                remaining_estimated_bytes as f64 / 1_048_576.0
+                            );
                         }
                         DownloadEvent::FileStart {
                             model,
@@ -262,7 +265,49 @@ pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
                         }
                     }
                 }
-            })?;
+            };
+
+            let mut emit_plan = true;
+            if !dry_run && !yes {
+                let plan = plan_models_download(&cache_dir, &model, false)?;
+                let remaining_bytes = match &plan {
+                    DownloadEvent::Plan {
+                        remaining_estimated_bytes,
+                        ..
+                    } => *remaining_estimated_bytes,
+                    _ => 0,
+                };
+                render_event(plan);
+                emit_plan = false;
+                if !std::io::stdin().is_terminal() {
+                    bail!(
+                        "user consent required to download ~{:.1} MB of local models; re-run with --yes to confirm (or --dry-run to preview)",
+                        remaining_bytes as f64 / 1_048_576.0
+                    );
+                }
+                if remaining_bytes > 0 {
+                    eprint!(
+                        "Download ~{:.1} MB of local models into {}? [y/N] ",
+                        remaining_bytes as f64 / 1_048_576.0,
+                        cache_dir.display()
+                    );
+                    let _ = std::io::stderr().flush();
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    let norm = answer.trim().to_ascii_lowercase();
+                    if !matches!(norm.as_str(), "y" | "yes" | "s" | "sim") {
+                        bail!("download cancelled by user");
+                    }
+                }
+            }
+
+            let _summary = download_models_with_progress_opts(
+                &cache_dir,
+                &model,
+                dry_run,
+                emit_plan,
+                render_event,
+            )?;
             Ok(())
         }
     }
@@ -509,12 +554,14 @@ fn resolve_cli_session_and_client() -> (String, String) {
 
 pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
     let (session_id, client) = resolve_cli_session_and_client();
+    let bm25_only = libmemento::code_memory::models::is_no_download_mode();
     let payload = json!({
         "task": args.task,
         "repo": args.repo,
         "token_budget": args.budget,
         "include_code": !args.no_code,
         "include_vault": !args.no_vault,
+        "bm25_only": bm25_only,
         "verbose": args.verbose,
         "session_id": session_id,
         "client": client,
@@ -932,13 +979,15 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             json: as_json,
         } => {
             let (session_id, client) = resolve_cli_session_and_client();
+            let effective_bm25_only =
+                bm25_only || libmemento::code_memory::models::is_no_download_mode();
             let payload = json!({
                 "query": query,
                 "repo": repo,
                 "kind": kind,
                 "include_tests": include_tests,
                 "limit": limit,
-                "bm25_only": bm25_only,
+                "bm25_only": effective_bm25_only,
                 "vectors_only": vectors_only,
                 "no_translate": no_translate,
                 "no_rerank": no_rerank,

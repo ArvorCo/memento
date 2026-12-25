@@ -14,8 +14,8 @@ Release automation builds these targets:
 | --- | --- | --- |
 | macOS | Apple Silicon | `aarch64-apple-darwin` |
 | macOS | Intel | `x86_64-apple-darwin` |
-| Linux | arm64 | `aarch64-unknown-linux-musl` |
-| Linux | x86_64 | `x86_64-unknown-linux-musl` |
+| Linux | arm64 | `aarch64-unknown-linux-gnu` |
+| Linux | x86_64 | `x86_64-unknown-linux-gnu` |
 | Windows | arm64 | `aarch64-pc-windows-msvc` |
 | Windows | x86_64 | `x86_64-pc-windows-msvc` |
 
@@ -23,10 +23,9 @@ Windows uses native `.exe` binaries and a private local named pipe. Unix uses a
 local Unix socket. Both transports expose the same daemon API without requiring
 a public TCP listener.
 
-Linux release binaries use self-contained static-PIE MUSL targets rather than
-inheriting the GitHub runner's glibc version. The verified archive installer works
-on a wider range of distributions without requiring Homebrew or a matching
-Ubuntu release.
+Linux release binaries target `glibc` (`*-unknown-linux-gnu`) to support native
+ONNX Runtime and local multilingual embeddings alongside Tantivy full-text
+retrieval.
 
 ## What gets installed
 

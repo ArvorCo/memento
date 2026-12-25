@@ -19,10 +19,10 @@ class Memento < Formula
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/ArvorCo/memento/releases/download/v@VERSION@/memento-v@VERSION@-aarch64-unknown-linux-musl.tar.gz"
+      url "https://github.com/ArvorCo/memento/releases/download/v@VERSION@/memento-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "@SHA_LINUX_ARM64@"
     else
-      url "https://github.com/ArvorCo/memento/releases/download/v@VERSION@/memento-v@VERSION@-x86_64-unknown-linux-musl.tar.gz"
+      url "https://github.com/ArvorCo/memento/releases/download/v@VERSION@/memento-v@VERSION@-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "@SHA_LINUX_X86_64@"
     end
   end

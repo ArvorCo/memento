@@ -15,26 +15,41 @@
 //! - `MEMENTO_TRANSLATE_DISABLE=1`: disable local query translation
 //! - `MEMENTO_TRANSLATE_MODEL`: override HF repo (default: `Xenova/opus-mt-mul-en`)
 
+#[cfg(feature = "onnx")]
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(feature = "onnx")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Context, Result};
+#[cfg(feature = "onnx")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(feature = "onnx")]
 use hf_hub::api::sync::ApiBuilder;
+#[cfg(feature = "onnx")]
 use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
+#[cfg(feature = "onnx")]
 use ort::session::{Session, SessionInputValue};
+#[cfg(feature = "onnx")]
 use ort::value::Value;
+#[cfg(feature = "onnx")]
 use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 use whatlang::Lang;
 
-use super::embedder::{resolve_model_cache_dir, shared_ort_environment};
+use super::embedder::resolve_model_cache_dir;
+#[cfg(feature = "onnx")]
+use super::embedder::shared_ort_environment;
+#[cfg(feature = "onnx")]
 use super::models;
 
 const DEFAULT_ROMANCE_REPO: &str = "Xenova/opus-mt-ROMANCE-en";
+#[cfg(feature = "onnx")]
 const DEFAULT_MUL_REPO: &str = "Xenova/opus-mt-mul-en";
+#[cfg(feature = "onnx")]
 const MAX_DECODE_STEPS: usize = 44;
+#[cfg(feature = "onnx")]
 const MAX_CACHE_ENTRIES: usize = 512;
 
 /// Pluggable local query translator trait (allows deterministic offline mocks in tests).
@@ -754,6 +769,7 @@ fn is_code_like_token(tok: &str) -> bool {
     ascii_letters >= 3 && ascii_upper == ascii_letters
 }
 
+#[cfg(feature = "onnx")]
 fn extract_preserved_identifiers(query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in query.split_whitespace() {
@@ -767,6 +783,7 @@ fn extract_preserved_identifiers(query: &str) -> Vec<String> {
     out
 }
 
+#[cfg(feature = "onnx")]
 #[derive(Debug, serde::Deserialize)]
 struct MarianConfig {
     decoder_start_token_id: i64,
@@ -777,10 +794,12 @@ struct MarianConfig {
     decoder_layers: usize,
 }
 
+#[cfg(feature = "onnx")]
 fn default_decoder_layers() -> usize {
     6
 }
 
+#[cfg(feature = "onnx")]
 struct LoadedMarian {
     encoder: Session,
     decoder_first: Session,
@@ -789,6 +808,7 @@ struct LoadedMarian {
     cfg: MarianConfig,
 }
 
+#[cfg(feature = "onnx")]
 impl LoadedMarian {
     fn is_cached(repo_id: &str, cache_dir: &Path) -> bool {
         models::cached_hf_file(cache_dir, repo_id, "config.json").is_some()
@@ -906,33 +926,26 @@ impl LoadedMarian {
         let enc_len = input_ids.len();
         let attention_mask: Vec<i64> = vec![1; enc_len];
 
+        let enc_mask_val = Value::from_array(([1usize, enc_len], attention_mask))?;
+
         // 1. Run encoder once
-        let enc_inputs: Vec<(Cow<'static, str>, SessionInputValue<'static>)> = vec![
+        let enc_inputs: Vec<(Cow<'static, str>, SessionInputValue<'_>)> = vec![
             (
                 Cow::Borrowed("input_ids"),
                 Value::from_array(([1usize, enc_len], input_ids))?.into(),
             ),
             (
                 Cow::Borrowed("attention_mask"),
-                Value::from_array(([1usize, enc_len], attention_mask.clone()))?.into(),
+                SessionInputValue::from(&enc_mask_val),
             ),
         ];
-        let enc_outputs = self.encoder.run(enc_inputs)?;
-        let (enc_shape_usize, enc_hidden): (Vec<usize>, Vec<f32>) =
-            if let Some(v) = enc_outputs.get("last_hidden_state") {
-                let (s, d) = v.try_extract_tensor::<f32>()?;
-                (s.iter().map(|&x| x as usize).collect(), d.to_vec())
-            } else {
-                let first = enc_outputs
-                    .iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("encoder returned no outputs"))?;
-                let (s, d) = first.1.try_extract_tensor::<f32>()?;
-                (s.iter().map(|&x| x as usize).collect(), d.to_vec())
-            };
+        let mut enc_outputs = self.encoder.run(enc_inputs)?;
+        let enc_hidden_val = enc_outputs
+            .remove("last_hidden_state")
+            .ok_or_else(|| anyhow::anyhow!("encoder returned no last_hidden_state"))?;
         drop(enc_outputs);
 
-        // 2. Step 0 via dedicated first-step decoder (computes encoder KV once, no `If` node!)
+        // 2. Step 0 via dedicated first-step decoder (computes encoder KV once, zero-copy!)
         let num_layers = self.cfg.decoder_layers;
         let pad_ban = self
             .cfg
@@ -940,10 +953,10 @@ impl LoadedMarian {
             .unwrap_or(self.cfg.decoder_start_token_id);
         let mut generated: Vec<u32> = Vec::with_capacity(MAX_DECODE_STEPS);
 
-        let first_inputs: Vec<(Cow<'static, str>, SessionInputValue<'static>)> = vec![
+        let first_inputs: Vec<(Cow<'static, str>, SessionInputValue<'_>)> = vec![
             (
                 Cow::Borrowed("encoder_attention_mask"),
-                Value::from_array(([1usize, enc_len], attention_mask.clone()))?.into(),
+                SessionInputValue::from(&enc_mask_val),
             ),
             (
                 Cow::Borrowed("input_ids"),
@@ -952,10 +965,10 @@ impl LoadedMarian {
             ),
             (
                 Cow::Borrowed("encoder_hidden_states"),
-                Value::from_array((enc_shape_usize, enc_hidden))?.into(),
+                SessionInputValue::from(&enc_hidden_val),
             ),
         ];
-        let first_outputs = self.decoder_first.run(first_inputs)?;
+        let mut first_outputs = self.decoder_first.run(first_inputs)?;
         let first_id_opt = if let Some(v) = first_outputs.get("logits") {
             let (s, d) = v.try_extract_tensor::<f32>()?;
             argmax_last_logit(s, d, pad_ban)
@@ -975,58 +988,84 @@ impl LoadedMarian {
         }
         generated.push(cur_token as u32);
 
-        // Extract step-0 KV caches (encoder KV stays fixed for all subsequent steps!)
-        let mut dec_k: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(num_layers);
-        let mut dec_v: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(num_layers);
-        let mut enc_k: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(num_layers);
-        let mut enc_v: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(num_layers);
+        // Take ownership of step-0 ORT KV tensors directly (zero Rust Vec<f32> copies!).
+        let mut dec_k = Vec::with_capacity(num_layers);
+        let mut dec_v = Vec::with_capacity(num_layers);
+        let mut enc_k = Vec::with_capacity(num_layers);
+        let mut enc_v = Vec::with_capacity(num_layers);
+        let mut past_dec_k_names = Vec::with_capacity(num_layers);
+        let mut past_dec_v_names = Vec::with_capacity(num_layers);
+        let mut past_enc_k_names = Vec::with_capacity(num_layers);
+        let mut past_enc_v_names = Vec::with_capacity(num_layers);
+        let mut pres_dec_k_names = Vec::with_capacity(num_layers);
+        let mut pres_dec_v_names = Vec::with_capacity(num_layers);
         for layer in 0..num_layers {
-            let extract = |name: &str| -> Result<(Vec<usize>, Vec<f32>)> {
-                let v = first_outputs
-                    .get(name)
-                    .ok_or_else(|| anyhow::anyhow!("missing decoder_first output {name}"))?;
-                let (s, d) = v.try_extract_tensor::<f32>()?;
-                Ok((s.iter().map(|&x| x as usize).collect(), d.to_vec()))
-            };
-            dec_k.push(extract(&format!("present.{layer}.decoder.key"))?);
-            dec_v.push(extract(&format!("present.{layer}.decoder.value"))?);
-            enc_k.push(extract(&format!("present.{layer}.encoder.key"))?);
-            enc_v.push(extract(&format!("present.{layer}.encoder.value"))?);
+            let pdk = format!("present.{layer}.decoder.key");
+            let pdv = format!("present.{layer}.decoder.value");
+            let pek = format!("present.{layer}.encoder.key");
+            let pev = format!("present.{layer}.encoder.value");
+            dec_k.push(
+                first_outputs
+                    .remove(&pdk)
+                    .ok_or_else(|| anyhow::anyhow!("missing decoder_first output {pdk}"))?,
+            );
+            dec_v.push(
+                first_outputs
+                    .remove(&pdv)
+                    .ok_or_else(|| anyhow::anyhow!("missing decoder_first output {pdv}"))?,
+            );
+            enc_k.push(
+                first_outputs
+                    .remove(&pek)
+                    .ok_or_else(|| anyhow::anyhow!("missing decoder_first output {pek}"))?,
+            );
+            enc_v.push(
+                first_outputs
+                    .remove(&pev)
+                    .ok_or_else(|| anyhow::anyhow!("missing decoder_first output {pev}"))?,
+            );
+            past_dec_k_names.push(format!("past_key_values.{layer}.decoder.key"));
+            past_dec_v_names.push(format!("past_key_values.{layer}.decoder.value"));
+            past_enc_k_names.push(format!("past_key_values.{layer}.encoder.key"));
+            past_enc_v_names.push(format!("past_key_values.{layer}.encoder.value"));
+            pres_dec_k_names.push(pdk);
+            pres_dec_v_names.push(pdv);
         }
         drop(first_outputs);
 
-        // 3. Steps 1..MAX_DECODE_STEPS via dedicated `decoder_with_past` (no encoder matmuls!)
+        // 3. Steps 1..MAX_DECODE_STEPS via dedicated `decoder_with_past` (zero-copy KV passing!)
         for _step in 1..MAX_DECODE_STEPS {
-            let mut past_inputs: Vec<(Cow<'static, str>, SessionInputValue<'static>)> =
-                Vec::with_capacity(2 + num_layers * 4);
-            past_inputs.push((
-                Cow::Borrowed("encoder_attention_mask"),
-                Value::from_array(([1usize, enc_len], attention_mask.clone()))?.into(),
-            ));
-            past_inputs.push((
-                Cow::Borrowed("input_ids"),
-                Value::from_array(([1usize, 1usize], vec![cur_token]))?.into(),
-            ));
-            for layer in 0..num_layers {
+            let mut dec_outputs = {
+                let mut past_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+                    Vec::with_capacity(2 + num_layers * 4);
                 past_inputs.push((
-                    Cow::Owned(format!("past_key_values.{layer}.decoder.key")),
-                    Value::from_array((dec_k[layer].0.clone(), dec_k[layer].1.clone()))?.into(),
+                    Cow::Borrowed("encoder_attention_mask"),
+                    SessionInputValue::from(&enc_mask_val),
                 ));
                 past_inputs.push((
-                    Cow::Owned(format!("past_key_values.{layer}.decoder.value")),
-                    Value::from_array((dec_v[layer].0.clone(), dec_v[layer].1.clone()))?.into(),
+                    Cow::Borrowed("input_ids"),
+                    Value::from_array(([1usize, 1usize], vec![cur_token]))?.into(),
                 ));
-                past_inputs.push((
-                    Cow::Owned(format!("past_key_values.{layer}.encoder.key")),
-                    Value::from_array((enc_k[layer].0.clone(), enc_k[layer].1.clone()))?.into(),
-                ));
-                past_inputs.push((
-                    Cow::Owned(format!("past_key_values.{layer}.encoder.value")),
-                    Value::from_array((enc_v[layer].0.clone(), enc_v[layer].1.clone()))?.into(),
-                ));
-            }
-
-            let dec_outputs = self.decoder_past.run(past_inputs)?;
+                for layer in 0..num_layers {
+                    past_inputs.push((
+                        Cow::Borrowed(past_dec_k_names[layer].as_str()),
+                        SessionInputValue::from(&dec_k[layer]),
+                    ));
+                    past_inputs.push((
+                        Cow::Borrowed(past_dec_v_names[layer].as_str()),
+                        SessionInputValue::from(&dec_v[layer]),
+                    ));
+                    past_inputs.push((
+                        Cow::Borrowed(past_enc_k_names[layer].as_str()),
+                        SessionInputValue::from(&enc_k[layer]),
+                    ));
+                    past_inputs.push((
+                        Cow::Borrowed(past_enc_v_names[layer].as_str()),
+                        SessionInputValue::from(&enc_v[layer]),
+                    ));
+                }
+                self.decoder_past.run(past_inputs)?
+            };
             let next_id_opt: Option<i64> = if let Some(v) = dec_outputs.get("logits") {
                 let (logits_shape, logits_data) = v.try_extract_tensor::<f32>()?;
                 argmax_last_logit(logits_shape, logits_data, pad_ban)
@@ -1052,13 +1091,11 @@ impl LoadedMarian {
             }
             generated.push(next_id as u32);
             for layer in 0..num_layers {
-                if let Some(v) = dec_outputs.get(format!("present.{layer}.decoder.key")) {
-                    let (s, d) = v.try_extract_tensor::<f32>()?;
-                    dec_k[layer] = (s.iter().map(|&x| x as usize).collect(), d.to_vec());
+                if let Some(v) = dec_outputs.remove(&pres_dec_k_names[layer]) {
+                    dec_k[layer] = v;
                 }
-                if let Some(v) = dec_outputs.get(format!("present.{layer}.decoder.value")) {
-                    let (s, d) = v.try_extract_tensor::<f32>()?;
-                    dec_v[layer] = (s.iter().map(|&x| x as usize).collect(), d.to_vec());
+                if let Some(v) = dec_outputs.remove(&pres_dec_v_names[layer]) {
+                    dec_v[layer] = v;
                 }
             }
             cur_token = next_id;
@@ -1075,12 +1112,17 @@ impl LoadedMarian {
 }
 
 /// Lazy-loaded local ONNX MarianMT translator with Romance specialization + mul-en fallback
-/// and in-memory query cache.
+/// and in-memory query cache. When built without the `onnx` feature (e.g. Intel macOS),
+/// this cleanly acts as a disabled no-op translator.
 pub struct OnnxMarianTranslator {
     override_repo: Option<String>,
+    #[cfg(feature = "onnx")]
     cache_dir: PathBuf,
+    #[cfg(feature = "onnx")]
     disabled: bool,
+    #[cfg(feature = "onnx")]
     models: Mutex<HashMap<String, LoadedMarian>>,
+    #[cfg(feature = "onnx")]
     cache: Mutex<HashMap<String, String>>,
 }
 
@@ -1090,15 +1132,22 @@ impl OnnxMarianTranslator {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        #[cfg(not(feature = "onnx"))]
+        let _ = cache_dir;
         Self {
             override_repo,
+            #[cfg(feature = "onnx")]
             cache_dir,
+            #[cfg(feature = "onnx")]
             disabled: is_translate_disabled_env(),
+            #[cfg(feature = "onnx")]
             models: Mutex::new(HashMap::new()),
+            #[cfg(feature = "onnx")]
             cache: Mutex::new(HashMap::new()),
         }
     }
 
+    #[cfg(feature = "onnx")]
     fn select_repo(&self, query: &str) -> &str {
         if let Some(ref custom) = self.override_repo {
             return custom.as_str();
@@ -1111,6 +1160,7 @@ impl OnnxMarianTranslator {
     }
 }
 
+#[cfg(feature = "onnx")]
 fn is_likely_romance(query: &str) -> bool {
     if query.chars().any(|c| {
         !c.is_ascii()
@@ -1206,69 +1256,84 @@ impl QueryTranslator for OnnxMarianTranslator {
     }
 
     fn is_enabled(&self) -> bool {
-        if self.disabled || is_translate_disabled_env() || models::is_no_download_mode() {
-            return false;
+        #[cfg(not(feature = "onnx"))]
+        {
+            false
         }
-        if models::is_auto_download_allowed() {
-            return true;
+        #[cfg(feature = "onnx")]
+        {
+            if self.disabled || is_translate_disabled_env() || models::is_no_download_mode() {
+                return false;
+            }
+            if models::is_auto_download_allowed() {
+                return true;
+            }
+            if let Some(ref custom) = self.override_repo {
+                return LoadedMarian::is_cached(custom, &self.cache_dir);
+            }
+            LoadedMarian::is_cached(DEFAULT_ROMANCE_REPO, &self.cache_dir)
+                || LoadedMarian::is_cached(DEFAULT_MUL_REPO, &self.cache_dir)
         }
-        if let Some(ref custom) = self.override_repo {
-            return LoadedMarian::is_cached(custom, &self.cache_dir);
-        }
-        LoadedMarian::is_cached(DEFAULT_ROMANCE_REPO, &self.cache_dir)
-            || LoadedMarian::is_cached(DEFAULT_MUL_REPO, &self.cache_dir)
     }
 
     fn translate_to_english(&self, query: &str) -> Result<Option<String>> {
-        if !self.is_enabled() || !needs_translation(query) {
-            return Ok(None);
+        #[cfg(not(feature = "onnx"))]
+        {
+            let _ = query;
+            Ok(None)
         }
-        let normalized = query.trim();
-        if let Ok(guard) = self.cache.lock() {
-            if let Some(cached) = guard.get(normalized) {
-                return Ok(Some(cached.clone()));
+        #[cfg(feature = "onnx")]
+        {
+            if !self.is_enabled() || !needs_translation(query) {
+                return Ok(None);
             }
-        }
-
-        let repo_id = self.select_repo(normalized).to_owned();
-        let mut models_guard = self
-            .models
-            .lock()
-            .map_err(|_| anyhow::anyhow!("translator lock poisoned"))?;
-        if !models_guard.contains_key(&repo_id) {
-            let loaded = LoadedMarian::load(&repo_id, &self.cache_dir)?;
-            models_guard.insert(repo_id.clone(), loaded);
-        }
-        let mut translated = models_guard
-            .get_mut(&repo_id)
-            .expect("translator loaded")
-            .translate(normalized)?;
-        drop(models_guard);
-
-        if translated.is_empty() || translated.eq_ignore_ascii_case(normalized) {
-            return Ok(None);
-        }
-
-        // Preserve any exact code identifiers from the original query that MT altered.
-        let lower_out = translated.to_ascii_lowercase();
-        let mut missing_idents = Vec::new();
-        for ident in extract_preserved_identifiers(normalized) {
-            if !lower_out.contains(&ident.to_ascii_lowercase()) {
-                missing_idents.push(ident);
+            let normalized = query.trim();
+            if let Ok(guard) = self.cache.lock() {
+                if let Some(cached) = guard.get(normalized) {
+                    return Ok(Some(cached.clone()));
+                }
             }
-        }
-        if !missing_idents.is_empty() {
-            translated.push(' ');
-            translated.push_str(&missing_idents.join(" "));
-        }
 
-        if let Ok(mut guard) = self.cache.lock() {
-            if guard.len() >= MAX_CACHE_ENTRIES {
-                guard.clear();
+            let repo_id = self.select_repo(normalized).to_owned();
+            let mut models_guard = self
+                .models
+                .lock()
+                .map_err(|_| anyhow::anyhow!("translator lock poisoned"))?;
+            if !models_guard.contains_key(&repo_id) {
+                let loaded = LoadedMarian::load(&repo_id, &self.cache_dir)?;
+                models_guard.insert(repo_id.clone(), loaded);
             }
-            guard.insert(normalized.to_owned(), translated.clone());
+            let mut translated = models_guard
+                .get_mut(&repo_id)
+                .expect("translator loaded")
+                .translate(normalized)?;
+            drop(models_guard);
+
+            if translated.is_empty() || translated.eq_ignore_ascii_case(normalized) {
+                return Ok(None);
+            }
+
+            // Preserve any exact code identifiers from the original query that MT altered.
+            let lower_out = translated.to_ascii_lowercase();
+            let mut missing_idents = Vec::new();
+            for ident in extract_preserved_identifiers(normalized) {
+                if !lower_out.contains(&ident.to_ascii_lowercase()) {
+                    missing_idents.push(ident);
+                }
+            }
+            if !missing_idents.is_empty() {
+                translated.push(' ');
+                translated.push_str(&missing_idents.join(" "));
+            }
+
+            if let Ok(mut guard) = self.cache.lock() {
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(normalized.to_owned(), translated.clone());
+            }
+            Ok(Some(translated))
         }
-        Ok(Some(translated))
     }
 }
 
@@ -1312,6 +1377,7 @@ pub fn default_translator(code_dir: &Path) -> Arc<dyn QueryTranslator> {
     Arc::new(OnnxMarianTranslator::new(cache_dir))
 }
 
+#[cfg(feature = "onnx")]
 fn load_marian_tokenizer(tok_path: &Path) -> Result<Tokenizer> {
     let raw = fs::read(tok_path).with_context(|| format!("read {}", tok_path.display()))?;
     // Optimum-exported MarianMT tokenizer.json sometimes writes
@@ -1337,6 +1403,7 @@ fn load_marian_tokenizer(tok_path: &Path) -> Result<Tokenizer> {
     tokenizers::from_bytes(raw).map_err(|e| anyhow::anyhow!("load MarianMT tokenizer: {e}"))
 }
 
+#[cfg(feature = "onnx")]
 fn argmax_last_logit(logits_shape: &[i64], logits_data: &[f32], ban_id: i64) -> Option<i64> {
     let vocab_size = *logits_shape.last().unwrap_or(&0) as usize;
     if vocab_size == 0 || logits_data.len() < vocab_size {

@@ -390,6 +390,9 @@ pub struct PreflightRequest {
     pub include_code: bool,
     #[serde(default = "default_true")]
     pub include_vault: bool,
+    /// Force pure BM25 code search (e.g. when caller has MEMENTO_NO_DOWNLOAD / MEMENTO_BM25_ONLY set)
+    #[serde(default)]
+    pub bm25_only: bool,
     /// When false (default), omit structured arrays and return only the compact `prompt_block`
     /// strictly within `token_budget`. Set true to include structured arrays too.
     #[serde(default)]
@@ -520,11 +523,12 @@ pub async fn preflight_post(
 
     let is_resume = is_resume_task(&task);
     let pure_resume = is_pure_resume_task(&task, req.repo.as_deref());
+    let preflight_bm25_only = req.bm25_only;
     let code_fut = tokio::task::spawn_blocking(move || {
         if !include_code || pure_resume {
             return Ok(libmemento::code_memory::CodeSearchOutcome::default());
         }
-        code_store.search_rich(
+        code_store.search_rich_with_mode(
             &task_code,
             repo_code.as_deref(),
             None,
@@ -532,6 +536,7 @@ pub async fn preflight_post(
             &sem_code,
             6,
             3,
+            preflight_bm25_only,
         )
     });
 
@@ -559,7 +564,7 @@ pub async fn preflight_post(
                 }
             }
         }
-        if let Ok(searched) = session_store.search(
+        if let Ok(searched) = session_store.search_rich(
             &SessionSearchRequest {
                 query: task_sess,
                 repo: repo_sess,
@@ -568,9 +573,11 @@ pub async fn preflight_post(
             },
             &sem_sess,
         ) {
-            for s in searched {
-                if seen_ids.insert(s.id.clone()) {
-                    merged.push(s);
+            if !searched.low_confidence {
+                for s in searched.hits {
+                    if seen_ids.insert(s.id.clone()) {
+                        merged.push(s);
+                    }
                 }
             }
         }

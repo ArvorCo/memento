@@ -184,16 +184,16 @@ run having happened earlier.
 | --- | --- |
 | `macos-15` | `aarch64-apple-darwin` |
 | `macos-15-intel` | `x86_64-apple-darwin` |
-| `ubuntu-24.04-arm` | `aarch64-unknown-linux-musl` |
-| `ubuntu-24.04` | `x86_64-unknown-linux-musl` |
+| `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` |
+| `ubuntu-24.04` | `x86_64-unknown-linux-gnu` |
 | `windows-11-arm` | `aarch64-pc-windows-msvc` |
 | `windows-2025` | `x86_64-pc-windows-msvc` |
 
-Linux binaries are self-contained static-PIE executables linked against MUSL,
-so the release archive does not inherit the build runner's glibc floor. The
-workflow rejects any Linux binary with a dynamic-loader segment. This keeps the
-direct installer and Linuxbrew formula usable across substantially more
-distributions without requiring a container or a matching Ubuntu version.
+Linux binaries target `glibc` (`*-unknown-linux-gnu`) so prebuilt ONNX Runtime
+and native local semantic models work cleanly out of the box on both x86_64 and
+ARM64 Linux hosts. Intel macOS (`x86_64-apple-darwin`) compiles without ONNX
+and runs full Candle CPU embeddings (`Qwen3-Embedding-0.6B`), Tantivy search,
+vault graph, and session memory.
 
 Each job runs a locked optimized build of:
 
@@ -264,7 +264,7 @@ grep 'memento-v0.3.0-aarch64-apple-darwin.tar.gz' SHA256SUMS
 ### Provenance
 
 ```bash
-gh attestation verify memento-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify memento-v0.4.7-x86_64-unknown-linux-gnu.tar.gz \
   --repo ArvorCo/memento
 gh attestation verify SHA256SUMS --repo ArvorCo/memento
 gh attestation verify memento.rb --repo ArvorCo/memento
@@ -273,7 +273,7 @@ gh attestation verify memento.rb --repo ArvorCo/memento
 ### Archive contents
 
 ```bash
-tar -tzf memento-v0.3.0-x86_64-unknown-linux-musl.tar.gz | sort
+tar -tzf memento-v0.4.7-x86_64-unknown-linux-gnu.tar.gz | sort
 ```
 
 Windows:
@@ -287,7 +287,7 @@ The release workflow runs these GitHub-native checks immediately after upload:
 
 ```bash
 gh release verify v0.3.0
-gh release verify-asset v0.3.0 memento-v0.3.0-x86_64-unknown-linux-musl.tar.gz
+gh release verify-asset v0.4.7 memento-v0.4.7-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 It retries briefly because the attestation index can lag the asset upload. A

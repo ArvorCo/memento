@@ -553,5 +553,5 @@ memento onboard --discover --json
 - When `--max-nodes <N>` truncates the output, the JSON snapshot adds optional fields `truncated: true`, `totalNodes`, and `totalEdges`.
 - Notes with invalid UTF-8 are read with lossy replacement and reported in optional `warnings` instead of being silently dropped.
 - Uses an external incremental per-file cache (`~/.memento/cache/vault_graph/`) and never writes inside the vault directory.
-- Supports Obsidian frontmatter `title`, multiline YAML `tags:` and `aliases:`, relative Markdown links `[x](nota.md)` (with `%20` decoding), and ignores links inside fenced or inline code.
+- Supports Obsidian frontmatter `title`, multiline YAML `tags:` and `aliases:`, relative Markdown note links (with `%20` decoding), and ignores links inside fenced or inline code.
 
