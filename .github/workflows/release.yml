@@ -48,6 +48,11 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: memento-web/package-lock.json
+      - name: Install Linux native TLS build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
       - name: Validate core, installers, feeder, and documentation
         run: make release-check
       - name: Validate web surface
