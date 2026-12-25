@@ -5,6 +5,14 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-25
+
+### Fixed
+
+- a daemon whose data directory was deleted stayed open forever, unreachable, beside the one
+  in use. It now closes itself within 30 seconds, also when another daemon took over a new
+  directory with the same name
+
 ## [0.4.10] - 2026-12-25
 
 ### Security

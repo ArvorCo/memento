@@ -78,6 +78,9 @@ fn http_token_path(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("config").join("http_auth_token")
 }
 
+/// How often the daemon makes sure that its data directory still exists.
+const DATA_DIR_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct RuntimeFilesGuard {
     endpoint_file: Option<PathBuf>,
     pid_path: PathBuf,
@@ -166,7 +169,7 @@ async fn main() -> Result<()> {
 
     // Ensure data directory exists
     fs::create_dir_all(&dir)?;
-    let _daemon_lock = server::lock_data_dir(&dir)?;
+    let daemon_lock = server::lock_data_dir(&dir)?;
 
     let pid_file = pid_path(&dir);
     server::prepare_local_endpoint(&dir)?;
@@ -175,7 +178,7 @@ async fn main() -> Result<()> {
     let endpoint_file = Some(memento_ipc::unix_socket_path(&dir));
     #[cfg(windows)]
     let endpoint_file = None;
-    let _runtime_files = RuntimeFilesGuard::new(endpoint_file, pid_file.clone());
+    let runtime_files = RuntimeFilesGuard::new(endpoint_file, pid_file.clone());
 
     // Publish the live PID before loading a potentially large memory store so a
     // second CLI invocation waits for this process instead of racing another
@@ -296,6 +299,11 @@ async fn main() -> Result<()> {
         }
         _ = shutdown_signal() => {
             info!("Shutdown signal received");
+        }
+        () = server::data_dir_lost(&daemon_lock, &dir, DATA_DIR_CHECK) => {
+            warn!("Data directory {} is gone; closing", dir.display());
+            // The files with these names now, if any, belong to another daemon.
+            std::mem::forget(runtime_files);
         }
     }
 
