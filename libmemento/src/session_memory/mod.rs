@@ -1925,6 +1925,7 @@ impl SessionStore {
             list
         };
         deduped.truncate(limit);
+        mask_secrets(&mut deduped);
 
         Ok(SessionSearchOutcome {
             hits: deduped,
@@ -2044,7 +2045,18 @@ impl SessionStore {
         };
         final_list.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
         final_list.truncate(limit);
+        mask_secrets(&mut final_list);
         Ok(final_list)
+    }
+}
+
+/// Sessions are masked when they are read. Those read before a rule existed are masked here.
+fn mask_secrets(hits: &mut [SessionHit]) {
+    for text in hits
+        .iter_mut()
+        .flat_map(|hit| [&mut hit.title, &mut hit.summary])
+    {
+        *text = crate::ops_memory::redact_secrets(text).0;
     }
 }
 

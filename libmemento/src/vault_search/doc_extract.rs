@@ -12,6 +12,8 @@ use std::process::Command;
 use serde_json::Value;
 use zip::ZipArchive;
 
+use crate::ops_memory::redact::redact_field;
+
 /// Maximum raw file size for plain-text / structured-text formats (2 MB).
 pub const MAX_TEXT_BYTES: u64 = 2_000_000;
 /// Maximum raw file size for compressed/binary document containers (PDF, Office, EPUB: 25 MB).
@@ -228,7 +230,8 @@ fn windows_1252(byte: u8) -> char {
 
 fn extract_delimited(text: &str, sep: char) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_EXTRACTED_CHARS));
-    for (idx, line) in text.lines().take(10_000).enumerate() {
+    let mut header: Vec<String> = Vec::new();
+    for line in text.lines().take(10_000) {
         if out.len() >= MAX_EXTRACTED_CHARS {
             break;
         }
@@ -238,14 +241,21 @@ fn extract_delimited(text: &str, sep: char) -> String {
             continue;
         }
         let row = cells
-            .into_iter()
-            .map(|c| c.trim().replace('\n', " "))
+            .iter()
+            .enumerate()
+            .map(|(at, cell)| {
+                let cell = cell.trim().replace('\n', " ");
+                match header.get(at) {
+                    Some(name) => redact_field(name, &cell).to_owned(),
+                    None => cell,
+                }
+            })
             .collect::<Vec<_>>()
             .join(" | ");
         out.push_str(&row);
         out.push('\n');
-        if idx == 0 {
-            // Visual markdown separator keeps header clear without shifting line count drastically
+        if header.is_empty() {
+            header = cells;
         }
     }
     out
@@ -359,7 +369,9 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
         }
         Value::Number(n) => {
             if !key_path.is_empty() {
-                out.push_str(&format!("{key_path}: {n}\n"));
+                let number = n.to_string();
+                let shown = redact_field(key_path, &number);
+                out.push_str(&format!("{key_path}: {shown}\n"));
             }
         }
         Value::String(s) => {
@@ -371,7 +383,8 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
                 out.push_str(trimmed);
                 out.push('\n');
             } else {
-                out.push_str(&format!("{key_path}: {trimmed}\n"));
+                let shown = redact_field(key_path, trimmed);
+                out.push_str(&format!("{key_path}: {shown}\n"));
             }
         }
         Value::Array(arr) => {
@@ -386,6 +399,7 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
                     .filter_map(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !looks_like_base64_blob(s))
+                    .map(|s| redact_field(key_path, s))
                     .collect();
                 if !joined.is_empty() {
                     if key_path.is_empty() {
@@ -1450,6 +1464,22 @@ mod tests {
         let rt = extract_document_text(Path::new("nota.rtf"), rtf).unwrap();
         assert!(rt.contains("Relatório de"));
         assert!(rt.contains("ação"));
+    }
+
+    #[test]
+    fn masks_secret_columns_and_whole_secret_json_values() {
+        let csv = b"servico,usuario,senha\nloja,ana,abacaxi2026\nblog,bia,\"dois abacaxis 27\"\n";
+        let table = extract_document_text(Path::new("acessos.csv"), csv).unwrap();
+        assert!(table.contains("servico | usuario | senha"));
+        assert!(table.contains("loja | ana | [REDACTED_SECRET]"), "{table}");
+        assert!(!table.contains("abacaxis"), "{table}");
+
+        let json = br#"{"servico":"loja","banco":{"dbPassword":"tres abacaxis 28"},"token":"girassol","pin":{"senha":4821},"senhas":[],"passwd":["kiwi","uva"]}"#;
+        let flat = extract_document_text(Path::new("app.json"), json).unwrap();
+        assert!(flat.contains("servico: loja"));
+        assert!(!flat.contains("abacaxis"), "{flat}");
+        assert!(flat.contains("token: girassol"), "{flat}");
+        assert!(!flat.contains("4821") && !flat.contains("kiwi"), "{flat}");
     }
 
     #[test]

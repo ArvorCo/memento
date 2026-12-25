@@ -95,7 +95,11 @@ the built-in redactor scans and masks sensitive patterns:
 - Provider API keys (`sk-...`, `sk-ant-...`, `hf_...`, `ghp_...`, `gho_...`, `AIza...`, `AKIA...`)
 - Authorization headers (`Bearer ...`, `Basic ...`)
 - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
-- Generic secret assignments (`PASSWORD=...`, `TOKEN=...`, `SECRET=...`, `API_KEY=...`, DSNs with embedded credentials)
+- Stripe, Supabase, GitLab, npm, SendGrid, and Telegram keys, and JSON Web Tokens
+- Generic secret assignments (`PASSWORD=...`, `TOKEN=...`, `SECRET=...`, `API_KEY=...`, DSNs with embedded credentials),
+  whatever surrounds the name (`STRIPE_SECRET_KEY`, `dbPassword`, `senha`). Types, paths, and references such as
+  `process.env.X` stay readable
+- Table columns and JSON fields with such a name
 
 Redacted spans are replaced with `[REDACTED_SECRET]`, and `redacted: true` is recorded.
 
