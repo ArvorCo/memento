@@ -444,8 +444,9 @@ impl<'a> LineIndex<'a> {
 
     fn compact_header(&self, start_idx: usize, end_idx: usize) -> String {
         let mut parts = Vec::new();
-        for i in start_idx..=end_idx.min(start_idx + 4) {
-            let t = self.lines[i].trim();
+        let last = end_idx.min(start_idx + 4);
+        for line in &self.lines[start_idx..=last] {
+            let t = line.trim();
             if let Some(before) = t.split('{').next() {
                 let clean = before.trim();
                 if !clean.is_empty() {
