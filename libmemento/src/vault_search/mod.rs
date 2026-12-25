@@ -118,6 +118,30 @@ const PASSAGE_QUERY_LANGS: [(Language, f32); 6] = [
 ];
 
 /// Create an empty index in `dir`; `passages` adds the language and line range of each document.
+/// Whether every file in the folder of an index belongs to it, so that the folder may be replaced.
+fn holds_only_an_index(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let segment = name
+            .split('.')
+            .next()
+            .is_some_and(|id| id.len() == 32 && id.chars().all(|ch| ch.is_ascii_hexdigit()));
+        let known = segment
+            || name.starts_with(".tmp")
+            || name.starts_with(".tantivy-")
+            || matches!(
+                name.as_ref(),
+                "meta.json" | ".managed.json" | META_FILENAME | ROOT_FILENAME
+            );
+        if !known || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn create_index(dir: &Path, passages: bool) -> Result<(Index, VaultFields)> {
     let (schema, fields) = build_schema(passages);
     let settings = IndexSettings {
@@ -772,14 +796,17 @@ impl VaultIndex {
     }
 
     /// Make the index anew when its layout lacks fields that searches use now. Searches keep the
-    /// old index until the new one takes its place. Returns nothing if the old one cannot be moved,
-    /// as on Windows while a daemon has it open.
+    /// old index until the new one takes its place. Returns nothing if the old one must stay: it
+    /// shares its folder with other files, or Windows cannot move it while a daemon has it open.
     fn replace_older_layout(
         index: &Index,
         database: &Path,
         root: &Path,
         options: &RefreshOptions,
     ) -> Result<Option<Refresh>> {
+        if !holds_only_an_index(database)? {
+            return Ok(None);
+        }
         // Holding the writer keeps another refresh from doing the same at the same time.
         let writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 20 * 1024 * 1024)?;
         let database = database.canonicalize()?;
@@ -2404,7 +2431,8 @@ mod tests {
         let root = root.canonicalize()?;
 
         // Indexes written before the notes were masked, which hold the file as it is now. The
-        // second one is so old that it lacks the fields for the inflection of words.
+        // others are so old that they lack the fields for the inflection of words, and the last
+        // one is in a folder with a file of its owner, which must stay.
         let current = build_schema(false).0;
         let mut older = serde_json::to_value(&current)?;
         older
@@ -2418,8 +2446,10 @@ mod tests {
             });
         for (name, schema) in [
             ("current.tantivy", current.clone()),
-            ("older.tantivy", serde_json::from_value(older)?),
+            ("older.tantivy", serde_json::from_value(older.clone())?),
+            ("shared.tantivy", serde_json::from_value(older)?),
         ] {
+            let shared = name == "shared.tantivy";
             let db = dir.path().join(name);
             fs::create_dir_all(&db)?;
             let old = Index::create_in_dir(&db, schema)?;
@@ -2443,15 +2473,20 @@ mod tests {
                 }))?,
             )?;
 
+            if shared {
+                fs::write(db.join("mine.txt"), "keep")?;
+            }
+
             // Windows cannot replace an index that is open.
             #[cfg(unix)]
             let reader = VaultIndex::open(&db)?;
             assert_eq!(VaultIndex::refresh(&db, &root)?.added, 1);
             assert_eq!(VaultIndex::refresh(&db, &root)?.unchanged, 1);
             #[cfg(unix)]
-            assert_eq!(reader.reload().is_ok(), name == "current.tantivy");
+            assert_eq!(reader.reload().is_ok(), name != "older.tantivy");
             let index = VaultIndex::open(&db)?;
-            assert_eq!(index.index.schema(), current);
+            assert_eq!(index.index.schema() == current, !shared);
+            assert_eq!(db.join("mine.txt").exists(), shared);
             assert_eq!(index.total_docs()?, 1);
             assert!(index.search_hybrid_question(SECRET, &[], 5)?.is_empty());
             let mut found = index.search_hybrid_question("senha", &[], 5)?;
@@ -2468,7 +2503,7 @@ mod tests {
             }
         }
         let left = fs::read_dir(dir.path())?.count();
-        assert_eq!(left, 3, "the vault and its two indexes");
+        assert_eq!(left, 4, "the vault and its three indexes");
         Ok(())
     }
 
