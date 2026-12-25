@@ -5,6 +5,8 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-25
+
 ### Fixed
 
 - a daemon whose data directory was deleted stayed open forever, unreachable, beside the one
