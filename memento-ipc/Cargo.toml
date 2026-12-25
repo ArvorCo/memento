@@ -7,7 +7,6 @@ description = "Cross-platform local IPC endpoint naming for Memento"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 
 [lib]
