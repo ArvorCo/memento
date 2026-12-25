@@ -257,3 +257,61 @@ fn tdd_045_item9_fresh_machine_creates_data_dir_0700_and_starts_daemon() {
         "status --json must return valid JSON object"
     );
 }
+
+#[test]
+fn tdd_046_item10_cli_models_status_and_dry_run_json_without_download() {
+    let tmp = tempdir().unwrap();
+    let empty_models = tmp.path().join("models");
+    fs::create_dir_all(&empty_models).unwrap();
+
+    // 1) `memento models status --json` reports bm25_only and estimated size with zero downloads
+    let st_out = memento_bin()
+        .args(["models", "status", "--json"])
+        .env("MEMENTO_DATA_DIR", tmp.path())
+        .env("MEMENTO_MODELS_DIR", &empty_models)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let st: Value = serde_json::from_slice(&st_out).unwrap();
+    assert_eq!(st["mode"].as_str(), Some("bm25_only"));
+    assert!(st["default_estimated_bytes"].as_u64().unwrap_or(0) > 500_000_000);
+    assert!(st["models"].as_array().is_some_and(|a| a.len() >= 4));
+
+    // 2) `memento models download --dry-run --json` emits Plan event with exact size and zero files downloaded
+    let dl_out = memento_bin()
+        .args(["models", "download", "--dry-run", "--json"])
+        .env("MEMENTO_DATA_DIR", tmp.path())
+        .env("MEMENTO_MODELS_DIR", &empty_models)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let first_line = String::from_utf8_lossy(&dl_out)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    let ev: Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(ev["event"].as_str(), Some("plan"));
+    assert_eq!(ev["dry_run"].as_bool(), Some(true));
+    assert!(ev["remaining_estimated_bytes"].as_u64().unwrap_or(0) > 500_000_000);
+    assert_eq!(fs::read_dir(&empty_models).unwrap().count(), 0);
+
+    // 3) `memento capabilities --json` advertises `models` command
+    let cap_out = memento_bin()
+        .args(["capabilities", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let cap: Value = serde_json::from_slice(&cap_out).unwrap();
+    assert!(cap["commands"]["models"]["subcommands"].is_array());
+    assert_eq!(
+        cap["features"]["consentModelDownloads"].as_bool(),
+        Some(true)
+    );
+}

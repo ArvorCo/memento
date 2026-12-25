@@ -195,6 +195,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect local ML models (BM25-only vs hybrid) or download models with consent and progress
+    Models {
+        #[command(subcommand)]
+        command: commands::ops::ModelsSubcommand,
+    },
 }
 
 #[tokio::main]
@@ -370,6 +375,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Models { command } => commands::ops::run_models(command),
         Commands::Capabilities { json } => {
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -424,6 +430,10 @@ async fn main() -> Result<()> {
                     "code": {
                         "subcommands": ["index", "search", "graph", "repos"]
                     },
+                    "models": {
+                        "subcommands": ["status", "download"],
+                        "options": ["--model", "--dry-run", "--yes", "--json"]
+                    },
                     "capabilities": {
                         "options": ["--json"]
                     }
@@ -439,7 +449,9 @@ async fn main() -> Result<()> {
                     "obsidianCodeBlockExclusion": true,
                     "obsidianFrontmatterAliases": true,
                     "obsidianFrontmatterTitleAndMultilineTags": true,
-                    "markdownRelativeLinks": true
+                    "markdownRelativeLinks": true,
+                    "consentModelDownloads": true,
+                    "bm25OnlyNoDownloadMode": true
                 }
             });
             if json {
@@ -484,6 +496,7 @@ async fn main() -> Result<()> {
                 | Commands::Orphans { .. }
                 | Commands::Hygiene { .. }
                 | Commands::Capabilities { .. }
+                | Commands::Models { .. }
                 | Commands::Init { .. } => unreachable!(),
             }
         }

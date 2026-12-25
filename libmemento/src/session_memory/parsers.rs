@@ -54,6 +54,8 @@ pub struct SessionRecord {
     pub archived: bool,
     #[serde(default)]
     pub working: bool,
+    #[serde(default)]
+    pub is_subagent: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +146,8 @@ pub fn parse_claude_jsonl(
         .unwrap_or("");
     let mut repo = infer_repo_from_path(parent_dir, known_repos);
     let mut branch: Option<String> = None;
+    let mut is_subagent =
+        session_id.starts_with("agent-") || path.components().any(|c| c.as_os_str() == "subagents");
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
@@ -166,6 +170,13 @@ pub fn parse_claude_jsonl(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if val
+            .get("isSidechain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            is_subagent = true;
+        }
         if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
             repo = infer_repo_from_path(cwd, known_repos);
         }
@@ -217,7 +228,7 @@ pub fn parse_claude_jsonl(
     } else {
         first_user
     };
-    Ok(Some(finalize_record(
+    let mut rec = finalize_record(
         format!("claude::{session_id}"),
         session_id,
         "claude".to_owned(),
@@ -229,7 +240,9 @@ pub fn parse_claude_jsonl(
         branch,
         files_touched.into_iter().take(40).collect(),
         latest_ts,
-    )))
+    );
+    rec.is_subagent = is_subagent;
+    Ok(Some(rec))
 }
 
 /// Load the set of Codex thread IDs and rollout paths marked `archived != 0` in
@@ -320,17 +333,19 @@ pub fn parse_codex_jsonl_with_archived(
     };
     let reader = BufReader::with_capacity(64 * 1024, boxed_read);
 
-    let mut session_id = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| {
-            s.trim_end_matches(".zst")
-                .trim_end_matches(".jsonl")
-                .to_owned()
-        })
-        .unwrap_or_else(|| "codex-session".to_owned());
+    let mut session_id = extract_codex_conversation_id_from_filename(path).unwrap_or_else(|| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                s.trim_end_matches(".zst")
+                    .trim_end_matches(".jsonl")
+                    .to_owned()
+            })
+            .unwrap_or_else(|| "codex-session".to_owned())
+    });
     let mut repo = "global".to_owned();
     let mut branch: Option<String> = None;
+    let mut is_subagent = false;
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
@@ -354,9 +369,12 @@ pub fn parse_codex_jsonl_with_archived(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(id) = val.get("id").and_then(Value::as_str) {
-            if line_idx == 0 && !id.is_empty() {
-                session_id = id.to_owned();
+        let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if line_idx == 0 && top_type != "response_item" {
+            if let Some(id) = val.get("id").and_then(Value::as_str) {
+                if !id.is_empty() && !id.starts_with("msg_") {
+                    session_id = id.to_owned();
+                }
             }
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
@@ -364,11 +382,26 @@ pub fn parse_codex_jsonl_with_archived(
                 latest_ts = latest_ts.max(dt.timestamp());
             }
         }
-        // Codex v2 `session_meta` payload
+        // Codex v2 `session_meta` payload (NEVER overwrite session_id with `response_item` `msg_...` IDs!)
         if let Some(payload) = val.get("payload") {
-            if let Some(id) = payload.get("id").and_then(Value::as_str) {
-                if !id.is_empty() {
-                    session_id = id.to_owned();
+            if top_type == "session_meta" {
+                if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() && !id.starts_with("msg_") {
+                        session_id = id.to_owned();
+                    }
+                }
+                if payload.get("parent_thread_id").is_some()
+                    || payload.get("agent_role").is_some()
+                    || payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("subagent"))
+                    || payload
+                        .get("source")
+                        .and_then(Value::as_object)
+                        .is_some_and(|o| o.contains_key("subagent"))
+                {
+                    is_subagent = true;
                 }
             }
             if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
@@ -466,6 +499,7 @@ pub fn parse_codex_jsonl_with_archived(
         latest_ts,
     );
     rec.archived = archived;
+    rec.is_subagent = is_subagent;
     Ok(Some(rec))
 }
 
@@ -894,11 +928,17 @@ ORDER BY t.thread_id, m.created_at;
         if acc.turns.is_empty() {
             continue;
         }
-        let title = if acc.title.trim().is_empty() {
-            acc.turns[0].clone()
+        let title_clean = clean_turn_text(&acc.title);
+        let title = if title_clean.is_empty() {
+            acc.turns[0]
+                .trim_start_matches("U: ")
+                .trim_start_matches("A: ")
+                .to_owned()
         } else {
-            acc.title
+            title_clean
         };
+        let is_subagent =
+            tid.starts_with("thread:delegated-task:") || tid.starts_with("thread:subagent:");
         let mut rec = finalize_record(
             format!("t3::{tid}"),
             tid.clone(),
@@ -914,6 +954,7 @@ ORDER BY t.thread_id, m.created_at;
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
+        rec.is_subagent = is_subagent;
         out.push(rec);
     }
     Ok(out)
@@ -972,6 +1013,11 @@ pub fn parse_hermes_sqlite(
     } else {
         "'hermes'"
     };
+    let whatsapp_filter = if has("source") {
+        "AND LOWER(COALESCE(s.source, '')) NOT LIKE 'whatsapp%'"
+    } else {
+        ""
+    };
 
     let sql = format!(
         r#"
@@ -989,6 +1035,7 @@ SELECT
 FROM sessions s
 JOIN messages m ON m.session_id = s.id
 WHERE m.role IN ('user', 'assistant')
+  {whatsapp_filter}
 ORDER BY s.id, m.id;
 "#
     );
@@ -1076,24 +1123,24 @@ ORDER BY s.id, m.id;
     let now_ts = Utc::now().timestamp();
     let mut out = Vec::with_capacity(by_session.len());
     for (sid, acc) in by_session {
-        if acc.turns.is_empty() {
+        if acc.turns.is_empty() || acc.src.to_ascii_lowercase().starts_with("whatsapp") {
             continue;
         }
-        let title = if acc.title.trim().is_empty() {
+        let title_clean = clean_turn_text(&acc.title);
+        let title = if title_clean.is_empty() {
             match profile {
                 Some(p) => format!("Hermes {p} session {sid}"),
                 None => format!("Hermes session {sid}"),
             }
         } else {
-            acc.title
+            title_clean
         };
         let (rec_id, agent_label) = match profile {
             Some(p) => (format!("hermes::{p}::{sid}"), format!("hermes/{p}")),
             None => (format!("hermes::{sid}"), format!("hermes/{}", acc.src)),
         };
-        // Hermes CLI sessions leave `ended_at IS NULL` even when closed; mark `working` only
-        // when open, not archived, and active within the last 15 minutes.
         let working = !acc.archived && acc.is_open && (now_ts - acc.updated_at).abs() <= 900;
+        let is_subagent = acc.src.to_ascii_lowercase().contains("subagent");
         let mut rec = finalize_record(
             rec_id,
             sid.clone(),
@@ -1109,6 +1156,7 @@ ORDER BY s.id, m.id;
         );
         rec.archived = acc.archived;
         rec.working = working;
+        rec.is_subagent = is_subagent;
         out.push(rec);
     }
     Ok(out)
@@ -1123,7 +1171,7 @@ pub fn parse_openclaw_sqlite(
     agent_name: &str,
     known_repos: &HashMap<String, String>,
 ) -> Result<Vec<SessionRecord>> {
-    if !db_path.is_file() {
+    if !db_path.is_file() || agent_name.to_ascii_lowercase().starts_with("wa_") {
         return Ok(Vec::new());
     }
 
@@ -1132,12 +1180,24 @@ pub fn parse_openclaw_sqlite(
         repo: String,
         archived: bool,
         working: bool,
+        is_subagent: bool,
         updated_at: i64,
     }
     let mut node_meta: HashMap<String, NodeMeta> = HashMap::new();
+    let mut blocked_whatsapp_sids: HashSet<String> = HashSet::new();
     let node_cols = sqlite_table_columns(db_path, "session_nodes");
     if !node_cols.is_empty() {
         let has = |c: &str| node_cols.iter().any(|x| x == c);
+        let key_expr = if has("session_key") {
+            "COALESCE(session_key, '')"
+        } else {
+            "''"
+        };
+        let chan_expr = if has("channel") {
+            "COALESCE(channel, '')"
+        } else {
+            "''"
+        };
         let title_expr = match (has("display_name"), has("label")) {
             (true, true) => "COALESCE(display_name, label, '')",
             (true, false) => "COALESCE(display_name, '')",
@@ -1166,13 +1226,27 @@ pub fn parse_openclaw_sqlite(
             (false, false) => "0",
         };
         let sql_nodes = format!(
-            "SELECT current_session_id AS session_id, {title_expr} AS title, {proj_expr} AS project_id, {status_expr} AS status, {arch_expr} AS is_archived, {ts_expr} AS updated_at FROM session_nodes WHERE current_session_id IS NOT NULL;"
+            "SELECT current_session_id AS session_id, {key_expr} AS session_key, {chan_expr} AS channel, {title_expr} AS title, {proj_expr} AS project_id, {status_expr} AS status, {arch_expr} AS is_archived, {ts_expr} AS updated_at FROM session_nodes WHERE current_session_id IS NOT NULL;"
         );
         if let Some(rows) = run_sqlite_json(db_path, &sql_nodes)? {
             for r in rows {
                 let Some(sid) = r.get("session_id").and_then(Value::as_str) else {
                     continue;
                 };
+                let skey = r
+                    .get("session_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let chan = r
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if skey.contains(":whatsapp:") || chan.starts_with("whatsapp") {
+                    blocked_whatsapp_sids.insert(sid.to_owned());
+                    continue;
+                }
                 let proj = r.get("project_id").and_then(Value::as_str).unwrap_or("");
                 let repo = if !proj.is_empty() {
                     infer_repo_from_path(proj, known_repos)
@@ -1190,6 +1264,7 @@ pub fn parse_openclaw_sqlite(
                         status.as_str(),
                         "running" | "working" | "active" | "in_progress" | "streaming"
                     );
+                let is_subagent = skey.contains(":subagent:");
                 let raw_ts = r.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
                 let ts = if raw_ts > 10_000_000_000 {
                     raw_ts / 1000
@@ -1207,9 +1282,39 @@ pub fn parse_openclaw_sqlite(
                         repo,
                         archived,
                         working,
+                        is_subagent,
                         updated_at: ts,
                     },
                 );
+            }
+        }
+    }
+
+    // Collect WhatsApp session IDs from `session_windows` BEFORE scanning FTS / transcript_events
+    // so windows with `channel LIKE 'whatsapp%'` or `session_key LIKE '%:whatsapp:%'` are excluded
+    // across ALL tables!
+    let win_cols = sqlite_table_columns(db_path, "session_windows");
+    if !win_cols.is_empty() {
+        let has_w = |c: &str| win_cols.iter().any(|x| x == c);
+        let w_key = if has_w("session_key") {
+            "COALESCE(session_key, '')"
+        } else {
+            "''"
+        };
+        let w_chan = if has_w("channel") {
+            "COALESCE(channel, '')"
+        } else {
+            "''"
+        };
+        let sql_wa_win = format!(
+            "SELECT session_id FROM session_windows WHERE session_id IS NOT NULL AND (LOWER({w_chan}) LIKE 'whatsapp%' OR LOWER({w_key}) LIKE '%:whatsapp:%');"
+        );
+        if let Some(rows) = run_sqlite_json(db_path, &sql_wa_win)? {
+            for r in rows {
+                if let Some(sid) = r.get("session_id").and_then(Value::as_str) {
+                    blocked_whatsapp_sids.insert(sid.to_owned());
+                    node_meta.remove(sid);
+                }
             }
         }
     }
@@ -1219,6 +1324,7 @@ pub fn parse_openclaw_sqlite(
         repo: String,
         archived: bool,
         working: bool,
+        is_subagent: bool,
         latest_ts: i64,
         turns: Vec<String>,
         files: BTreeSet<String>,
@@ -1232,6 +1338,7 @@ pub fn parse_openclaw_sqlite(
                 repo: m.repo.clone(),
                 archived: m.archived,
                 working: m.working,
+                is_subagent: m.is_subagent,
                 latest_ts: ts.max(m.updated_at),
                 turns: Vec::new(),
                 files: BTreeSet::new(),
@@ -1243,6 +1350,7 @@ pub fn parse_openclaw_sqlite(
                 repo: "vault".to_owned(),
                 archived: false,
                 working: false,
+                is_subagent: false,
                 latest_ts: ts,
                 turns: Vec::new(),
                 files: BTreeSet::new(),
@@ -1268,8 +1376,12 @@ ORDER BY c1, c4;
                 let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
                     continue;
                 };
+                if blocked_whatsapp_sids.contains(sid) {
+                    continue;
+                }
                 let role = row.get("role").and_then(Value::as_str).unwrap_or("");
                 let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
+                let msg_is_subagent = msg.contains("[Subagent Context]");
                 let clean = clean_turn_text(msg);
                 if clean.is_empty() {
                     continue;
@@ -1283,6 +1395,9 @@ ORDER BY c1, c4;
                 let acc = by_session
                     .entry(sid.to_owned())
                     .or_insert_with(|| make_acc(sid, ts, &node_meta));
+                if msg_is_subagent {
+                    acc.is_subagent = true;
+                }
                 acc.latest_ts = acc.latest_ts.max(ts);
                 if acc.title.is_empty() && role == "user" {
                     acc.title = truncate_chars(&clean, 140);
@@ -1318,7 +1433,7 @@ ORDER BY session_id, seq;
                 let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
                     continue;
                 };
-                if already_have_fts.contains(sid) {
+                if blocked_whatsapp_sids.contains(sid) || already_have_fts.contains(sid) {
                     continue;
                 }
                 let role = row.get("role").and_then(Value::as_str).unwrap_or("");
@@ -1328,6 +1443,7 @@ ORDER BY session_id, seq;
                 };
                 let msg_val = ev_val.get("message").unwrap_or(&ev_val);
                 let (text, touched) = extract_anthropic_message_content(msg_val);
+                let msg_is_subagent = text.contains("[Subagent Context]");
                 let clean = clean_turn_text(&text);
                 if clean.is_empty() {
                     continue;
@@ -1341,6 +1457,9 @@ ORDER BY session_id, seq;
                 let acc = by_session
                     .entry(sid.to_owned())
                     .or_insert_with(|| make_acc(sid, ts, &node_meta));
+                if msg_is_subagent {
+                    acc.is_subagent = true;
+                }
                 acc.latest_ts = acc.latest_ts.max(ts);
                 for f in touched {
                     acc.files.insert(f);
@@ -1360,24 +1479,52 @@ ORDER BY session_id, seq;
     }
 
     // Pass 3: `session_windows` preview fallback for sessions whose events were zstd-compressed/archived
-    let win_cols = sqlite_table_columns(db_path, "session_windows");
     if win_cols.iter().any(|c| c == "row_transcript_json") {
-        let sql_win = r#"
+        let has_w = |c: &str| win_cols.iter().any(|x| x == c);
+        let w_key = if has_w("session_key") {
+            "COALESCE(session_key, '')"
+        } else {
+            "''"
+        };
+        let w_chan = if has_w("channel") {
+            "COALESCE(channel, '')"
+        } else {
+            "''"
+        };
+        let sql_win = format!(
+            r#"
 SELECT
   session_id,
+  {w_key} AS session_key,
+  {w_chan} AS channel,
   COALESCE(display_name, session_key, '') AS title,
   COALESCE(status, '') AS status,
   CAST(COALESCE(updated_at, created_at, 0) AS INTEGER) AS ts,
   COALESCE(row_transcript_json, '') AS preview_json
 FROM session_windows
 WHERE session_id IS NOT NULL;
-"#;
-        if let Some(rows) = run_sqlite_json(db_path, sql_win)? {
+"#
+        );
+        if let Some(rows) = run_sqlite_json(db_path, &sql_win)? {
             for row in rows {
                 let Some(sid) = row.get("session_id").and_then(Value::as_str) else {
                     continue;
                 };
-                if by_session.contains_key(sid) {
+                let skey = row
+                    .get("session_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let chan = row
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if blocked_whatsapp_sids.contains(sid)
+                    || skey.contains(":whatsapp:")
+                    || chan.starts_with("whatsapp")
+                    || by_session.contains_key(sid)
+                {
                     continue;
                 }
                 let raw_prev = row
@@ -1409,6 +1556,9 @@ WHERE session_id IS NOT NULL;
                     raw_ts
                 };
                 let mut acc = make_acc(sid, ts, &node_meta);
+                if skey.contains(":subagent:") {
+                    acc.is_subagent = true;
+                }
                 if acc.title.is_empty() {
                     acc.title = title_raw.to_owned();
                 }
@@ -1439,13 +1589,14 @@ WHERE session_id IS NOT NULL;
 
     let mut out = Vec::with_capacity(by_session.len());
     for (sid, acc) in by_session {
-        if acc.turns.is_empty() {
+        if acc.turns.is_empty() || blocked_whatsapp_sids.contains(&sid) {
             continue;
         }
-        let title = if acc.title.trim().is_empty() {
+        let title_clean = clean_turn_text(&acc.title);
+        let title = if title_clean.is_empty() {
             format!("OpenClaw {agent_name} session {sid}")
         } else {
-            acc.title
+            title_clean
         };
         let mut rec = finalize_record(
             format!("openclaw-sqlite::{agent_name}::{sid}"),
@@ -1462,6 +1613,7 @@ WHERE session_id IS NOT NULL;
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
+        rec.is_subagent = acc.is_subagent;
         out.push(rec);
     }
     Ok(out)
@@ -1663,16 +1815,111 @@ fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>) {
     (text, files)
 }
 
+/// Extract the Codex conversation UUID from a rollout filename like
+/// `rollout-2026-12-24T22-22-50-01a2aacb-288a-7c93-847b-31f947db2b77.jsonl[.zst]`
+/// so `session_id` works directly with `codex resume <id>`.
+fn extract_codex_conversation_id_from_filename(path: &Path) -> Option<String> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname
+        .strip_suffix(".zst")
+        .unwrap_or(fname)
+        .strip_suffix(".jsonl")
+        .unwrap_or(fname);
+    if stem.len() >= 36 {
+        let tail = &stem[stem.len() - 36..];
+        let parts: Vec<&str> = tail.split('-').collect();
+        if parts.len() == 5
+            && parts[0].len() == 8
+            && parts[1].len() == 4
+            && parts[2].len() == 4
+            && parts[3].len() == 4
+            && parts[4].len() == 12
+            && parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Some(tail.to_owned());
+        }
+    }
+    None
+}
+
+fn strip_xml_section(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut cur = input.to_owned();
+    while let Some(start) = cur.find(open_tag) {
+        if let Some(rel_end) = cur[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            cur.replace_range(start..end, " ");
+        } else {
+            cur.truncate(start);
+            break;
+        }
+    }
+    cur
+}
+
 fn clean_turn_text(raw: &str) -> String {
-    // Strip verbose T3 / Claude harness instruction wrappers if present
-    let stripped = if let Some(idx) = raw.find("<user_request>") {
+    // 1) If wrapped in `<user_request>...</user_request>`, prefer the inner user request.
+    let mut text = if let Some(idx) = raw.find("<user_request>") {
         let after = &raw[idx + "<user_request>".len()..];
-        after.split("</user_request>").next().unwrap_or(after)
+        after
+            .split("</user_request>")
+            .next()
+            .unwrap_or(after)
+            .to_owned()
     } else {
-        raw
+        raw.to_owned()
     };
-    let trimmed = stripped.trim();
-    if trimmed.starts_with("<local-command-caveat>")
+
+    // 2) Handle Claude slash-command XML wrappers (`<command-name>/goal</command-name> ... <command-args>...</command-args>`).
+    if text.contains("<command-name>") || text.contains("<command-message>") {
+        if let Some(args_start) = text.find("<command-args>") {
+            let after = &text[args_start + "<command-args>".len()..];
+            let args = after
+                .split("</command-args>")
+                .next()
+                .unwrap_or(after)
+                .trim();
+            if args.is_empty() {
+                // Bare slash commands like `/clear` or `/compact` carry no user request text!
+                return String::new();
+            }
+            text = args.to_owned();
+        } else {
+            text = strip_xml_section(&text, "<command-name>", "</command-name>");
+            text = strip_xml_section(&text, "<command-message>", "</command-message>");
+            if text.trim().is_empty() {
+                return String::new();
+            }
+        }
+    }
+
+    // 3) Strip system/harness instruction blocks completely.
+    for (open, close) in [
+        ("<t3_code_instructions>", "</t3_code_instructions>"),
+        ("<runtime_info>", "</runtime_info>"),
+        ("<assistant_citations>", "</assistant_citations>"),
+        ("<system-reminder>", "</system-reminder>"),
+        ("<local-command-caveat>", "</local-command-caveat>"),
+        ("<local-command-stdout>", "</local-command-stdout>"),
+        ("<local-command-stderr>", "</local-command-stderr>"),
+        ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
+        ("<user_instructions>", "</user_instructions>"),
+        ("<environment_context>", "</environment_context>"),
+        ("<recommended_plugins>", "</recommended_plugins>"),
+        ("<permissions instructions>", "</permissions instructions>"),
+        ("<collaboration_mode>", "</collaboration_mode>"),
+        ("<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"),
+    ] {
+        if text.contains(open) {
+            text = strip_xml_section(&text, open, close);
+        }
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("<local-command-")
         || trimmed.starts_with("<system-reminder>")
         || trimmed.starts_with("<t3_code_instructions>")
     {
@@ -1744,6 +1991,7 @@ fn finalize_record(
         redacted: r1 || r2,
         archived: false,
         working: false,
+        is_subagent: false,
     }
 }
 

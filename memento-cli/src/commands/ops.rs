@@ -104,6 +104,171 @@ pub struct HandoffArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ModelsSubcommand {
+    /// Show installed vs missing local models, estimated sizes, and active mode (bm25_only vs hybrid)
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Download local semantic/translation models after user acceptance, reporting size and progress
+    Download {
+        /// Model bundle or ID (`default`, `embedder`, `translator`, `all`, `qwen3-embedding`, `translator-romance`, `qwen3-reranker`, ...)
+        #[arg(long, default_value = "default")]
+        model: String,
+        /// Show download plan and byte sizes without downloading anything
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Explicit non-interactive acceptance flag (for scripts/apps)
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        /// Stream NDJSON progress events (`plan`, `file_start`, `progress`, `file_done`, `complete`)
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
+    let data_dir = client::data_dir();
+    let cache_dir = libmemento::code_memory::models::cache_dir_for_data_dir(&data_dir);
+    match cmd {
+        ModelsSubcommand::Status { json: as_json } => {
+            let report = libmemento::code_memory::models::inspect_models_status(&cache_dir);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            println!(
+                "Memento Local Models (mode: {}, cache: {})",
+                report.mode, report.cache_dir
+            );
+            for m in &report.models {
+                let state = if m.installed {
+                    "installed"
+                } else {
+                    "not downloaded"
+                };
+                let def = if m.default_for_platform {
+                    " [default]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  - {:22} ({:10}) {:14} ~{:>6.1} MB{} — {}",
+                    m.id,
+                    m.role,
+                    state,
+                    m.estimated_bytes as f64 / 1_048_576.0,
+                    def,
+                    m.description
+                );
+            }
+            if report.default_remaining_bytes > 0 {
+                println!(
+                    "\nRemaining default download: ~{:.1} MB. Run `memento models download` to enable hybrid semantic search.",
+                    report.default_remaining_bytes as f64 / 1_048_576.0
+                );
+            }
+            Ok(())
+        }
+        ModelsSubcommand::Download {
+            model,
+            dry_run,
+            yes: _yes,
+            json: as_json,
+        } => {
+            use libmemento::code_memory::models::{download_models_with_progress, DownloadEvent};
+            use std::io::Write;
+            let _summary = download_models_with_progress(&cache_dir, &model, dry_run, |ev| {
+                if as_json {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        println!("{line}");
+                        let _ = std::io::stdout().flush();
+                    }
+                } else {
+                    match ev {
+                        DownloadEvent::Plan {
+                            models,
+                            total_files,
+                            cached_files,
+                            remaining_estimated_bytes,
+                            dry_run,
+                            ..
+                        } => {
+                            println!(
+                                    "{} models: {} ({} files, {} already cached, ~{:.1} MB to download)",
+                                    if dry_run { "Dry-run" } else { "Downloading" },
+                                    models.join(", "),
+                                    total_files,
+                                    cached_files,
+                                    remaining_estimated_bytes as f64 / 1_048_576.0
+                                );
+                        }
+                        DownloadEvent::FileStart {
+                            model,
+                            filename,
+                            file_index,
+                            total_files,
+                            bytes_total,
+                            ..
+                        } => {
+                            println!(
+                                "[{file_index}/{total_files}] {model}: {filename} ({:.1} MB)...",
+                                bytes_total as f64 / 1_048_576.0
+                            );
+                        }
+                        DownloadEvent::Progress {
+                            filename,
+                            bytes_downloaded,
+                            bytes_total,
+                            percent,
+                            ..
+                        } => {
+                            eprint!(
+                                "\r  {filename}: {:.1}% ({:.1}/{:.1} MB)",
+                                percent,
+                                bytes_downloaded as f64 / 1_048_576.0,
+                                bytes_total as f64 / 1_048_576.0
+                            );
+                            let _ = std::io::stderr().flush();
+                        }
+                        DownloadEvent::FileDone {
+                            filename,
+                            bytes_downloaded,
+                            cached,
+                            ..
+                        } => {
+                            if !cached {
+                                eprintln!();
+                            }
+                            println!(
+                                "  done: {filename} ({:.1} MB{})",
+                                bytes_downloaded as f64 / 1_048_576.0,
+                                if cached { ", cached" } else { "" }
+                            );
+                        }
+                        DownloadEvent::Complete {
+                            models_ready,
+                            downloaded_bytes,
+                            elapsed_ms,
+                            ..
+                        } => {
+                            println!(
+                                "Models ready: {} (downloaded {:.1} MB in {:.1}s)",
+                                models_ready.join(", "),
+                                downloaded_bytes as f64 / 1_048_576.0,
+                                elapsed_ms / 1000.0
+                            );
+                        }
+                    }
+                }
+            })?;
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
 pub enum OpsSubcommand {
     /// List active operational memories
     List {
@@ -1049,6 +1214,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            if let Some(notice) = val["notice"].as_str() {
+                println!("> Aviso: {notice}");
+            }
             println!("Agent & Bot Sessions ({}, {:.2} ms):", hits.len(), took);
             for (idx, hit) in hits.iter().enumerate() {
                 let cp = hit["checkpoint_id"]
@@ -1065,6 +1233,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 }
                 if hit["archived"].as_bool().unwrap_or(false) {
                     badges.push_str(" [archived]");
+                }
+                if hit["is_subagent"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [subagent]");
                 }
                 println!(
                     "  {}. [{}|{}] {} ({}){}{} score={:.2}",
@@ -1120,6 +1291,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 }
                 if s["archived"].as_bool().unwrap_or(false) {
                     badges.push_str(" [archived]");
+                }
+                if s["is_subagent"].as_bool().unwrap_or(false) {
+                    badges.push_str(" [subagent]");
                 }
                 println!(
                     "  {}. [{}|{}] {} ({}){}",

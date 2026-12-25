@@ -518,8 +518,10 @@ pub async fn preflight_post(
         Ok(pinned)
     });
 
+    let is_resume = is_resume_task(&task);
+    let pure_resume = is_pure_resume_task(&task, req.repo.as_deref());
     let code_fut = tokio::task::spawn_blocking(move || {
-        if !include_code {
+        if !include_code || pure_resume {
             return Ok(libmemento::code_memory::CodeSearchOutcome::default());
         }
         code_store.search_rich(
@@ -533,7 +535,6 @@ pub async fn preflight_post(
         )
     });
 
-    let is_resume = is_resume_task(&task);
     let sess_fut = tokio::task::spawn_blocking(move || -> Result<Vec<SessionHit>> {
         // Item 8: Keep session index fresh (<15ms when unchanged) so active `working` sessions show up!
         let _ = session_store.ensure_fresh(
@@ -641,7 +642,7 @@ pub async fn preflight_post(
     cited_paths.extend(vault_candidates.iter().map(|v| v.source_path.clone()));
 
     let took_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let resp = pack_preflight(
+    let resp = pack_preflight_ext(
         task,
         req.repo,
         budget_tokens,
@@ -650,6 +651,8 @@ pub async fn preflight_post(
         handoff_cands,
         pitfall_cands,
         code_outcome.hits,
+        code_outcome.low_confidence,
+        code_outcome.translated_query,
         code_outcome.warnings,
         code_outcome.notice,
         command_cands,
@@ -681,6 +684,7 @@ pub async fn preflight_post(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn pack_preflight(
     task: String,
     repo: Option<String>,
@@ -690,6 +694,49 @@ fn pack_preflight(
     handoff_cands: Vec<OpsHit>,
     pitfall_cands: Vec<OpsHit>,
     code_candidates: Vec<CodeHit>,
+    warnings: Vec<String>,
+    code_notice: Option<String>,
+    command_cands: Vec<OpsHit>,
+    decision_cands: Vec<OpsHit>,
+    env_pref_cands: Vec<OpsHit>,
+    session_candidates: Vec<SessionHit>,
+    vault_candidates: Vec<PreflightVaultNote>,
+    took_ms: f64,
+) -> PreflightResponse {
+    pack_preflight_ext(
+        task,
+        repo,
+        budget_tokens,
+        verbose,
+        semantic_terms,
+        handoff_cands,
+        pitfall_cands,
+        code_candidates,
+        false,
+        None,
+        warnings,
+        code_notice,
+        command_cands,
+        decision_cands,
+        env_pref_cands,
+        session_candidates,
+        vault_candidates,
+        took_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_preflight_ext(
+    task: String,
+    repo: Option<String>,
+    budget_tokens: usize,
+    verbose: bool,
+    semantic_terms: Vec<String>,
+    handoff_cands: Vec<OpsHit>,
+    pitfall_cands: Vec<OpsHit>,
+    code_candidates: Vec<CodeHit>,
+    code_low_confidence: bool,
+    code_translated_query: Option<String>,
     warnings: Vec<String>,
     code_notice: Option<String>,
     command_cands: Vec<OpsHit>,
@@ -741,10 +788,23 @@ fn pack_preflight(
     }
 
     let is_resume = is_resume_task(&task);
+    let pure_resume = is_pure_resume_task(&task, repo.as_deref());
     let wants_bot_docs = task_mentions_bot_docs(&task);
     let task_tokens = extract_preflight_content_tokens(&task);
     let repo_lower = repo.as_deref().map(|r| r.to_ascii_lowercase());
     let now_ts = chrono::Utc::now().timestamp();
+
+    // Filter out low-confidence or incidental code hits on unrelated non-code tasks (Item 3).
+    let filtered_code = if pure_resume || code_low_confidence {
+        Vec::new()
+    } else {
+        filter_preflight_code_hits(
+            code_candidates,
+            &task,
+            code_translated_query.as_deref(),
+            repo.as_deref(),
+        )
+    };
 
     let ops_relevant = |hit: &OpsHit, min_same_repo: f64, min_global: f64| -> bool {
         let same_repo = repo_lower
@@ -782,6 +842,102 @@ fn pack_preflight(
         used_tokens = estimate_tokens(&prompt);
     }
 
+    // Helper closure to render Recent Sessions (placed FIRST on resume tasks, later otherwise).
+    let mut sessions_rendered = false;
+    let render_sessions = |prompt: &mut String,
+                           used_tokens: &mut usize,
+                           recent_sessions: &mut Vec<SessionHit>,
+                           session_cands: Vec<SessionHit>| {
+        let mut filtered_sessions: Vec<(f64, SessionHit)> = session_cands
+            .into_iter()
+            .filter_map(|sess| {
+                if sess.archived {
+                    return None;
+                }
+                let age_days = ((now_ts - sess.timestamp).max(0) as f64) / 86_400.0;
+                let same_repo = repo_lower
+                    .as_deref()
+                    .is_none_or(|r| sess.repo.eq_ignore_ascii_case(r));
+                let hay = format!("{} {}", sess.title, sess.summary).to_ascii_lowercase();
+                let overlap = task_tokens
+                    .iter()
+                    .filter(|t| hay.contains(t.as_str()))
+                    .count();
+
+                if is_resume {
+                    if !same_repo && overlap == 0 {
+                        return None;
+                    }
+                    if age_days > 45.0 && !sess.working {
+                        return None;
+                    }
+                    if !same_repo && age_days > 14.0 {
+                        return None;
+                    }
+                    let working_boost = if sess.working { 2.0 } else { 0.0 };
+                    let repo_boost = if same_repo { 1.0 } else { 0.0 };
+                    let recency = 1.0 / (1.0 + age_days / 7.0);
+                    let topic_boost = (overlap as f64 * 0.35).min(1.0);
+                    let rank_score =
+                        working_boost + repo_boost + recency + topic_boost + sess.score * 0.4;
+                    Some((rank_score, sess))
+                } else {
+                    if age_days > 90.0 && sess.score < 0.85 {
+                        return None;
+                    }
+                    if !same_repo && (sess.score < 0.72 || overlap == 0) {
+                        return None;
+                    }
+                    if !sess.working && sess.score < 0.62 {
+                        return None;
+                    }
+                    if sess.working && overlap == 0 && sess.score < 0.55 {
+                        return None;
+                    }
+                    let recency = 1.0 / (1.0 + age_days / 30.0);
+                    let rank_score =
+                        sess.score + recency * 0.25 + if sess.working { 0.3 } else { 0.0 };
+                    Some((rank_score, sess))
+                }
+            })
+            .collect();
+        filtered_sessions.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
+        });
+
+        let max_sessions = if is_resume { 4 } else { 2 };
+        let mut sec = String::new();
+        for (_, sess) in filtered_sessions.into_iter().take(max_sessions) {
+            let status_tag = if sess.working { " [working]" } else { "" };
+            let line = format!(
+                "- [session:{}:{}] {} ({}){}: {}",
+                sess.agent,
+                sess.repo,
+                compact_line(&sess.title, 80),
+                sess.timestamp_iso.get(..10).unwrap_or(&sess.timestamp_iso),
+                status_tag,
+                compact_line(&sess.summary, 140)
+            );
+            if try_push(used_tokens, prompt_budget, &mut sec, &line) {
+                recent_sessions.push(sess);
+            }
+        }
+        if !sec.is_empty() {
+            prompt.push_str("\n### Recent Sessions\n");
+            prompt.push_str(&sec);
+            *used_tokens = estimate_tokens(prompt);
+        }
+    };
+
+    let mut session_candidates_opt = Some(session_candidates);
+    if is_resume {
+        if let Some(sc) = session_candidates_opt.take() {
+            render_sessions(&mut prompt, &mut used_tokens, &mut recent_sessions, sc);
+            sessions_rendered = true;
+        }
+    }
+
     // Priority 2: Known Pitfalls / Error Fixes
     let mut sec = String::new();
     for hit in pitfall_cands
@@ -812,24 +968,36 @@ fn pack_preflight(
         used_tokens = estimate_tokens(&prompt);
     }
 
-    // Priority 3: Relevant Code (top 1–3 include real masked code snippets up to ~40 lines;
-    // rank 4+ are 1-liners: `path:Lstart-Lend symbol`)
+    // Priority 3: Relevant Code
+    // - On resume tasks: compact 1-liners only (max 2, no fenced snippets) so sessions stay primary.
+    // - On regular tasks: top 1–3 include masked code snippets up to ~40 lines; rank 4+ are 1-liners.
     let mut sec = String::new();
-    if code_candidates.is_empty() {
-        if let Some(n) = &code_notice {
-            let _ = try_push(
-                &mut used_tokens,
-                prompt_budget,
-                &mut sec,
-                &format!("- [code] {n}"),
+    if filtered_code.is_empty() {
+        if !pure_resume {
+            if let Some(n) = &code_notice {
+                let _ = try_push(
+                    &mut used_tokens,
+                    prompt_budget,
+                    &mut sec,
+                    &format!("- [code] {n}"),
+                );
+            }
+        }
+    } else if is_resume {
+        for mut hit in filtered_code.into_iter().take(2) {
+            hit.snippet = None;
+            let short = format!(
+                "- {}:L{}-L{} {} ({})",
+                hit.file_path, hit.line_start, hit.line_end, hit.qualified_name, hit.kind
             );
+            if try_push(&mut used_tokens, prompt_budget, &mut sec, &short) {
+                code_symbols.push(hit);
+            }
         }
     } else {
-        // Reserve fair per-snippet cap so top hits fit comfortably inside the budget,
-        // grouping multiple functions from the same file under one header to save tokens.
         let remaining_for_code = prompt_budget.saturating_sub(used_tokens);
         let per_snippet_char_cap = ((remaining_for_code * 4) / 3).clamp(400, 1_400);
-        let top_hits: Vec<CodeHit> = code_candidates.into_iter().take(6).collect();
+        let top_hits: Vec<CodeHit> = filtered_code.into_iter().take(6).collect();
         let mut file_order: Vec<String> = Vec::new();
         let mut by_file: std::collections::HashMap<String, Vec<(usize, CodeHit)>> =
             std::collections::HashMap::new();
@@ -1008,89 +1176,10 @@ fn pack_preflight(
         used_tokens = estimate_tokens(&prompt);
     }
 
-    // Priority 6.5: Relevant Past / Active Agent & Bot Sessions (Item 5)
-    {
-        let mut filtered_sessions: Vec<(f64, SessionHit)> = session_candidates
-            .into_iter()
-            .filter_map(|sess| {
-                if sess.archived {
-                    return None;
-                }
-                let age_days = ((now_ts - sess.timestamp).max(0) as f64) / 86_400.0;
-                let same_repo = repo_lower
-                    .as_deref()
-                    .is_none_or(|r| sess.repo.eq_ignore_ascii_case(r));
-                let hay = format!("{} {}", sess.title, sess.summary).to_ascii_lowercase();
-                let overlap = task_tokens
-                    .iter()
-                    .filter(|t| hay.contains(t.as_str()))
-                    .count();
-
-                if is_resume {
-                    // On resume tasks, prioritize active & recent same-repo sessions; drop stale (>45d)
-                    // or unrelated other-repo noise!
-                    if !same_repo && overlap == 0 {
-                        return None;
-                    }
-                    if age_days > 45.0 && !sess.working {
-                        return None;
-                    }
-                    if !same_repo && age_days > 14.0 {
-                        return None;
-                    }
-                    let working_boost = if sess.working { 2.0 } else { 0.0 };
-                    let repo_boost = if same_repo { 1.0 } else { 0.0 };
-                    let recency = 1.0 / (1.0 + age_days / 7.0);
-                    let topic_boost = (overlap as f64 * 0.35).min(1.0);
-                    let rank_score =
-                        working_boost + repo_boost + recency + topic_boost + sess.score * 0.4;
-                    Some((rank_score, sess))
-                } else {
-                    // Non-resume tasks: require strong relevance and drop ancient (>90d) weak hits
-                    if age_days > 90.0 && sess.score < 0.85 {
-                        return None;
-                    }
-                    if !same_repo && (sess.score < 0.72 || overlap == 0) {
-                        return None;
-                    }
-                    if !sess.working && sess.score < 0.62 {
-                        return None;
-                    }
-                    if sess.working && overlap == 0 && sess.score < 0.55 {
-                        return None;
-                    }
-                    let recency = 1.0 / (1.0 + age_days / 30.0);
-                    let rank_score =
-                        sess.score + recency * 0.25 + if sess.working { 0.3 } else { 0.0 };
-                    Some((rank_score, sess))
-                }
-            })
-            .collect();
-        filtered_sessions.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
-        });
-
-        let mut sec = String::new();
-        for (_, sess) in filtered_sessions.into_iter().take(2) {
-            let status_tag = if sess.working { " [working]" } else { "" };
-            let line = format!(
-                "- [session:{}:{}] {} ({}){}: {}",
-                sess.agent,
-                sess.repo,
-                compact_line(&sess.title, 80),
-                sess.timestamp_iso.get(..10).unwrap_or(&sess.timestamp_iso),
-                status_tag,
-                compact_line(&sess.summary, 140)
-            );
-            if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
-                recent_sessions.push(sess);
-            }
-        }
-        if !sec.is_empty() {
-            prompt.push_str("\n### Recent Sessions\n");
-            prompt.push_str(&sec);
-            used_tokens = estimate_tokens(&prompt);
+    // Priority 6.5: Relevant Past / Active Agent & Bot Sessions (when not already emitted first on resume)
+    if !sessions_rendered {
+        if let Some(sc) = session_candidates_opt.take() {
+            render_sessions(&mut prompt, &mut used_tokens, &mut recent_sessions, sc);
         }
     }
 
@@ -1233,13 +1322,214 @@ fn is_resume_task(task: &str) -> bool {
         "resume",
         "pick up",
         "where we left",
+        "where did i leave",
         "in progress",
         "ongoing",
         "last session",
         "handoff",
+        "catch up",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn is_pure_resume_task(task: &str, repo: Option<&str>) -> bool {
+    if !is_resume_task(task) {
+        return false;
+    }
+    const RESUME_META: &[&str] = &[
+        "parei",
+        "andamento",
+        "sessao",
+        "sessoes",
+        "session",
+        "sessions",
+        "retome",
+        "retomar",
+        "continuar",
+        "continue",
+        "resume",
+        "left",
+        "last",
+        "handoff",
+        "ongoing",
+        "progress",
+        "status",
+        "projeto",
+        "project",
+        "repo",
+        "repositorio",
+        "repository",
+        "trabalhando",
+        "working",
+        "fazendo",
+        "pick",
+        "catch",
+    ];
+    let repo_folded = repo.map(fold_ascii_lower);
+    let remaining: Vec<String> = extract_preflight_content_tokens(task)
+        .into_iter()
+        .map(|t| fold_ascii_lower(&t))
+        .filter(|t| {
+            !RESUME_META.contains(&t.as_str())
+                && repo_folded.as_deref().is_none_or(|r| r != t.as_str())
+        })
+        .collect();
+    remaining.is_empty()
+}
+
+fn fold_ascii_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            _ => ch.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn task_has_code_identifier(task: &str) -> bool {
+    task.split_whitespace().any(|raw| {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != '/' && c != ':' && c != '.'
+        });
+        if tok.len() < 3 {
+            return false;
+        }
+        if tok.contains("::") || tok.contains('_') || tok.contains('/') {
+            return true;
+        }
+        if tok.contains('.')
+            && [
+                ".rs", ".swift", ".kt", ".ts", ".tsx", ".js", ".py", ".go", ".java", ".cpp", ".rb",
+            ]
+            .iter()
+            .any(|ext| tok.ends_with(ext))
+        {
+            return true;
+        }
+        tok.chars()
+            .zip(tok.chars().skip(1))
+            .any(|(a, b)| a.is_ascii_lowercase() && b.is_ascii_uppercase())
+    })
+}
+
+fn split_code_tokens_folded(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if raw.is_empty() {
+            continue;
+        }
+        for part in raw.split('_') {
+            if part.is_empty() {
+                continue;
+            }
+            // Split camelCase segments
+            let mut cur = String::new();
+            let mut prev_lower = false;
+            for ch in part.chars() {
+                if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+                    let f = fold_ascii_lower(&cur);
+                    if f.len() >= 3 {
+                        out.push(f);
+                    }
+                    cur.clear();
+                }
+                prev_lower = ch.is_ascii_lowercase();
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                let f = fold_ascii_lower(&cur);
+                if f.len() >= 3 {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn filter_preflight_code_hits(
+    hits: Vec<CodeHit>,
+    task: &str,
+    translated_query: Option<&str>,
+    repo: Option<&str>,
+) -> Vec<CodeHit> {
+    if hits.is_empty() {
+        return hits;
+    }
+    if task_has_code_identifier(task) {
+        return hits;
+    }
+    let repo_folded = repo.map(fold_ascii_lower);
+    let mut concept_stems: Vec<String> = Vec::new();
+    let mut collect_concepts = |src: &str| {
+        for tok in extract_preflight_content_tokens(src) {
+            let f = fold_ascii_lower(&tok);
+            if f.len() < 3 || repo_folded.as_deref() == Some(f.as_str()) {
+                continue;
+            }
+            let stem = if f.len() >= 5 { &f[..5] } else { &f };
+            if !concept_stems.iter().any(|existing| {
+                existing == &f || (existing.len() >= 5 && existing.starts_with(stem))
+            }) {
+                concept_stems.push(f);
+            }
+        }
+    };
+    collect_concepts(task);
+    if let Some(tr) = translated_query {
+        collect_concepts(tr);
+    }
+    if concept_stems.len() < 2 {
+        return hits;
+    }
+
+    hits.into_iter()
+        .filter(|hit| {
+            let mut hit_tokens: Vec<String> = Vec::new();
+            hit_tokens.extend(split_code_tokens_folded(&hit.file_path));
+            hit_tokens.extend(split_code_tokens_folded(&hit.qualified_name));
+            hit_tokens.extend(split_code_tokens_folded(&hit.signature));
+            hit_tokens.extend(split_code_tokens_folded(&hit.doc));
+            if let Some(snip) = &hit.snippet {
+                hit_tokens.extend(split_code_tokens_folded(snip));
+            }
+            let matched = concept_stems
+                .iter()
+                .filter(|c| {
+                    let prefix = if c.len() >= 5 { &c[..5] } else { c.as_str() };
+                    hit_tokens.iter().any(|ht| {
+                        ht == *c || (prefix.len() >= 5 && ht.len() >= 5 && ht.starts_with(prefix))
+                    })
+                })
+                .count();
+
+            let is_passive = matches!(
+                hit.kind.as_str(),
+                "struct" | "enum" | "type" | "const" | "field" | "property" | "interface" | "doc"
+            );
+            if matched == 0 {
+                hit.score >= 0.80
+            } else if matched == 1 {
+                if is_passive {
+                    hit.score >= 0.78
+                } else {
+                    hit.score >= 0.72
+                }
+            } else {
+                true
+            }
+        })
+        .collect()
 }
 
 fn task_mentions_bot_docs(task: &str) -> bool {
@@ -1625,6 +1915,9 @@ pub async fn sessions_index_post(
 #[derive(Debug, Serialize)]
 pub struct SessionSearchResponse {
     pub hits: Vec<SessionHit>,
+    pub low_confidence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<String>,
     pub took_ms: f64,
@@ -1644,22 +1937,25 @@ pub async fn sessions_search_post(
         mgr.semantic_expansion_terms(&req.query, 8).await
     };
     let sessions = Arc::clone(&layer.sessions);
-    let (hits, indexed_ts) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64)> {
+    let (outcome, indexed_ts) = tokio::task::spawn_blocking(
+        move || -> Result<(libmemento::session_memory::SessionSearchOutcome, i64)> {
             let ts = sessions
                 .ensure_fresh(
                     &SessionDiscoverConfig::default(),
                     std::time::Duration::from_secs(2),
                 )
                 .unwrap_or_else(|_| sessions.last_indexed_at());
-            let hits = sessions.search(&req, &semantic_terms)?;
-            Ok((hits, ts))
-        })
-        .await
-        .map_err(|e| internal_err(e.into()))?
-        .map_err(internal_err)?;
+            let outcome = sessions.search_rich(&req, &semantic_terms)?;
+            Ok((outcome, ts))
+        },
+    )
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(internal_err)?;
     Ok(Json(SessionSearchResponse {
-        hits,
+        hits: outcome.hits,
+        low_confidence: outcome.low_confidence,
+        notice: outcome.notice,
         indexed_at: format_unix_iso(indexed_ts),
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))
@@ -1938,6 +2234,9 @@ mod tests {
             turn_count: 2,
             archived: false,
             working: false,
+            is_subagent: false,
+            parent_session_id: None,
+            linked_session_ids: Vec::new(),
             score: 0.50,
         };
         let active_mac_session = SessionHit {
@@ -1956,6 +2255,9 @@ mod tests {
             turn_count: 14,
             archived: false,
             working: true,
+            is_subagent: false,
+            parent_session_id: None,
+            linked_session_ids: Vec::new(),
             score: 0.50,
         };
 
@@ -2030,6 +2332,269 @@ mod tests {
                 .iter()
                 .any(|s| s.session_id == "s-old"),
             "Item 5: stale Oct 2025 unrelated session must be excluded"
+        );
+    }
+
+    #[test]
+    fn tdd_046_item3_resume_preflight_puts_recent_sessions_first_and_reduces_code() {
+        let now_ts = chrono::Utc::now().timestamp();
+        let big_snippet = (1..=35)
+            .map(|i| format!("{i}: let line_{i} = do_work_with_long_identifier_name({i});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let code_hits: Vec<CodeHit> = (0..4)
+            .map(|i| CodeHit {
+                repo: "aginus".to_owned(),
+                file_path: format!("crates/aginus-runtime/src/module_{i}.rs"),
+                lang: "rust".to_owned(),
+                symbol: format!("handler_{i}"),
+                qualified_name: format!("Runtime::handler_{i}"),
+                kind: "method".to_owned(),
+                signature: format!("pub fn handler_{i}(&self)"),
+                doc: "Runtime handler".to_owned(),
+                line_start: 10,
+                line_end: 45,
+                is_test: false,
+                callers: Vec::new(),
+                related_tests: Vec::new(),
+                score: 0.78 - i as f64 * 0.04,
+                snippet: Some(big_snippet.clone()),
+                other_symbols: Vec::new(),
+            })
+            .collect();
+        let sessions = vec![
+            SessionHit {
+                id: "s-1".to_owned(),
+                session_id: "s-1".to_owned(),
+                agent: "t3/claudeAgent".to_owned(),
+                repo: "aginus".to_owned(),
+                title: "Núcleo Rust e TUI 2.0".to_owned(),
+                summary: "Finalizando ponte do Memento e barra lateral".to_owned(),
+                source_path: "statev2.sqlite#thread:s-1".to_owned(),
+                checkpoint_id: None,
+                branch: Some("main".to_owned()),
+                files_touched: Vec::new(),
+                timestamp: now_ts - 60,
+                timestamp_iso: chrono::Utc::now().to_rfc3339(),
+                turn_count: 18,
+                archived: false,
+                working: true,
+                is_subagent: false,
+                parent_session_id: None,
+                linked_session_ids: Vec::new(),
+                score: 0.80,
+            },
+            SessionHit {
+                id: "s-2".to_owned(),
+                session_id: "s-2".to_owned(),
+                agent: "t3/antigravity".to_owned(),
+                repo: "aginus".to_owned(),
+                title: "UX nativa SwiftUI Apple".to_owned(),
+                summary: "Revisando grafo do vault no app Mac".to_owned(),
+                source_path: "statev2.sqlite#thread:s-2".to_owned(),
+                checkpoint_id: None,
+                branch: Some("main".to_owned()),
+                files_touched: Vec::new(),
+                timestamp: now_ts - 600,
+                timestamp_iso: chrono::Utc::now().to_rfc3339(),
+                turn_count: 12,
+                archived: false,
+                working: false,
+                is_subagent: false,
+                parent_session_id: None,
+                linked_session_ids: Vec::new(),
+                score: 0.72,
+            },
+        ];
+
+        // Case A: pure resume ("onde parei no aginus") -> Recent Sessions MUST appear first,
+        // and code must NOT fill the output with snippets!
+        let packed_pure = pack_preflight(
+            "onde parei no aginus".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            code_hits.clone(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            sessions.clone(),
+            Vec::new(),
+            1.2,
+        );
+        assert!(
+            packed_pure.prompt_block.contains("### Recent Sessions"),
+            "Item 3: 'onde parei no aginus' must include Recent Sessions, got:\n{}",
+            packed_pure.prompt_block
+        );
+        assert!(
+            !packed_pure.prompt_block.contains("```rust"),
+            "Item 3: pure resume must not dump large code snippets, got:\n{}",
+            packed_pure.prompt_block
+        );
+        if let Some(code_pos) = packed_pure.prompt_block.find("### Relevant Code") {
+            let sess_pos = packed_pure
+                .prompt_block
+                .find("### Recent Sessions")
+                .unwrap();
+            assert!(
+                sess_pos < code_pos,
+                "Item 3: Recent Sessions must appear BEFORE Relevant Code on resume"
+            );
+        }
+
+        // Case B: topic resume ("retomar o bug do Runtime handler no aginus") -> Recent Sessions
+        // still comes FIRST and code stays compact (no fenced multi-line code dumps)!
+        let packed_topic = pack_preflight(
+            "retomar o bug do Runtime handler no aginus".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            code_hits,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            sessions,
+            Vec::new(),
+            1.2,
+        );
+        let sess_pos = packed_topic
+            .prompt_block
+            .find("### Recent Sessions")
+            .expect("topic resume must include Recent Sessions");
+        if let Some(code_pos) = packed_topic.prompt_block.find("### Relevant Code") {
+            assert!(
+                sess_pos < code_pos,
+                "Item 3: Recent Sessions must precede Relevant Code on topic resume"
+            );
+        }
+        assert!(
+            !packed_topic.prompt_block.contains("```rust"),
+            "Item 3: resume tasks must reduce code to compact 1-line refs, got:\n{}",
+            packed_topic.prompt_block
+        );
+    }
+
+    #[test]
+    fn tdd_046_item3_unrelated_task_omits_incidental_code_hits() {
+        let incidental_episode = CodeHit {
+            repo: "aginus".to_owned(),
+            file_path: "crates/memory/src/episode.rs".to_owned(),
+            lang: "rust".to_owned(),
+            symbol: "Episode".to_owned(),
+            qualified_name: "Episode".to_owned(),
+            kind: "struct".to_owned(),
+            signature: "pub struct Episode { pub id: String, pub timestamp: i64 }".to_owned(),
+            doc: "Episodic memory entry".to_owned(),
+            line_start: 10,
+            line_end: 18,
+            is_test: false,
+            callers: Vec::new(),
+            related_tests: Vec::new(),
+            score: 0.68,
+            snippet: Some("10: pub struct Episode {\n11:   pub id: String,\n12: }".to_owned()),
+            other_symbols: Vec::new(),
+        };
+        let zero_overlap_fn = CodeHit {
+            repo: "aginus".to_owned(),
+            file_path: "crates/learning-engine/src/detailed_generation.rs".to_owned(),
+            lang: "rust".to_owned(),
+            symbol: "generate_paragraph_specs".to_owned(),
+            qualified_name: "ContentPlanner::generate_paragraph_specs".to_owned(),
+            kind: "method".to_owned(),
+            signature:
+                "pub fn generate_paragraph_specs(p: &ContentPartition) -> Vec<ParagraphSpec>"
+                    .to_owned(),
+            doc: String::new(),
+            line_start: 114,
+            line_end: 118,
+            is_test: false,
+            callers: Vec::new(),
+            related_tests: Vec::new(),
+            score: 0.666,
+            snippet: Some("114: pub fn generate_paragraph_specs() { vec![] }".to_owned()),
+            other_symbols: Vec::new(),
+        };
+
+        let packed_unrelated = pack_preflight(
+            "preparar o episódio do podcast".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![incidental_episode, zero_overlap_fn],
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1.5,
+        );
+        assert!(
+            packed_unrelated.code_symbols.is_empty()
+                && !packed_unrelated.prompt_block.contains("### Relevant Code")
+                && !packed_unrelated.prompt_block.contains("Episode"),
+            "Item 3: unrelated task 'preparar o episódio do podcast' must NOT return struct Episode or unrelated code, got:\n{}",
+            packed_unrelated.prompt_block
+        );
+
+        // Positive control: genuine code task must still include relevant code!
+        let real_code = CodeHit {
+            repo: "aginus".to_owned(),
+            file_path: "crates/aginus-runtime/src/response_cache.rs".to_owned(),
+            lang: "rust".to_owned(),
+            symbol: "put".to_owned(),
+            qualified_name: "ResponseCache::put".to_owned(),
+            kind: "method".to_owned(),
+            signature: "pub fn put(&mut self, key: &str, estimated_tokens_saved: usize)".to_owned(),
+            doc: "Store response in cache and compute saved tokens".to_owned(),
+            line_start: 326,
+            line_end: 342,
+            is_test: false,
+            callers: Vec::new(),
+            related_tests: Vec::new(),
+            score: 0.78,
+            snippet: Some(
+                "326: pub fn put(&mut self, key: &str, estimated_tokens_saved: usize) {}"
+                    .to_owned(),
+            ),
+            other_symbols: Vec::new(),
+        };
+        let packed_code = pack_preflight(
+            "how does response cache compute saved tokens when storing a response".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![real_code],
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1.5,
+        );
+        assert!(
+            packed_code.code_symbols.iter().any(|c| c.symbol == "put"),
+            "Item 3 positive control: genuine code task must still return ResponseCache::put"
         );
     }
 }

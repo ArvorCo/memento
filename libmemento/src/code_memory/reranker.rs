@@ -29,6 +29,7 @@ use ort::value::Value;
 use tokenizers::{EncodeOptions, Tokenizer};
 
 use super::embedder::{resolve_model_cache_dir, shared_ort_environment};
+use super::models;
 
 const MMARCO_L12_HF_REPO: &str = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1";
 const BGE_M3_HF_REPO: &str = "BAAI/bge-reranker-v2-m3";
@@ -654,11 +655,57 @@ impl LocalRerankerBackend {
         }
     }
 
+    fn is_locally_cached(&self) -> bool {
+        match self.configured {
+            ConfiguredReranker::MMarcoL12Metal => {
+                models::cached_hf_file(&self.cache_dir, MMARCO_L12_HF_REPO, "model.safetensors")
+                    .is_some()
+                    || models::cached_hf_file(
+                        &self.cache_dir,
+                        MMARCO_L12_HF_REPO,
+                        "pytorch_model.bin",
+                    )
+                    .is_some()
+            }
+            ConfiguredReranker::BgeM3Metal => {
+                models::cached_hf_file(&self.cache_dir, BGE_M3_HF_REPO, "model.safetensors")
+                    .is_some()
+            }
+            ConfiguredReranker::JinaV2MultilingualInt8 => {
+                models::cached_hf_file(&self.cache_dir, JINA_V2_ML_REPO, JINA_V2_ML_INT8_FILE)
+                    .is_some()
+            }
+            ConfiguredReranker::MsMarcoL6Int8 => {
+                models::cached_hf_file(&self.cache_dir, MSMARCO_L6_REPO, MSMARCO_L6_FILE).is_some()
+            }
+            ConfiguredReranker::Qwen3Reranker06BGguf => {
+                models::cached_hf_file(
+                    &self.cache_dir,
+                    QWEN3_RERANK_GGUF_REPO,
+                    QWEN3_RERANK_GGUF_FILE,
+                )
+                .is_some()
+                    && models::cached_hf_file(
+                        &self.cache_dir,
+                        QWEN3_RERANK_TOKENIZER_REPO,
+                        "tokenizer.json",
+                    )
+                    .is_some()
+            }
+        }
+    }
+
     fn ensure_loaded<'a>(
         &'a self,
         guard: &'a mut Option<LoadedReranker>,
     ) -> Result<&'a mut LoadedReranker> {
         if guard.is_none() {
+            if !self.is_locally_cached() && !models::is_auto_download_allowed() {
+                anyhow::bail!(
+                    "reranker model {} is not downloaded; run `memento models download`",
+                    self.configured.model_id()
+                );
+            }
             fs::create_dir_all(&self.cache_dir).with_context(|| {
                 format!("create reranker cache dir {}", self.cache_dir.display())
             })?;
@@ -691,19 +738,38 @@ impl LocalRerankerBackend {
 }
 
 fn load_qwen3_reranker_gguf(cache_dir: &Path) -> Result<Qwen3Reranker> {
-    let api = ApiBuilder::new()
-        .with_cache_dir(cache_dir.to_path_buf())
-        .with_progress(false)
-        .build()
-        .context("init hf-hub api for Qwen3-Reranker")?;
-    let gguf_path = api
-        .model(QWEN3_RERANK_GGUF_REPO.to_owned())
-        .get(QWEN3_RERANK_GGUF_FILE)
-        .with_context(|| format!("download {QWEN3_RERANK_GGUF_REPO}/{QWEN3_RERANK_GGUF_FILE}"))?;
-    let tok_path = api
-        .model(QWEN3_RERANK_TOKENIZER_REPO.to_owned())
-        .get("tokenizer.json")
-        .with_context(|| format!("download {QWEN3_RERANK_TOKENIZER_REPO}/tokenizer.json"))?;
+    let gguf_path =
+        match models::cached_hf_file(cache_dir, QWEN3_RERANK_GGUF_REPO, QWEN3_RERANK_GGUF_FILE) {
+            Some(p) => p,
+            None => {
+                let api = ApiBuilder::new()
+                    .with_cache_dir(cache_dir.to_path_buf())
+                    .with_progress(false)
+                    .build()
+                    .context("init hf-hub api for Qwen3-Reranker")?;
+                api.model(QWEN3_RERANK_GGUF_REPO.to_owned())
+                    .get(QWEN3_RERANK_GGUF_FILE)
+                    .with_context(|| {
+                        format!("download {QWEN3_RERANK_GGUF_REPO}/{QWEN3_RERANK_GGUF_FILE}")
+                    })?
+            }
+        };
+    let tok_path =
+        match models::cached_hf_file(cache_dir, QWEN3_RERANK_TOKENIZER_REPO, "tokenizer.json") {
+            Some(p) => p,
+            None => {
+                let api = ApiBuilder::new()
+                    .with_cache_dir(cache_dir.to_path_buf())
+                    .with_progress(false)
+                    .build()
+                    .context("init hf-hub api for Qwen3-Reranker")?;
+                api.model(QWEN3_RERANK_TOKENIZER_REPO.to_owned())
+                    .get("tokenizer.json")
+                    .with_context(|| {
+                        format!("download {QWEN3_RERANK_TOKENIZER_REPO}/tokenizer.json")
+                    })?
+            }
+        };
 
     let device = select_candle_device();
     let mut file =
@@ -728,7 +794,7 @@ fn load_qwen3_reranker_gguf(cache_dir: &Path) -> Result<Qwen3Reranker> {
         .embed_tokens(&ids_tensor)
         .map_err(|e| anyhow::anyhow!("extract no/yes embedding rows: {e}"))?;
 
-    Qwen3Reranker::new(model, tokenizer, no_yes, 320)
+    Qwen3Reranker::new(model, tokenizer, no_yes, 224)
         .map_err(|e| anyhow::anyhow!("construct Qwen3Reranker: {e}"))
 }
 
@@ -757,7 +823,22 @@ impl SemanticReranker for LocalRerankerBackend {
     }
 
     fn is_enabled(&self) -> bool {
-        !self.disabled && !is_rerank_disabled_env()
+        if self.disabled || is_rerank_disabled_env() || models::is_no_download_mode() {
+            return false;
+        }
+        self.is_locally_cached() || models::is_auto_download_allowed()
+    }
+
+    fn disable_reason(&self) -> Option<&str> {
+        if self.disabled || is_rerank_disabled_env() {
+            Some("reranker disabled via env")
+        } else if models::is_no_download_mode() {
+            Some("reranker disabled in no-download/BM25-only mode")
+        } else if !self.is_locally_cached() && !models::is_auto_download_allowed() {
+            Some("reranker model not downloaded; run `memento models download`")
+        } else {
+            None
+        }
     }
 
     fn score(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {

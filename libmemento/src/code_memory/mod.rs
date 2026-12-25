@@ -6,6 +6,7 @@
 
 pub mod embedder;
 pub mod extra_langs;
+pub mod models;
 pub mod parser;
 pub mod reranker;
 pub mod translator;
@@ -50,7 +51,10 @@ const TAIL_SNIPPET_CHARS: usize = 520;
 const MAX_SNIPPET_LINE_WIDTH: usize = 160;
 const INLINE_REFRESH_BUDGET_MS: u64 = 150;
 const INLINE_REFRESH_MAX_FILES: usize = 2;
+const INLINE_REFRESH_MAX_FILE_BYTES: u64 = 16 * 1024;
+const INLINE_REFRESH_MAX_TOTAL_BYTES: u64 = 24 * 1024;
 const INLINE_REFRESH_MAX_SYMBOLS: usize = 16;
+const INLINE_REFRESH_MAX_SYMBOLS_WITH_EMBED: usize = 6;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -402,6 +406,7 @@ struct PendingFile {
     rel: String,
     lang: CodeLang,
     stamp: String,
+    size_bytes: u64,
 }
 
 struct ScannedRepo {
@@ -993,17 +998,26 @@ impl CodeStore {
                 continue;
             }
 
-            // Offload multi-file batches (or when budget is already tight) to background worker
-            // so queries always return in <500ms with what is already ready!
+            // Offload multi-file batches, any large file (>16 KB), or tight budgets immediately
+            // to the background worker so queries always return in <500ms with what is already ready!
             let pending_rel_paths: Vec<String> =
                 scanned.pending.iter().map(|pf| pf.rel.clone()).collect();
-            if scanned.pending.len() > INLINE_REFRESH_MAX_FILES || started.elapsed() >= budget {
+            let total_pending_bytes: u64 = scanned.pending.iter().map(|pf| pf.size_bytes).sum();
+            let any_large_file = scanned
+                .pending
+                .iter()
+                .any(|pf| pf.size_bytes > INLINE_REFRESH_MAX_FILE_BYTES);
+            if scanned.pending.len() > INLINE_REFRESH_MAX_FILES
+                || any_large_file
+                || total_pending_bytes > INLINE_REFRESH_MAX_TOTAL_BYTES
+                || started.elapsed() >= budget
+            {
                 stale_warnings.push(format_updating_files_warning(&pending_rel_paths));
                 bg_targets.push((repo, repo_key, root, pending_rel_paths));
                 continue;
             }
 
-            // Parse small inline batch (<= 2 files) and check symbol count before committing inline
+            // Parse small inline batch (<= 2 small files) and check symbol count before committing inline
             let mut parsed_batch: Vec<PendingDoc> = Vec::new();
             let mut total_syms_in_batch = 0usize;
             let mut next_fp = scanned.next_fingerprints;
@@ -1022,7 +1036,12 @@ impl CodeStore {
                     }
                 }
             }
-            if total_syms_in_batch > INLINE_REFRESH_MAX_SYMBOLS && self.embedder.is_enabled() {
+            let max_inline_syms = if self.embedder.is_enabled() {
+                INLINE_REFRESH_MAX_SYMBOLS_WITH_EMBED
+            } else {
+                INLINE_REFRESH_MAX_SYMBOLS
+            };
+            if total_syms_in_batch > max_inline_syms && self.embedder.is_enabled() {
                 stale_warnings.push(format_updating_files_warning(&pending_rel_paths));
                 bg_targets.push((repo, repo_key, root, pending_rel_paths));
                 continue;
@@ -1128,10 +1147,12 @@ impl CodeStore {
         if !new_vectors.is_empty() {
             guard.vectors.upsert_entries(new_vectors);
         }
-        let should_save_vectors_inline = guard.vectors.len() <= 2_500;
-        if should_save_vectors_inline {
+        let vec_snap_bg = if guard.vectors.len() <= 2_500 {
             let _ = guard.vectors.save(&self.dir);
-        }
+            None
+        } else {
+            Some(guard.vectors.snapshot())
+        };
 
         let now_ts = now_unix_secs();
         for (repo_key, next_fp, sym_counts, files_scanned, git_head) in updated_metas {
@@ -1147,15 +1168,12 @@ impl CodeStore {
         persist_meta(&self.dir, &guard.repos)?;
         drop(guard);
 
-        if !should_save_vectors_inline {
-            let inner = Arc::clone(&self.inner);
+        if let Some(snap) = vec_snap_bg {
             let dir = self.dir.clone();
             let _ = std::thread::Builder::new()
                 .name("memento-vec-save".to_owned())
                 .spawn(move || {
-                    if let Ok(g) = inner.lock() {
-                        let _ = g.vectors.save(&dir);
-                    }
+                    let _ = snap.save(&dir);
                 });
         }
         Ok(stale_warnings)
@@ -1282,8 +1300,8 @@ impl CodeStore {
                                 ));
                             }
                         }
-                        for (meta_chunk, pass_chunk) in metas.chunks(64).zip(passages.chunks(64)) {
-                            if let Ok(vecs) = embedder.embed_passages(pass_chunk) {
+                        for (meta_chunk, pass_chunk) in metas.chunks(32).zip(passages.chunks(32)) {
+                            if let Ok(vecs) = embedder.embed_passages_background(pass_chunk) {
                                 for ((id, file_key, repo_ci, kind, is_test), vector) in
                                     meta_chunk.iter().cloned().zip(vecs)
                                 {
@@ -1300,40 +1318,44 @@ impl CodeStore {
                         }
                     }
 
-                    // Commit quickly under the store lock
-                    let Ok(mut g) = inner.lock() else { return };
-                    let fields = g.fields;
-                    if let Ok(mut writer) = g.index.writer_with_num_threads(1, 20_000_000) {
-                        for fk in &deleted_keys {
-                            writer.delete_term(Term::from_field_text(fields.file_key, fk));
-                        }
-                        for (rel, _stamp, recs) in parsed_docs {
-                            let fk = format!("{repo_key}::{rel}");
-                            for (rec, full_body) in recs {
-                                let _ = writer
-                                    .add_document(symbol_to_doc(&rec, &full_body, &fk, fields));
+                    // Commit quickly under the store lock, then serialize vectors.bin lock-free!
+                    let vec_snap = {
+                        let Ok(mut g) = inner.lock() else { return };
+                        let fields = g.fields;
+                        if let Ok(mut writer) = g.index.writer_with_num_threads(1, 20_000_000) {
+                            for fk in &deleted_keys {
+                                writer.delete_term(Term::from_field_text(fields.file_key, fk));
                             }
+                            for (rel, _stamp, recs) in parsed_docs {
+                                let fk = format!("{repo_key}::{rel}");
+                                for (rec, full_body) in recs {
+                                    let _ = writer
+                                        .add_document(symbol_to_doc(&rec, &full_body, &fk, fields));
+                                }
+                            }
+                            let _ = writer.commit();
+                            drop(writer);
+                            let _ = g.reader.reload();
                         }
-                        let _ = writer.commit();
-                        drop(writer);
-                        let _ = g.reader.reload();
-                    }
-                    g.vectors.delete_file_keys(&deleted_keys);
-                    if !new_vectors.is_empty() {
-                        g.vectors.upsert_entries(new_vectors);
-                    }
-                    let _ = g.vectors.save(&dir);
+                        g.vectors.delete_file_keys(&deleted_keys);
+                        if !new_vectors.is_empty() {
+                            g.vectors.upsert_entries(new_vectors);
+                        }
+                        let snap = g.vectors.snapshot();
 
-                    let now_ts = now_unix_secs();
-                    if let Some(m) = g.repos.get_mut(&repo_key) {
-                        m.fingerprints = next_fp;
-                        m.symbol_count = sym_counts.values().sum();
-                        m.file_symbol_counts = sym_counts;
-                        m.file_count = scanned.files_scanned;
-                        m.git_head = scanned.git_head;
-                        m.indexed_at = now_ts;
-                    }
-                    let _ = persist_meta(&dir, &g.repos);
+                        let now_ts = now_unix_secs();
+                        if let Some(m) = g.repos.get_mut(&repo_key) {
+                            m.fingerprints = next_fp;
+                            m.symbol_count = sym_counts.values().sum();
+                            m.file_symbol_counts = sym_counts;
+                            m.file_count = scanned.files_scanned;
+                            m.git_head = scanned.git_head;
+                            m.indexed_at = now_ts;
+                        }
+                        let _ = persist_meta(&dir, &g.repos);
+                        snap
+                    };
+                    let _ = vec_snap.save(&dir);
                 }
             });
     }
@@ -1451,6 +1473,13 @@ impl CodeStore {
         // files are always reflected on the same query while keeping p95 well under 500 ms.
         let want_translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
         let want_embed = !opts.bm25_only && self.embedder.is_enabled();
+        // Hold query priority across both original and translated query embeddings so a running
+        // background refresh pauses cleanly between 4-passage micro-batches and never stalls search.
+        let query_priority = if want_embed {
+            self.embedder.begin_query_priority()
+        } else {
+            None
+        };
         struct StageResult {
             stale_warnings: Vec<String>,
             check_ms: f64,
@@ -1519,12 +1548,20 @@ impl CodeStore {
             None
         };
         timings.embed_query_ms = emb_orig_ms + t_emb_en.elapsed().as_secs_f64() * 1000.0;
+        drop(query_priority);
 
         let guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
         let mut warnings = collect_repo_warnings(&guard.repos, repo);
+        if !opts.bm25_only {
+            if let Some(model_warn) = self.embedder.missing_model_warning() {
+                if !warnings.contains(&model_warn) {
+                    warnings.push(model_warn);
+                }
+            }
+        }
         for sw in stale_warnings.drain(..) {
             if !warnings.contains(&sw) {
                 warnings.push(sw);
@@ -2254,10 +2291,10 @@ impl CodeStore {
             }
         }
 
-        // Reciprocal Rank Fusion (RRF, k = 16) combining whole-word BM25 + multilingual Dense
+        // Reciprocal Rank Fusion (RRF, k = 12) combining whole-word BM25 + multilingual Dense
         // embeddings, and when non-English translation fired (P0-1b), fusing BOTH the original
-        // query legs and translated English query legs!
-        const RRF_K: f64 = 16.0;
+        // query legs and translated English query legs weighted by each leg's cosine margin!
+        const RRF_K: f64 = 12.0;
         let has_translation = analyzed_en.is_some();
         let max_lex_score = lex_order
             .first()
@@ -2302,19 +2339,26 @@ impl CodeStore {
                 0.45
             };
             let wbe = if dense_active {
-                0.06 + 0.62 * bm25_trust * lex_quality_en
+                0.06 + 0.58 * bm25_trust * lex_quality_en
             } else {
                 1.25
             };
-            let wdo = if has_dense_orig {
-                1.18 - 0.12 * bm25_trust
-            } else {
-                0.0
-            };
-            let wde = if has_dense_en {
-                1.35 - 0.15 * bm25_trust
-            } else {
-                0.0
+            let total_dense_w = 2.60 - 0.25 * bm25_trust;
+            let (wdo, wde) = match (has_dense_orig, has_dense_en) {
+                (true, true) => {
+                    // Weight native multilingual vs translated dense legs by their cosine margin
+                    // (top - rank40) so a sharp native vector isn't drowned out by a noisy MT leg!
+                    let mo = (dense_margin as f64).max(0.015);
+                    let me = (dense_en_margin as f64).max(0.015) * 1.06;
+                    let orig_share = (mo / (mo + me)).clamp(0.32, 0.72);
+                    (
+                        total_dense_w * orig_share,
+                        total_dense_w * (1.0 - orig_share),
+                    )
+                }
+                (true, false) => (total_dense_w, 0.0),
+                (false, true) => (0.0, total_dense_w),
+                (false, false) => (0.0, 0.0),
             };
             (wbo, wdo, wbe, wde)
         } else {
@@ -2324,7 +2368,7 @@ impl CodeStore {
                 1.0
             };
             let wdo = if dense_active {
-                1.60 - 0.48 * bm25_trust * lex_quality
+                1.65 - 0.48 * bm25_trust * lex_quality
             } else {
                 0.0
             };
@@ -2390,20 +2434,26 @@ impl CodeStore {
                 {
                     fused += 0.14;
                 }
-                let dense_lift_orig = if c.dense_sim > 0.0 {
-                    (c.dense_sim - dense_baseline_sim).max(0.0)
+                let dense_lift_orig = if c.dense_sim > dense_baseline_sim && dense_margin > 1e-4 {
+                    let norm = ((c.dense_sim - dense_baseline_sim) / dense_margin).clamp(0.0, 1.0);
+                    (norm as f64).powf(1.5) * (dense_margin as f64 * 2.2).min(1.0)
                 } else {
                     0.0
                 };
-                let dense_lift_en = if c.dense_en_sim > 0.0 {
-                    (c.dense_en_sim - dense_en_baseline_sim).max(0.0)
-                } else {
-                    0.0
-                };
-                let dense_lift = dense_lift_orig.max(dense_lift_en);
+                let dense_lift_en =
+                    if c.dense_en_sim > dense_en_baseline_sim && dense_en_margin > 1e-4 {
+                        let norm = ((c.dense_en_sim - dense_en_baseline_sim) / dense_en_margin)
+                            .clamp(0.0, 1.0);
+                        (norm as f64).powf(1.5) * (dense_en_margin as f64 * 2.2).min(1.0)
+                    } else {
+                        0.0
+                    };
+                let dense_w_sum = (w_dense + w_dense_en).max(1e-6);
+                let dense_lift =
+                    (w_dense * dense_lift_orig + w_dense_en * dense_lift_en) / dense_w_sum;
                 if dense_lift > 0.0 {
-                    let lift_scale = 1.55 - 0.45 * bm25_trust;
-                    fused += (dense_lift as f64 * lift_scale).min(0.24);
+                    let lift_cap = 0.34 - 0.10 * bm25_trust;
+                    fused += dense_lift * lift_cap;
                 }
                 fused
             } else {
@@ -2412,7 +2462,7 @@ impl CodeStore {
 
             // P1-5: On behavioral questions ("how", "when", "what happens", "como", "quando",
             // "o que acontece"), strongly prefer functions/methods over passive field-only types
-            // and short constants/fields even when their name appears in the question.
+            // and constants/schemas/fields even when their name appears in the question.
             if wants_behavior && !wants_const {
                 if matches!(c.rec.kind.as_str(), "fn" | "method") {
                     score *= 1.18;
@@ -2421,7 +2471,7 @@ impl CodeStore {
                 } else if !c.exact_ident_match
                     && matches!(c.rec.kind.as_str(), "const" | "field" | "property" | "type")
                 {
-                    score *= if span_lines <= 3 { 0.62 } else { 0.78 };
+                    score *= if span_lines <= 25 { 0.55 } else { 0.68 };
                 }
             } else if !wants_const
                 && !c.exact_ident_match
@@ -4019,7 +4069,7 @@ fn scan_repo_files(
     }
 
     type WalkBatch = (
-        Vec<(PathBuf, CodeLang, String, String)>,
+        Vec<(PathBuf, CodeLang, String, String, u64)>,
         HashMap<String, usize>,
     );
     let inspect_file = |path: &Path, root_ref: &Path, batch: &mut WalkBatch| {
@@ -4047,7 +4097,9 @@ fn scan_repo_files(
             .collect::<Vec<_>>()
             .join("/");
         let stamp = file_fingerprint(&meta);
-        batch.0.push((path.to_path_buf(), lang, rel, stamp));
+        batch
+            .0
+            .push((path.to_path_buf(), lang, rel, stamp, meta.len()));
     };
 
     let mut root_batch: WalkBatch = (Vec::new(), HashMap::new());
@@ -4130,7 +4182,9 @@ fn scan_repo_files(
                                     .collect::<Vec<_>>()
                                     .join("/");
                                 let stamp = file_fingerprint(&meta);
-                                batch.0.push((path.to_path_buf(), lang, rel, stamp));
+                                batch
+                                    .0
+                                    .push((path.to_path_buf(), lang, rel, stamp, meta.len()));
                             }
                         }
                         batch
@@ -4146,7 +4200,7 @@ fn scan_repo_files(
         for (ext, cnt) in exts {
             *unindexed_ext_counts.entry(ext).or_default() += cnt;
         }
-        for (abs, lang, rel, stamp) in files {
+        for (abs, lang, rel, stamp, size_bytes) in files {
             files_scanned += 1;
             if prev_fingerprints.remove(&rel).as_deref() == Some(stamp.as_str()) {
                 files_unchanged += 1;
@@ -4158,6 +4212,7 @@ fn scan_repo_files(
                 rel,
                 lang,
                 stamp,
+                size_bytes,
             });
         }
     }
@@ -5377,10 +5432,20 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
             )
         });
 
-    let asks_type = lowered_raw.iter().any(|w| {
+    let asks_type_only = lowered_raw.iter().any(|w| {
         matches!(
             w.as_str(),
-            "struct" | "schema" | "fields" | "columns" | "campos" | "colunas" | "tabela" | "table"
+            "struct" | "schema" | "enum" | "interface" | "tabela" | "table"
+        )
+    }) || lowered_raw.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("what", "fields")
+                | ("which", "fields")
+                | ("what", "columns")
+                | ("which", "columns")
+                | ("quais", "campos")
+                | ("quais", "colunas")
         )
     });
     let asks_quantity_or_duration = lowered_raw.windows(2).any(|w| {
@@ -5394,7 +5459,7 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
                 | ("quantas", _)
         )
     });
-    let wants_behavior = !asks_type
+    let wants_behavior = !asks_type_only
         && !asks_quantity_or_duration
         && lowered_raw.iter().any(|w| {
             matches!(
@@ -7948,6 +8013,413 @@ public struct OnboardingProfileStore {
                 .iter()
                 .map(|h| (&h.file_path, &h.symbol, h.score))
                 .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item2_large_file_edit_does_not_stall_first_or_second_search() -> Result<()> {
+        /// Simulates a real single-device GPU embedder (like Qwen3 Metal) where passage batches
+        /// contend for the model lock unless background embedding uses small preemptable
+        /// micro-batches with query priority.
+        struct ContendedMockEmbedder {
+            model_lock: Mutex<()>,
+            priority_gate: Arc<embedder::QueryPriorityGate>,
+            per_passage_ms: u64,
+            query_ms: u64,
+        }
+
+        impl embedder::SemanticEmbedder for ContendedMockEmbedder {
+            fn model_id(&self) -> &str {
+                "contended-mock-v1"
+            }
+
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn begin_query_priority(&self) -> Option<embedder::QueryPriorityGuard> {
+                Some(self.priority_gate.begin_query())
+            }
+
+            fn min_dense_sim(&self) -> f32 {
+                0.2
+            }
+
+            fn embed_query(&self, _query: &str) -> Result<Option<Vec<f32>>> {
+                let _prio = self.priority_gate.begin_query();
+                let _g = self.model_lock.lock().unwrap();
+                std::thread::sleep(Duration::from_millis(self.query_ms));
+                Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+            }
+
+            fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+                let _g = self.model_lock.lock().unwrap();
+                std::thread::sleep(Duration::from_millis(
+                    self.per_passage_ms * passages.len() as u64,
+                ));
+                Ok(passages.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+            }
+
+            fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+                let mut out = Vec::with_capacity(passages.len());
+                for chunk in passages.chunks(4) {
+                    self.priority_gate.wait_if_query_waiting();
+                    {
+                        let _g = self.model_lock.lock().unwrap();
+                        std::thread::sleep(Duration::from_millis(
+                            self.per_passage_ms * chunk.len() as u64,
+                        ));
+                    }
+                    out.extend(chunk.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]));
+                }
+                Ok(out)
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("Sources"))?;
+
+        // Helper file that answers the search query
+        fs::write(
+            repo_dir.path().join("Sources/BillingChecksum.swift"),
+            "public func computeBillingChecksum(amount: Int) -> Int {\n    return amount * 31\n}\n",
+        )?;
+
+        // Build a ~75 KB Swift file with 14 functions (<= old INLINE_REFRESH_MAX_SYMBOLS=16,
+        // and also large enough to stall if embedded in one unpreemptable batch)
+        let mut big_swift = String::with_capacity(80_000);
+        let padding_line =
+            "    // padding commentary to emulate a large 75KB SwiftUI/view controller file\n";
+        for i in 0..14 {
+            big_swift.push_str(&format!(
+                "public func bigViewHandler{i:02}(value: Int) -> Int {{\n"
+            ));
+            for _ in 0..65 {
+                big_swift.push_str(padding_line);
+            }
+            big_swift.push_str(&format!("    return value + {i}\n}}\n\n"));
+        }
+        assert!(
+            big_swift.len() >= 70_000,
+            "test fixture must be ~75 KB, got {}",
+            big_swift.len()
+        );
+        fs::write(
+            repo_dir.path().join("Sources/BigWorkspaceView.swift"),
+            &big_swift,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/SmallPeer.swift"),
+            "public func smallPeerHelper() -> Int { return 7 }\n",
+        )?;
+
+        // Initial index with fast embedder (0 ms) so setup is instant
+        let fast_store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(ContendedMockEmbedder {
+                model_lock: Mutex::new(()),
+                priority_gate: embedder::QueryPriorityGate::new(),
+                per_passage_ms: 0,
+                query_ms: 0,
+            }),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        fast_store.index_repo(Some("demo"), repo_dir.path())?;
+        drop(fast_store);
+
+        // Reopen with contended slow embedder (60ms/passage => 15 passages = 900ms if unpreempted!)
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(ContendedMockEmbedder {
+                model_lock: Mutex::new(()),
+                priority_gate: embedder::QueryPriorityGate::new(),
+                per_passage_ms: 60,
+                query_ms: 15,
+            }),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+
+        // Edit 2 Swift files, one of them ~75 KB (exact scenario from Item 2!)
+        let mut big_edited = big_swift;
+        big_edited.push_str("public func freshlyAddedLargeSwiftSymbol() -> Int { return 42 }\n");
+        fs::write(
+            repo_dir.path().join("Sources/BigWorkspaceView.swift"),
+            &big_edited,
+        )?;
+        fs::write(
+            repo_dir.path().join("Sources/SmallPeer.swift"),
+            "public func smallPeerHelper() -> Int { return 9 }\n",
+        )?;
+
+        let t1 = Instant::now();
+        let out1 = store.search_rich(
+            "computeBillingChecksum",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            3,
+        )?;
+        let d1 = t1.elapsed();
+        assert!(
+            d1 < Duration::from_millis(500),
+            "Item 2: 1st search after editing 75KB Swift file must finish in <500ms, took {:?}",
+            d1
+        );
+        assert!(
+            out1.warnings
+                .iter()
+                .any(|w| w.contains("BigWorkspaceView.swift") || w.contains("atualizando")),
+            "Item 2: must report large edited file as updating in background, got {:?}",
+            out1.warnings
+        );
+
+        // Give background worker 40ms to grab the model lock, then fire 2nd search
+        std::thread::sleep(Duration::from_millis(40));
+        let t2 = Instant::now();
+        let out2 = store.search_rich(
+            "computeBillingChecksum",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            3,
+        )?;
+        let d2 = t2.elapsed();
+        assert!(
+            d2 < Duration::from_millis(500),
+            "Item 2: 2nd search during background refresh must preempt & finish in <500ms, took {:?}",
+            d2
+        );
+        assert!(
+            out2.hits
+                .iter()
+                .any(|h| h.symbol == "computeBillingChecksum"),
+            "Item 2: 2nd search must still return ready hits"
+        );
+
+        // Wait for background refresh to complete and confirm new symbol is indexed
+        let mut found_new = false;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            let probe = store.search_rich(
+                "freshlyAddedLargeSwiftSymbol",
+                Some("demo"),
+                None,
+                false,
+                &[],
+                5,
+                3,
+            )?;
+            if probe
+                .hits
+                .iter()
+                .any(|h| h.symbol == "freshlyAddedLargeSwiftSymbol")
+            {
+                found_new = true;
+                break;
+            }
+        }
+        assert!(
+            found_new,
+            "Item 2: background refresh must eventually index newly added symbol in 75KB file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item1_sharp_original_dense_margin_beats_noisy_translation_and_passive_const(
+    ) -> Result<()> {
+        /// Deterministic embedder simulating a real multilingual embedder (like Qwen3-Embedding)
+        /// where the original Portuguese query has a sharp cosine margin for the true function,
+        /// while a garbled/noisy translation produces a flat/misleading vector.
+        struct MarginContrastEmbedder;
+
+        impl embedder::SemanticEmbedder for MarginContrastEmbedder {
+            fn model_id(&self) -> &str {
+                "margin-contrast-v1"
+            }
+
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn min_dense_sim(&self) -> f32 {
+                0.30
+            }
+
+            fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
+                if query.contains("garbled") {
+                    // Noisy MT translation: flat L2-normalized vector (low cosine margin ~0.04)
+                    Ok(Some(vec![0.47, 0.52, 0.51, 0.50]))
+                } else {
+                    // Original PT query: sharp L2-normalized vector pointing at dim 0 (true fn)
+                    Ok(Some(vec![0.99, 0.08, 0.08, 0.08]))
+                }
+            }
+
+            fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(passages
+                    .iter()
+                    .map(|p| {
+                        if p.contains("extractFiscalProfileFromFields") {
+                            vec![0.98, 0.14, 0.10, 0.10]
+                        } else if p.contains("FiscalProfileInputSchema") {
+                            vec![0.35, 0.56, 0.53, 0.53]
+                        } else {
+                            vec![0.28, 0.54, 0.56, 0.56]
+                        }
+                    })
+                    .collect())
+            }
+        }
+
+        struct NoisyMockTranslator;
+        impl translator::QueryTranslator for NoisyMockTranslator {
+            fn model_id(&self) -> &str {
+                "noisy-mock-tr"
+            }
+
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn translate_to_english(&self, _query: &str) -> Result<Option<String>> {
+                Ok(Some(
+                    "garbled fiscal profile input schema fields".to_owned(),
+                ))
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/fiscal.ts"),
+            r#"
+export const FiscalProfileInputSchema = {
+  country: "BR",
+  taxId: "cpf",
+  legalName: "string",
+  city: "string",
+  email: "string",
+  fields: "input",
+  garbled: true,
+};
+
+export function extractFiscalProfileFromFields(country: string, fields: Record<string, string>) {
+  if (country !== "BR") {
+    return { country, legalName: fields.legalName };
+  }
+  return { country, taxId: fields.cpf, legalName: fields.legalName };
+}
+
+export function unrelatedFormatterA(x: string) { return x.trim(); }
+export function unrelatedFormatterB(x: string) { return x.toLowerCase(); }
+export function unrelatedFormatterC(x: string) { return x.toUpperCase(); }
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(MarginContrastEmbedder),
+            Arc::new(NoisyMockTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+
+        let out = store.search_rich(
+            "como os campos do formulário viram perfil fiscal sem documento brasileiro no exterior",
+            Some("demo"),
+            None,
+            false,
+            &[],
+            6,
+            3,
+        )?;
+        assert_eq!(
+            out.hits.first().map(|h| h.symbol.as_str()),
+            Some("extractFiscalProfileFromFields"),
+            "Item 1: sharp original dense margin + behavioral bias must put extractFiscalProfileFromFields #1 over passive const FiscalProfileInputSchema, got: {:?}",
+            out.hits
+                .iter()
+                .map(|h| (&h.symbol, &h.kind, h.score))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item10_first_search_with_empty_model_cache_runs_bm25_without_downloading(
+    ) -> Result<()> {
+        use embedder::SemanticEmbedder;
+        use reranker::SemanticReranker;
+        use translator::QueryTranslator;
+
+        let store_dir = tempdir()?;
+        let empty_models_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/cache.rs"),
+            "pub fn compute_saved_tokens(raw_len: usize, delivered_len: usize) -> usize {\n    raw_len.saturating_sub(delivered_len)\n}\n",
+        )?;
+
+        // Wire real production backends pointed at an EMPTY model cache dir (consent not granted!)
+        let embedder = Arc::new(embedder::FastEmbedBackend::new(
+            empty_models_dir.path().to_path_buf(),
+        ));
+        let translator = Arc::new(translator::OnnxMarianTranslator::new(
+            empty_models_dir.path().to_path_buf(),
+        ));
+        let reranker = Arc::new(reranker::LocalRerankerBackend::new(
+            empty_models_dir.path().to_path_buf(),
+        ));
+
+        assert!(
+            !embedder.is_enabled(),
+            "Item 10: uncached embedder must stay disabled without consent"
+        );
+        assert!(
+            !translator.is_enabled(),
+            "Item 10: uncached translator must stay disabled without consent"
+        );
+        assert!(
+            !reranker.is_enabled(),
+            "Item 10: uncached reranker must stay disabled without consent"
+        );
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            embedder,
+            translator,
+            reranker,
+        )?;
+        store.index_repo(Some("demo"), repo_dir.path())?;
+        let out =
+            store.search_rich("compute_saved_tokens", Some("demo"), None, false, &[], 5, 3)?;
+        assert_eq!(
+            out.hits.first().map(|h| h.symbol.as_str()),
+            Some("compute_saved_tokens"),
+            "Item 10: BM25-only no-download search must still return exact matches"
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("BM25") && w.contains("memento models download")),
+            "Item 10: must advise user how to opt into model downloads, got {:?}",
+            out.warnings
+        );
+        assert_eq!(
+            fs::read_dir(empty_models_dir.path())?.count(),
+            0,
+            "Item 10: zero files may be downloaded without explicit consent"
         );
         Ok(())
     }

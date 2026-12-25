@@ -30,10 +30,11 @@ use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 use whatlang::Lang;
 
 use super::embedder::{resolve_model_cache_dir, shared_ort_environment};
+use super::models;
 
 const DEFAULT_ROMANCE_REPO: &str = "Xenova/opus-mt-ROMANCE-en";
 const DEFAULT_MUL_REPO: &str = "Xenova/opus-mt-mul-en";
-const MAX_DECODE_STEPS: usize = 24;
+const MAX_DECODE_STEPS: usize = 44;
 const MAX_CACHE_ENTRIES: usize = 512;
 
 /// Pluggable local query translator trait (allows deterministic offline mocks in tests).
@@ -789,40 +790,71 @@ struct LoadedMarian {
 }
 
 impl LoadedMarian {
+    fn is_cached(repo_id: &str, cache_dir: &Path) -> bool {
+        models::cached_hf_file(cache_dir, repo_id, "config.json").is_some()
+            && models::cached_hf_file(cache_dir, repo_id, "tokenizer.json").is_some()
+            && (models::cached_hf_file(cache_dir, repo_id, "onnx/encoder_model_quantized.onnx")
+                .is_some()
+                || models::cached_hf_file(cache_dir, repo_id, "onnx/encoder_model_int8.onnx")
+                    .is_some())
+            && (models::cached_hf_file(cache_dir, repo_id, "onnx/decoder_model_quantized.onnx")
+                .is_some()
+                || models::cached_hf_file(cache_dir, repo_id, "onnx/decoder_model_int8.onnx")
+                    .is_some())
+            && (models::cached_hf_file(
+                cache_dir,
+                repo_id,
+                "onnx/decoder_with_past_model_quantized.onnx",
+            )
+            .is_some()
+                || models::cached_hf_file(
+                    cache_dir,
+                    repo_id,
+                    "onnx/decoder_with_past_model_int8.onnx",
+                )
+                .is_some())
+    }
+
     fn load(repo_id: &str, cache_dir: &Path) -> Result<Self> {
+        let cached = Self::is_cached(repo_id, cache_dir);
+        if !cached && !models::is_auto_download_allowed() {
+            anyhow::bail!(
+                "translator model {repo_id} is not downloaded; run `memento models download`"
+            );
+        }
         fs::create_dir_all(cache_dir)
             .with_context(|| format!("create translator cache dir {}", cache_dir.display()))?;
-        let api = ApiBuilder::new()
-            .with_cache_dir(cache_dir.to_path_buf())
-            .with_progress(false)
-            .build()
-            .context("init hf-hub api for translator")?;
-        let repo = api.model(repo_id.to_owned());
+        let get_file = |filename: &str| -> Result<PathBuf> {
+            if let Some(local) = models::cached_hf_file(cache_dir, repo_id, filename) {
+                return Ok(local);
+            }
+            let api = ApiBuilder::new()
+                .with_cache_dir(cache_dir.to_path_buf())
+                .with_progress(false)
+                .build()
+                .context("init hf-hub api for translator")?;
+            api.model(repo_id.to_owned())
+                .get(filename)
+                .with_context(|| format!("download {repo_id}/{filename}"))
+        };
 
-        let cfg_path = repo
-            .get("config.json")
-            .with_context(|| format!("download {repo_id}/config.json"))?;
+        let cfg_path = get_file("config.json")?;
         let cfg: MarianConfig =
             serde_json::from_slice(&fs::read(&cfg_path)?).context("parse MarianMT config.json")?;
 
-        let tok_path = repo
-            .get("tokenizer.json")
-            .with_context(|| format!("download {repo_id}/tokenizer.json"))?;
+        let tok_path = get_file("tokenizer.json")?;
         let tokenizer = load_marian_tokenizer(&tok_path)?;
 
-        let enc_path = repo
-            .get("onnx/encoder_model_quantized.onnx")
-            .or_else(|_| repo.get("onnx/encoder_model_int8.onnx"))
-            .with_context(|| format!("download {repo_id} quantized encoder"))?;
+        let enc_path = get_file("onnx/encoder_model_quantized.onnx")
+            .or_else(|_| get_file("onnx/encoder_model_int8.onnx"))
+            .with_context(|| format!("load {repo_id} quantized encoder"))?;
 
-        let dec_first_path = repo
-            .get("onnx/decoder_model_quantized.onnx")
-            .or_else(|_| repo.get("onnx/decoder_model_int8.onnx"))
-            .with_context(|| format!("download {repo_id} quantized first-step decoder"))?;
-        let dec_past_path = repo
-            .get("onnx/decoder_with_past_model_quantized.onnx")
-            .or_else(|_| repo.get("onnx/decoder_with_past_model_int8.onnx"))
-            .with_context(|| format!("download {repo_id} quantized past decoder"))?;
+        let dec_first_path = get_file("onnx/decoder_model_quantized.onnx")
+            .or_else(|_| get_file("onnx/decoder_model_int8.onnx"))
+            .with_context(|| format!("load {repo_id} quantized first-step decoder"))?;
+        let dec_past_path = get_file("onnx/decoder_with_past_model_quantized.onnx")
+            .or_else(|_| get_file("onnx/decoder_with_past_model_int8.onnx"))
+            .with_context(|| format!("load {repo_id} quantized past decoder"))?;
 
         let env = shared_ort_environment()?;
         let threads = 2usize;
@@ -1174,7 +1206,17 @@ impl QueryTranslator for OnnxMarianTranslator {
     }
 
     fn is_enabled(&self) -> bool {
-        !self.disabled && !is_translate_disabled_env()
+        if self.disabled || is_translate_disabled_env() || models::is_no_download_mode() {
+            return false;
+        }
+        if models::is_auto_download_allowed() {
+            return true;
+        }
+        if let Some(ref custom) = self.override_repo {
+            return LoadedMarian::is_cached(custom, &self.cache_dir);
+        }
+        LoadedMarian::is_cached(DEFAULT_ROMANCE_REPO, &self.cache_dir)
+            || LoadedMarian::is_cached(DEFAULT_MUL_REPO, &self.cache_dir)
     }
 
     fn translate_to_english(&self, query: &str) -> Result<Option<String>> {

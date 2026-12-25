@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use fastembed::{
@@ -22,6 +23,7 @@ use fastembed::{
 use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
 
+use super::models;
 use super::reranker::select_candle_device;
 
 const VECTOR_STORE_FILENAME: &str = "vectors.bin";
@@ -51,11 +53,73 @@ pub(crate) fn shared_ort_environment() -> Result<ort::environment::Environment> 
     Ok(env)
 }
 
+/// Cooperative priority scheduler that guarantees live query embeddings preempt
+/// background passage indexing between small micro-batches.
+pub struct QueryPriorityGate {
+    waiting_queries: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+impl QueryPriorityGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            waiting_queries: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn begin_query(self: &Arc<Self>) -> QueryPriorityGuard {
+        self.waiting_queries.fetch_add(1, Ordering::AcqRel);
+        QueryPriorityGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    pub fn has_waiting_query(&self) -> bool {
+        self.waiting_queries.load(Ordering::Acquire) > 0
+    }
+
+    pub fn wait_if_query_waiting(&self) {
+        if !self.has_waiting_query() {
+            return;
+        }
+        if let Ok(mut guard) = self.mu.lock() {
+            while self.has_waiting_query() {
+                guard = match self.cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        }
+    }
+}
+
+/// RAII guard holding query priority until a live search finishes embedding its query vectors.
+pub struct QueryPriorityGuard {
+    gate: Arc<QueryPriorityGate>,
+}
+
+impl Drop for QueryPriorityGuard {
+    fn drop(&mut self) {
+        if self.gate.waiting_queries.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Ok(_g) = self.gate.mu.lock() {
+                self.gate.cv.notify_all();
+            }
+        }
+    }
+}
+
 /// Pluggable semantic embedder trait so production uses local ONNX/Metal (`FastEmbedBackend`)
 /// while unit tests can inject a fast deterministic offline embedder.
 pub trait SemanticEmbedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn is_enabled(&self) -> bool;
+    /// Optional RAII guard elevating live query priority over background refresh workers.
+    fn begin_query_priority(&self) -> Option<QueryPriorityGuard> {
+        None
+    }
     fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>>;
     fn embed_queries(&self, queries: &[String]) -> Result<Vec<Option<Vec<f32>>>> {
         let mut out = Vec::with_capacity(queries.len());
@@ -65,10 +129,20 @@ pub trait SemanticEmbedder: Send + Sync {
         Ok(out)
     }
     fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Background passage embedding using small preemptable micro-batches that yield to live
+    /// queries between batches so searches stay under 500 ms while large files refresh.
+    fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed_passages(passages)
+    }
     /// Minimum cosine similarity threshold for the low-confidence guard when lexical signal is weak.
     /// E5 models have anisotropic cosines (~0.79 threshold); Qwen3-Embedding has isotropic cosines (~0.47).
     fn min_dense_sim(&self) -> f32 {
         0.790
+    }
+    /// Optional 1-line warning emitted when semantic search is running in BM25-only mode
+    /// because local model files have not been downloaded with user consent yet.
+    fn missing_model_warning(&self) -> Option<String> {
+        None
     }
 }
 
@@ -167,6 +241,7 @@ pub struct FastEmbedBackend {
     configured: ConfiguredModel,
     disabled: bool,
     model: Mutex<Option<LoadedEmbedder>>,
+    priority_gate: Arc<QueryPriorityGate>,
 }
 
 impl FastEmbedBackend {
@@ -177,6 +252,44 @@ impl FastEmbedBackend {
             configured: ConfiguredModel::from_env(),
             disabled,
             model: Mutex::new(None),
+            priority_gate: QueryPriorityGate::new(),
+        }
+    }
+
+    fn is_locally_cached(&self) -> bool {
+        match self.configured {
+            ConfiguredModel::Qwen3Embedding06B => {
+                models::cached_hf_file(
+                    &self.cache_dir,
+                    QWEN3_EMBED_GGUF_REPO,
+                    QWEN3_EMBED_GGUF_FILE,
+                )
+                .is_some()
+                    && models::cached_hf_file(
+                        &self.cache_dir,
+                        QWEN3_EMBED_TOKENIZER_REPO,
+                        "tokenizer.json",
+                    )
+                    .is_some()
+            }
+            ConfiguredModel::MultilingualE5Base => models::cached_hf_file(
+                &self.cache_dir,
+                "intfloat/multilingual-e5-base",
+                "onnx/model.onnx",
+            )
+            .is_some(),
+            ConfiguredModel::MultilingualE5Small => models::cached_hf_file(
+                &self.cache_dir,
+                "intfloat/multilingual-e5-small",
+                "onnx/model.onnx",
+            )
+            .is_some(),
+            ConfiguredModel::ParaphraseMlMiniLmQ => models::cached_hf_file(
+                &self.cache_dir,
+                "Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q",
+                "model_optimized.onnx",
+            )
+            .is_some(),
         }
     }
 
@@ -185,28 +298,57 @@ impl FastEmbedBackend {
         guard: &'a mut Option<LoadedEmbedder>,
     ) -> Result<&'a mut LoadedEmbedder> {
         if guard.is_none() {
+            if !self.is_locally_cached() && !models::is_auto_download_allowed() {
+                anyhow::bail!(
+                    "embedding model {} is not downloaded; run `memento models download`",
+                    self.configured.model_id()
+                );
+            }
             fs::create_dir_all(&self.cache_dir).with_context(|| {
                 format!("create fastembed cache dir {}", self.cache_dir.display())
             })?;
             let loaded = match self.configured {
                 ConfiguredModel::Qwen3Embedding06B => {
-                    let api = ApiBuilder::new()
-                        .with_cache_dir(self.cache_dir.clone())
-                        .with_progress(false)
-                        .build()
-                        .context("init hf-hub api for Qwen3-Embedding-0.6B")?;
-                    let gguf_path = api
-                        .model(QWEN3_EMBED_GGUF_REPO.to_owned())
-                        .get(QWEN3_EMBED_GGUF_FILE)
-                        .with_context(|| {
-                            format!("download {QWEN3_EMBED_GGUF_REPO}/{QWEN3_EMBED_GGUF_FILE}")
-                        })?;
-                    let tok_path = api
-                        .model(QWEN3_EMBED_TOKENIZER_REPO.to_owned())
-                        .get("tokenizer.json")
-                        .with_context(|| {
-                            format!("download {QWEN3_EMBED_TOKENIZER_REPO}/tokenizer.json")
-                        })?;
+                    let gguf_path = match models::cached_hf_file(
+                        &self.cache_dir,
+                        QWEN3_EMBED_GGUF_REPO,
+                        QWEN3_EMBED_GGUF_FILE,
+                    ) {
+                        Some(p) => p,
+                        None => {
+                            let api = ApiBuilder::new()
+                                .with_cache_dir(self.cache_dir.clone())
+                                .with_progress(false)
+                                .build()
+                                .context("init hf-hub api for Qwen3-Embedding-0.6B")?;
+                            api.model(QWEN3_EMBED_GGUF_REPO.to_owned())
+                                .get(QWEN3_EMBED_GGUF_FILE)
+                                .with_context(|| {
+                                    format!(
+                                        "download {QWEN3_EMBED_GGUF_REPO}/{QWEN3_EMBED_GGUF_FILE}"
+                                    )
+                                })?
+                        }
+                    };
+                    let tok_path = match models::cached_hf_file(
+                        &self.cache_dir,
+                        QWEN3_EMBED_TOKENIZER_REPO,
+                        "tokenizer.json",
+                    ) {
+                        Some(p) => p,
+                        None => {
+                            let api = ApiBuilder::new()
+                                .with_cache_dir(self.cache_dir.clone())
+                                .with_progress(false)
+                                .build()
+                                .context("init hf-hub api for Qwen3-Embedding-0.6B")?;
+                            api.model(QWEN3_EMBED_TOKENIZER_REPO.to_owned())
+                                .get("tokenizer.json")
+                                .with_context(|| {
+                                    format!("download {QWEN3_EMBED_TOKENIZER_REPO}/tokenizer.json")
+                                })?
+                        }
+                    };
                     let device = select_candle_device();
                     let qwen = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &device, 256)
                         .map_err(|e| anyhow::anyhow!("load Qwen3-Embedding-0.6B GGUF: {e}"))?
@@ -250,7 +392,29 @@ impl SemanticEmbedder for FastEmbedBackend {
     }
 
     fn is_enabled(&self) -> bool {
-        !self.disabled && !is_embed_disabled_env()
+        if self.disabled || is_embed_disabled_env() || models::is_no_download_mode() {
+            return false;
+        }
+        self.is_locally_cached() || models::is_auto_download_allowed()
+    }
+
+    fn missing_model_warning(&self) -> Option<String> {
+        if self.disabled
+            || is_embed_disabled_env()
+            || models::is_no_download_mode()
+            || self.is_locally_cached()
+            || models::is_auto_download_allowed()
+        {
+            return None;
+        }
+        Some(
+            "modo somente BM25 (modelos semânticos não baixados, ~800 MB); rode `memento models download` para ativar busca híbrida"
+                .to_owned(),
+        )
+    }
+
+    fn begin_query_priority(&self) -> Option<QueryPriorityGuard> {
+        Some(self.priority_gate.begin_query())
     }
 
     fn min_dense_sim(&self) -> f32 {
@@ -262,6 +426,7 @@ impl SemanticEmbedder for FastEmbedBackend {
             return Ok(None);
         }
         let prefixed = self.configured.format_query(query);
+        let _prio = self.priority_gate.begin_query();
         let mut guard = self
             .model
             .lock()
@@ -295,6 +460,7 @@ impl SemanticEmbedder for FastEmbedBackend {
         if inputs.is_empty() {
             return Ok(vec![None; queries.len()]);
         }
+        let _prio = self.priority_gate.begin_query();
         let mut guard = self
             .model
             .lock()
@@ -318,6 +484,27 @@ impl SemanticEmbedder for FastEmbedBackend {
     }
 
     fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+        // Inline/foreground indexing must NOT wait on `priority_gate` (a search may itself
+        // trigger a tiny inline refresh while holding `query_priority`), though it still
+        // releases `self.model` between chunks so concurrent queries don't starve.
+        self.embed_passages_batched(passages, 12, 12, false)
+    }
+
+    fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+        // Tiny micro-batches (4 passages ~= 25-50 ms on Metal) releasing the model lock and
+        // yielding to waiting queries between EVERY batch so searches never stall!
+        self.embed_passages_batched(passages, 4, 4, true)
+    }
+}
+
+impl FastEmbedBackend {
+    fn embed_passages_batched(
+        &self,
+        passages: &[String],
+        qwen_batch: usize,
+        onnx_batch: usize,
+        yield_to_queries: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         if !self.is_enabled() || passages.is_empty() {
             return Ok(Vec::new());
         }
@@ -330,27 +517,37 @@ impl SemanticEmbedder for FastEmbedBackend {
         let mut order: Vec<usize> = (0..inputs.len()).collect();
         order.sort_unstable_by_key(|&i| inputs[i].len());
 
-        let mut guard = self
-            .model
-            .lock()
-            .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
-        let model = self.ensure_loaded(&mut guard)?;
-        let mut out: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-        let batch_size = match model {
-            LoadedEmbedder::Qwen3(_) => 24,
-            LoadedEmbedder::Onnx(_) => 16,
+        let batch_size = match self.configured {
+            ConfiguredModel::Qwen3Embedding06B => qwen_batch.max(1),
+            _ => onnx_batch.max(1),
         };
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
+
         for chunk in order.chunks(batch_size) {
+            if yield_to_queries {
+                // Background refresh always yields to live queries BEFORE grabbing the model lock!
+                self.priority_gate.wait_if_query_waiting();
+            }
             let batch: Vec<&str> = chunk.iter().map(|&i| inputs[i].as_str()).collect();
-            let mut vecs = match model {
-                LoadedEmbedder::Onnx(m) => m.embed(batch, Some(batch_size))?,
-                LoadedEmbedder::Qwen3(m) => m
-                    .embed(&batch)
-                    .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?,
+            let mut vecs = {
+                let mut guard = self
+                    .model
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
+                let model = self.ensure_loaded(&mut guard)?;
+                match model {
+                    LoadedEmbedder::Onnx(m) => m.embed(batch, Some(batch_size))?,
+                    LoadedEmbedder::Qwen3(m) => m
+                        .embed(&batch)
+                        .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?,
+                }
             };
             for (&orig_idx, mut v) in chunk.iter().zip(vecs.drain(..)) {
                 l2_normalize(&mut v);
                 out[orig_idx] = v;
+            }
+            if yield_to_queries && self.priority_gate.has_waiting_query() {
+                std::thread::yield_now();
             }
         }
         Ok(out)
@@ -459,6 +656,21 @@ struct PersistedVectorStore {
     entries: Vec<VectorEntry>,
 }
 
+/// Owned point-in-time snapshot of `VectorStore` so serialization & disk writes never hold
+/// `CodeStore`'s mutex while searches are running.
+pub struct VectorStoreSnapshot(PersistedVectorStore);
+
+impl VectorStoreSnapshot {
+    pub fn save(&self, code_dir: &Path) -> Result<()> {
+        let path = code_dir.join(VECTOR_STORE_FILENAME);
+        let tmp = code_dir.join(format!("{VECTOR_STORE_FILENAME}.tmp"));
+        let bytes = bincode::serialize(&self.0).context("serialize code vectors")?;
+        fs::write(&tmp, bytes).context("write temporary vector store")?;
+        fs::rename(&tmp, &path).context("replace vector store atomically")?;
+        Ok(())
+    }
+}
+
 /// Compact incremental exact-cosine vector store persisted alongside Tantivy in `vectors.bin`.
 #[derive(Debug, Default)]
 pub struct VectorStore {
@@ -498,19 +710,17 @@ impl VectorStore {
         }
     }
 
-    pub fn save(&self, code_dir: &Path) -> Result<()> {
-        let path = code_dir.join(VECTOR_STORE_FILENAME);
-        let tmp = code_dir.join(format!("{VECTOR_STORE_FILENAME}.tmp"));
-        let persisted = PersistedVectorStore {
+    pub fn snapshot(&self) -> VectorStoreSnapshot {
+        VectorStoreSnapshot(PersistedVectorStore {
             version: VECTOR_STORE_VERSION,
             model_id: self.model_id.clone(),
             dim: self.dim,
             entries: self.entries.clone(),
-        };
-        let bytes = bincode::serialize(&persisted).context("serialize code vectors")?;
-        fs::write(&tmp, bytes).context("write temporary vector store")?;
-        fs::rename(&tmp, &path).context("replace vector store atomically")?;
-        Ok(())
+        })
+    }
+
+    pub fn save(&self, code_dir: &Path) -> Result<()> {
+        self.snapshot().save(code_dir)
     }
 
     pub fn len(&self) -> usize {
@@ -874,6 +1084,7 @@ mod bench_tests {
             configured: ConfiguredModel::Qwen3Embedding06B,
             disabled: false,
             model: Mutex::new(None),
+            priority_gate: QueryPriorityGate::new(),
         };
         let t_load = Instant::now();
         let _ = emb.embed_query("warmup query")?;
@@ -916,5 +1127,49 @@ mod bench_tests {
         assert_eq!(v1.len(), 512);
         assert_eq!(pv.len(), 48);
         Ok(())
+    }
+
+    #[test]
+    fn query_priority_gate_preempts_background_microbatches() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let gate = QueryPriorityGate::new();
+        let model_lock = Arc::new(Mutex::new(()));
+        let bg_started = Arc::new(AtomicBool::new(false));
+
+        let g_bg = Arc::clone(&gate);
+        let m_bg = Arc::clone(&model_lock);
+        let s_bg = Arc::clone(&bg_started);
+        let bg = std::thread::spawn(move || {
+            for _ in 0..16 {
+                g_bg.wait_if_query_waiting();
+                let _guard = m_bg.lock().unwrap();
+                s_bg.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        while !bg_started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for attempt in 1..=2 {
+            let t0 = Instant::now();
+            let _prio = gate.begin_query();
+            let _guard = model_lock.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            drop(_guard);
+            drop(_prio);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(180),
+                "query #{attempt} must preempt background micro-batches in <180ms, took {:?}",
+                elapsed
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        bg.join().unwrap();
     }
 }

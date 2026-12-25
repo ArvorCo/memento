@@ -131,7 +131,22 @@ pub struct SessionHit {
     pub turn_count: usize,
     pub archived: bool,
     pub working: bool,
+    #[serde(default)]
+    pub is_subagent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_session_ids: Vec<String>,
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionSearchOutcome {
+    pub hits: Vec<SessionHit>,
+    #[serde(default)]
+    pub low_confidence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,7 +509,7 @@ impl SessionStore {
                     .ok()
                     .map(|wm| parsers::file_stamp(&wm))
                     .unwrap_or_default();
-                let stamp = format!("v2|{}|{wal_stamp}", parsers::file_stamp(&m));
+                let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
                 if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                     sources_unchanged += 1;
                 } else {
@@ -653,7 +668,7 @@ impl SessionStore {
                     }
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
-                    let stamp = parsers::file_stamp(&m);
+                    let stamp = format!("v2|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -709,7 +724,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "{}:arch={}",
+                        "v2|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
@@ -1068,19 +1083,37 @@ impl SessionStore {
     }
 
     /// Search agent & bot sessions by natural language, repo, agent, file touched, date range,
-    /// and eigenvector semantic expansion terms.
+    /// and eigenvector semantic expansion terms (backwards-compatible wrapper over `search_rich`).
     pub fn search(
         &self,
         req: &SessionSearchRequest,
         semantic_terms: &[(String, f64)],
     ) -> Result<Vec<SessionHit>> {
+        Ok(self.search_rich(req, semantic_terms)?.hits)
+    }
+
+    /// Rich session search with coverage-aware scoring, score-cutoff tail trimming,
+    /// `low_confidence` signaling, T3/provider deduplication, and WhatsApp exclusion.
+    pub fn search_rich(
+        &self,
+        req: &SessionSearchRequest,
+        semantic_terms: &[(String, f64)],
+    ) -> Result<SessionSearchOutcome> {
         let limit = req.limit.clamp(1, 50);
         let guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
         if guard.meta.source_counts.values().sum::<usize>() == 0 {
-            return Ok(Vec::new());
+            return Ok(SessionSearchOutcome {
+                hits: Vec::new(),
+                low_confidence: !req.query.trim().is_empty(),
+                notice: if req.query.trim().is_empty() {
+                    None
+                } else {
+                    Some("nenhuma sessão indexada".to_owned())
+                },
+            });
         }
 
         let fields = guard.fields;
@@ -1193,8 +1226,6 @@ impl SessionStore {
                 }
                 if !sem_shoulds.is_empty() {
                     let occ = if include_tokens && !tokens.is_empty() {
-                        // Never let eigenvector expansion hijack an explicit lexical query;
-                        // use it as a gentle semantic rerank boost on matching sessions.
                         Occur::Should
                     } else {
                         Occur::Must
@@ -1216,19 +1247,31 @@ impl SessionStore {
         let primary_q = build_query(&base_filters, true, true);
         let mut top = searcher.search(
             primary_q.as_ref(),
-            &TopDocs::with_limit(limit.saturating_mul(4).max(32)).order_by_score(),
+            &TopDocs::with_limit(limit.saturating_mul(6).max(48)).order_by_score(),
         )?;
-        // Semantic fallback only when literal/fuzzy query yields zero matches
+        let mut used_semantic_fallback = false;
         if top.is_empty() && !tokens.is_empty() && !semantic_terms.is_empty() {
             let fallback_q = build_query(&base_filters, false, true);
             top = searcher.search(
                 fallback_q.as_ref(),
                 &TopDocs::with_limit(limit.saturating_mul(4).max(32)).order_by_score(),
             )?;
+            used_semantic_fallback = !top.is_empty();
+        }
+        if top.is_empty() {
+            return Ok(SessionSearchOutcome {
+                hits: Vec::new(),
+                low_confidence: has_query,
+                notice: if has_query {
+                    Some("baixa confiança: nenhuma sessão correspondente".to_owned())
+                } else {
+                    None
+                },
+            });
         }
         let max_raw = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
 
-        let mut hits = Vec::new();
+        let mut scored: Vec<(SessionHit, usize, f64)> = Vec::new();
         for (raw, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
@@ -1237,11 +1280,36 @@ impl SessionStore {
             let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
                 continue;
             };
+            if is_whatsapp_session_record(&rec) {
+                continue;
+            }
             if after_ts.is_some_and(|a| rec.timestamp < a)
                 || before_ts.is_some_and(|b| rec.timestamp > b)
             {
                 continue;
             }
+            let hay_folded = fold_text(&format!(
+                "{} {} {} {} {} {}",
+                rec.agent,
+                rec.repo,
+                rec.title,
+                rec.summary,
+                rec.checkpoint_id.as_deref().unwrap_or(""),
+                rec.files_touched.join(" ")
+            ));
+            let matched_tokens = if tokens.is_empty() {
+                0
+            } else {
+                tokens
+                    .iter()
+                    .filter(|tok| hay_folded.contains(String::as_str(tok)))
+                    .count()
+            };
+            let cov = if tokens.is_empty() {
+                1.0
+            } else {
+                matched_tokens as f64 / tokens.len() as f64
+            };
             let bm25 = if has_query {
                 let rel = (raw as f64 / max_raw).clamp(0.0, 1.0);
                 let abs = (raw as f64 / (raw as f64 + 8.0)).clamp(0.0, 1.0);
@@ -1249,45 +1317,125 @@ impl SessionStore {
             } else {
                 0.5
             };
-            // Boost commit-linked Entire checkpoints slightly for high signal
             let entire_bonus = if rec.checkpoint_id.is_some() {
                 0.06
             } else {
                 0.0
             };
-            let score = (bm25 + entire_bonus).clamp(0.0, 1.0);
+            let score = if !has_query {
+                0.5
+            } else if tokens.len() >= 2 {
+                // Blend BM25 with lexical query-term coverage so single-word coincidences drop cleanly.
+                (0.50 * bm25 + 0.50 * cov + entire_bonus).clamp(0.0, 1.0)
+            } else {
+                (0.75 * bm25 + 0.25 * cov + entire_bonus).clamp(0.0, 1.0)
+            };
 
-            hits.push(SessionHit {
-                id: rec.id,
-                session_id: rec.session_id,
-                agent: rec.agent,
-                repo: rec.repo,
-                title: rec.title,
-                summary: rec.summary,
-                source_path: rec.source_path,
-                checkpoint_id: rec.checkpoint_id,
-                branch: rec.branch,
-                files_touched: rec.files_touched,
-                timestamp: rec.timestamp,
-                timestamp_iso: rec.timestamp_iso,
-                turn_count: rec.turn_count,
-                archived: rec.archived,
-                working: rec.working,
-                score,
-            });
+            scored.push((
+                SessionHit {
+                    id: rec.id,
+                    session_id: rec.session_id,
+                    agent: rec.agent,
+                    repo: rec.repo,
+                    title: rec.title,
+                    summary: rec.summary,
+                    source_path: rec.source_path,
+                    checkpoint_id: rec.checkpoint_id,
+                    branch: rec.branch,
+                    files_touched: rec.files_touched,
+                    timestamp: rec.timestamp,
+                    timestamp_iso: rec.timestamp_iso,
+                    turn_count: rec.turn_count,
+                    archived: rec.archived,
+                    working: rec.working,
+                    is_subagent: rec.is_subagent,
+                    parent_session_id: None,
+                    linked_session_ids: Vec::new(),
+                    score,
+                },
+                matched_tokens,
+                raw as f64,
+            ));
         }
 
         if has_query {
-            hits.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| b.timestamp.cmp(&a.timestamp))
+            scored.sort_by(|a, b| {
+                b.0.score
+                    .total_cmp(&a.0.score)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.0.timestamp.cmp(&a.0.timestamp))
             });
         } else {
-            hits.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+            scored.sort_by_key(|b| std::cmp::Reverse(b.0.timestamp));
         }
-        hits.truncate(limit);
-        Ok(hits)
+
+        // Item 6: Score cutoff + low_confidence signaling so unrelated tail hits don't pad results.
+        let mut low_confidence = used_semantic_fallback;
+        let mut notice = None;
+        let filtered_hits: Vec<SessionHit> = if has_query && !scored.is_empty() {
+            let top_score = scored[0].0.score;
+            let top_matched = scored[0].1;
+            let multi_term = tokens.len() >= 2;
+            let min_abs = 0.50;
+            let min_rel = top_score * 0.65;
+
+            let strong: Vec<SessionHit> = scored
+                .iter()
+                .filter(|(hit, matched, _raw)| {
+                    if hit.score < min_abs || hit.score < min_rel {
+                        return false;
+                    }
+                    if multi_term && top_matched >= 2 && *matched < 2 && hit.score < 0.72 {
+                        return false;
+                    }
+                    if tokens.len() >= 3 && *matched <= 1 && hit.score < 0.75 {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(h, _, _)| h.clone())
+                .collect();
+
+            if strong.is_empty() || (multi_term && top_matched == 0 && !used_semantic_fallback) {
+                low_confidence = true;
+                notice = Some(
+                    "baixa confiança: nenhuma correspondência forte; exibindo melhores candidatos"
+                        .to_owned(),
+                );
+                scored
+                    .into_iter()
+                    .filter(|(_, matched, raw)| *matched > 0 || *raw >= 4.0)
+                    .take(3)
+                    .map(|(h, _, _)| h)
+                    .collect()
+            } else {
+                strong
+            }
+        } else {
+            scored.into_iter().map(|(h, _, _)| h).collect()
+        };
+
+        let mut deduped = if req.agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            dedupe_t3_and_provider_sessions(filtered_hits)
+        } else {
+            let mut list = filtered_hits;
+            if let Some(af) = req
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                propagate_t3_state_to_filtered(&searcher, fields, &mut list, af);
+            }
+            list
+        };
+        deduped.truncate(limit);
+
+        Ok(SessionSearchOutcome {
+            hits: deduped,
+            low_confidence,
+            notice,
+        })
     }
 
     /// List sessions ordered by most recent timestamp (for sidebar UIs like Aginus),
@@ -1314,12 +1462,12 @@ impl SessionStore {
                 )),
             ));
         }
-        if let Some(agent) = req
+        let agent_filter = req
             .agent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(agent) = agent_filter {
             musts.push((
                 Occur::Must,
                 Box::new(TermQuery::new(
@@ -1354,6 +1502,9 @@ impl SessionStore {
             let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) else {
                 continue;
             };
+            if is_whatsapp_session_record(&rec) {
+                continue;
+            }
             if min_ts.is_some_and(|cut| rec.timestamp < cut) {
                 continue;
             }
@@ -1376,14 +1527,188 @@ impl SessionStore {
                 turn_count: rec.turn_count,
                 archived: rec.archived,
                 working: rec.working,
+                is_subagent: rec.is_subagent,
+                parent_session_id: None,
+                linked_session_ids: Vec::new(),
                 score: 1.0,
             });
-            if out.len() >= limit {
+            if out.len() >= limit.saturating_mul(2) {
                 break;
             }
         }
-        out.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
-        Ok(out)
+        let mut final_list = if agent_filter.is_none() {
+            dedupe_t3_and_provider_sessions(out)
+        } else {
+            if let Some(af) = agent_filter {
+                propagate_t3_state_to_filtered(&searcher, fields, &mut out, af);
+            }
+            out
+        };
+        final_list.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
+        final_list.truncate(limit);
+        Ok(final_list)
+    }
+}
+
+fn is_whatsapp_session_record(rec: &SessionRecord) -> bool {
+    let agent_l = rec.agent.to_ascii_lowercase();
+    if agent_l.starts_with("hermes/whatsapp") || agent_l.starts_with("openclaw/wa_") {
+        return true;
+    }
+    let src_l = rec.source_path.to_ascii_lowercase();
+    if src_l.contains("/agents/wa_") || src_l.contains("\\agents\\wa_") {
+        return true;
+    }
+    rec.title.to_ascii_lowercase().contains(":whatsapp:")
+}
+
+fn t3_underlying_agent(agent: &str) -> Option<&'static str> {
+    let lower = agent.to_ascii_lowercase();
+    if !lower.starts_with("t3/") {
+        return None;
+    }
+    let prov = lower.trim_start_matches("t3/");
+    if prov.contains("claude") {
+        Some("claude")
+    } else if prov.contains("codex") {
+        Some("codex")
+    } else if prov.contains("antigravity") {
+        Some("antigravity")
+    } else {
+        None
+    }
+}
+
+fn base_provider_agent(agent: &str) -> &str {
+    agent.split('/').next().unwrap_or(agent)
+}
+
+/// Item 4: Merge duplicate T3 Code + underlying provider CLI sessions (e.g. `t3/claudeAgent` + `claude`)
+/// matched by underlying agent, repository, subagent parity, and timestamp proximity (<= 10 min),
+/// propagating `working` across both sides.
+fn dedupe_t3_and_provider_sessions(hits: Vec<SessionHit>) -> Vec<SessionHit> {
+    let mut t3_indices: Vec<usize> = Vec::new();
+    let mut merged = hits;
+    for (idx, h) in merged.iter().enumerate() {
+        if t3_underlying_agent(&h.agent).is_some() {
+            t3_indices.push(idx);
+        }
+    }
+    if t3_indices.is_empty() {
+        return merged;
+    }
+
+    let mut dropped: HashSet<usize> = HashSet::new();
+    for ci in 0..merged.len() {
+        if t3_underlying_agent(&merged[ci].agent).is_some() {
+            continue;
+        }
+        let c_base = base_provider_agent(&merged[ci].agent).to_ascii_lowercase();
+        if !matches!(c_base.as_str(), "claude" | "codex" | "antigravity") {
+            continue;
+        }
+        let mut best_t3: Option<(i64, usize)> = None;
+        for &ti in &t3_indices {
+            if t3_underlying_agent(&merged[ti].agent) != Some(c_base.as_str()) {
+                continue;
+            }
+            if merged[ti].is_subagent != merged[ci].is_subagent {
+                continue;
+            }
+            if !merged[ti].repo.eq_ignore_ascii_case(&merged[ci].repo) {
+                continue;
+            }
+            let diff = (merged[ti].timestamp - merged[ci].timestamp).abs();
+            if diff <= 600 && best_t3.is_none_or(|(best_diff, _)| diff < best_diff) {
+                best_t3 = Some((diff, ti));
+            }
+        }
+        if let Some((_, ti)) = best_t3 {
+            let child = merged[ci].clone();
+            let parent = &mut merged[ti];
+            parent.working = parent.working || child.working;
+            parent.archived = parent.archived && child.archived;
+            if child.timestamp > parent.timestamp {
+                parent.timestamp = child.timestamp;
+                parent.timestamp_iso = child.timestamp_iso;
+            }
+            parent.turn_count = parent.turn_count.max(child.turn_count);
+            parent.score = parent.score.max(child.score);
+            if !parent.linked_session_ids.contains(&child.session_id) {
+                parent.linked_session_ids.push(child.session_id);
+            }
+            for f in child.files_touched {
+                if parent.files_touched.len() < 40 && !parent.files_touched.contains(&f) {
+                    parent.files_touched.push(f);
+                }
+            }
+            dropped.insert(ci);
+        }
+    }
+
+    if dropped.is_empty() {
+        return merged;
+    }
+    merged
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !dropped.contains(idx))
+        .map(|(_, h)| h)
+        .collect()
+}
+
+/// When filtering by an underlying CLI agent (`--agent claude` / `--agent codex`), look up
+/// matching T3 parent threads so `working=true` and `parent_session_id` still propagate!
+fn propagate_t3_state_to_filtered(
+    searcher: &tantivy::Searcher,
+    fields: SessionFields,
+    hits: &mut [SessionHit],
+    agent_filter: &str,
+) {
+    let norm = agent_filter.to_ascii_lowercase();
+    if !matches!(norm.as_str(), "claude" | "codex" | "antigravity") || hits.is_empty() {
+        return;
+    }
+    let t3_q = TermQuery::new(
+        Term::from_field_text(fields.agent_ci, "t3"),
+        IndexRecordOption::Basic,
+    );
+    let Ok(top) = searcher.search(
+        &t3_q,
+        &TopDocs::with_limit(200).order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
+    ) else {
+        return;
+    };
+    let mut t3_recs: Vec<SessionRecord> = Vec::new();
+    for (_ts, addr) in top {
+        if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
+            if let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) {
+                if let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) {
+                    if t3_underlying_agent(&rec.agent) == Some(norm.as_str()) {
+                        t3_recs.push(rec);
+                    }
+                }
+            }
+        }
+    }
+    if t3_recs.is_empty() {
+        return;
+    }
+    for hit in hits.iter_mut() {
+        let mut best: Option<(i64, &SessionRecord)> = None;
+        for t3 in &t3_recs {
+            if t3.is_subagent != hit.is_subagent || !t3.repo.eq_ignore_ascii_case(&hit.repo) {
+                continue;
+            }
+            let diff = (t3.timestamp - hit.timestamp).abs();
+            if diff <= 600 && best.is_none_or(|(bd, _)| diff < bd) {
+                best = Some((diff, t3));
+            }
+        }
+        if let Some((_, t3)) = best {
+            hit.working = hit.working || t3.working;
+            hit.parent_session_id = Some(t3.session_id.clone());
+        }
     }
 }
 
@@ -1752,6 +2077,7 @@ mod tests {
                 redacted: false,
                 archived: false,
                 working: false,
+                is_subagent: false,
             };
             let r2 = SessionRecord {
                 id: "entire::PNAD::abc123".to_owned(),
@@ -1772,6 +2098,7 @@ mod tests {
                 redacted: false,
                 archived: false,
                 working: false,
+                is_subagent: false,
             };
             writer.add_document(session_to_doc(&r1, "t3::db", f))?;
             writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
@@ -1932,6 +2259,421 @@ mod tests {
                 .any(|s| s.session_id == "codex-fresh-live" && !s.archived),
             "Item 8: ensure_fresh must auto-index new sessions before list/search"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item4_dedupes_t3_claude_duplicate_and_propagates_working_status() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let now_ts = chrono::Utc::now().timestamp();
+        let t3_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let claude_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts - 10, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // 1) T3 SQLite with running `t3/claudeAgent` thread in `aginus`
+        let t3_dir = fake_home.path().join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let sql = format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT);
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, search_text TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('p1', 'aginus', '/tmp/aginus');
+             INSERT INTO orchestration_v2_projection_threads VALUES ('t3-thr-1', 'p1', 'UX nativa SwiftUI Apple', 'claudeAgent', '{t3_iso}', '{t3_iso}', NULL, NULL);
+             INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't3-thr-1', 'running');
+             INSERT INTO orchestration_v2_projection_messages (thread_id, role, streaming, created_at, search_text, payload_json) VALUES ('t3-thr-1', 'user', 0, '{t3_iso}', 'Refatorar sidebar nativa do aginus', '{{}}');"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&t3_db.display().to_string(), &sql])
+            .status()?
+            .success());
+
+        // 2) Underlying Claude Code JSONL created by T3 in the same repo 50s later (`working=false`)
+        let claude_proj = fake_home.path().join(".claude/projects/-tmp-aginus");
+        fs::create_dir_all(&claude_proj)?;
+        fs::write(
+            claude_proj.join("claude-child-uuid.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"/tmp/aginus\",\"gitBranch\":\"main\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Refatorar sidebar nativa do aginus\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Atualizei SidebarView.swift\"}}]}}}}\n"
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        // Combined list MUST merge/dedupe into ONE session with working=true
+        let combined = store.list_recent(&SessionListRequest {
+            recent_days: Some(7),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            combined.len(),
+            1,
+            "Item 4: T3 claudeAgent + underlying Claude session must not be listed twice, got {:?}",
+            combined
+                .iter()
+                .map(|s| (&s.agent, &s.session_id, s.working))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(combined[0].agent, "t3/claudeAgent");
+        assert!(
+            combined[0].working,
+            "Item 4: merged session must keep working=true"
+        );
+
+        // Filtered --agent claude MUST also propagate working=true from parent T3 thread
+        let claude_only = store.list_recent(&SessionListRequest {
+            recent_days: Some(7),
+            agent: Some("claude".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(claude_only.len(), 1);
+        assert!(
+            claude_only[0].working,
+            "Item 4: underlying Claude session must inherit working=true from running T3 parent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item5_clean_titles_codex_uuid_and_subagent_flag() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        // 1) Claude session starting with /clear then /goal wrapper
+        let claude_proj = fake_home.path().join(".claude/projects/-tmp-memento");
+        fs::create_dir_all(&claude_proj)?;
+        fs::write(
+            claude_proj.join("sess-goal-1.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"/tmp/memento\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"<command-name>/clear</command-name> <command-message>clear</command-message> <command-args></command-args>\"}}}}\n\
+                 {{\"type\":\"user\",\"cwd\":\"/tmp/memento\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"<command-name>/goal</command-name> <command-message>goal</command-message> <command-args>Corrigir o grafo do vault e deduplicar sessoes</command-args>\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Vou corrigir agora.\"}}]}}}}\n"
+            ),
+        )?;
+
+        // 2) Claude subagent session (`agent-...jsonl` + isSidechain)
+        fs::write(
+            claude_proj.join("agent-a6c8ac46.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"isSidechain\":true,\"cwd\":\"/tmp/memento\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Audit helper module\"}}}}\n\
+                 {{\"type\":\"assistant\",\"isSidechain\":true,\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Audit complete\"}}]}}}}\n"
+            ),
+        )?;
+
+        // 3) Codex rollout whose filename has the real UUID while lines contain `payload.id = "msg_..."`
+        //    and an `# AGENTS.md instructions` boilerplate turn before the real user request!
+        let codex_dir = fake_home.path().join(".codex/sessions/2026/12/24");
+        fs::create_dir_all(&codex_dir)?;
+        let real_uuid = "01a2aacb-288a-7c93-847b-31f947db2b77";
+        fs::write(
+            codex_dir.join(format!("rollout-2026-12-24T22-22-50-{real_uuid}.jsonl")),
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{real_uuid}\",\"cwd\":\"/tmp/aginus\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"id\":\"msg_01a2aacc-5b35-77a3-9ac2-9f5ec59ca6a5\",\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /tmp/aginus\\n<INSTRUCTIONS>\\nAlways follow repo rules\\n</INSTRUCTIONS>\"}}]}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"id\":\"msg_01a2aacc-5b35-77a3-9ac2-9f5ec59ca6a6\",\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Investigar erro de pareamento no host\"}}]}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"id\":\"msg_01a2aacc-5b35-77a3-9ac2-9f5ec59ca6a7\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Encontrei o erro em HostConnection.swift\"}}]}}}}\n"
+            ),
+        )?;
+
+        // 4) T3 delegated subagent thread
+        let t3_dir = fake_home.path().join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let sql = format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, search_text TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('p1', 'memento', '/tmp/memento');
+             INSERT INTO orchestration_v2_projection_threads VALUES ('thread:delegated-task:abc123', 'p1', 'Subagent code audit', 'codex', '{now_iso}', '{now_iso}', NULL, NULL);
+             INSERT INTO orchestration_v2_projection_messages (thread_id, role, streaming, created_at, search_text, payload_json) VALUES ('thread:delegated-task:abc123', 'user', 0, '{now_iso}', 'Run subagent audit', '{{}}');"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&t3_db.display().to_string(), &sql])
+            .status()?
+            .success());
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        let all = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+
+        let claude_goal = all
+            .iter()
+            .find(|s| s.session_id == "sess-goal-1")
+            .expect("claude goal session present");
+        assert!(
+            !claude_goal.title.contains("<command-name>")
+                && !claude_goal.title.contains("/clear")
+                && claude_goal.title.contains("Corrigir o grafo do vault"),
+            "Item 5: Claude title must strip XML command wrappers and /clear, got {:?}",
+            claude_goal.title
+        );
+
+        let codex = all
+            .iter()
+            .find(|s| s.agent == "codex")
+            .expect("codex session present");
+        assert_eq!(
+            codex.session_id, real_uuid,
+            "Item 5: Codex session_id must be conversation UUID (not msg_...), got {:?}",
+            codex.session_id
+        );
+        assert!(
+            !codex.title.contains("AGENTS.md")
+                && !codex.title.contains("<INSTRUCTIONS>")
+                && codex.title.contains("Investigar erro de pareamento"),
+            "Item 5: Codex title must skip AGENTS.md system prompt and use real request, got {:?}",
+            codex.title
+        );
+
+        // Verify subagent marking on both Claude sidechain and T3 delegated task
+        let claude_sub = all
+            .iter()
+            .find(|s| s.session_id == "agent-a6c8ac46")
+            .expect("claude subagent present");
+        let t3_sub = all
+            .iter()
+            .find(|s| s.session_id == "thread:delegated-task:abc123")
+            .expect("t3 subagent present");
+        assert!(
+            claude_sub.is_subagent && t3_sub.is_subagent,
+            "Item 5: subagent sessions must have is_subagent=true"
+        );
+        assert!(
+            !claude_goal.is_subagent && !codex.is_subagent,
+            "Item 5: primary sessions must have is_subagent=false"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item6_sessions_search_cuts_off_weak_tail_and_flags_low_confidence() -> Result<()> {
+        let dir = tempdir()?;
+        let store = SessionStore::open_or_create(dir.path())?;
+        {
+            let mut guard = store.inner.lock().unwrap();
+            let f = guard.fields;
+            let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+            let make_rec = |id: &str, title: &str, body: &str| SessionRecord {
+                id: format!("claude::{id}"),
+                session_id: id.to_owned(),
+                agent: "claude".to_owned(),
+                repo: "memento".to_owned(),
+                title: title.to_owned(),
+                summary: body.to_owned(),
+                transcript: body.to_owned(),
+                source_path: format!("/tmp/{id}.jsonl"),
+                checkpoint_id: None,
+                branch: None,
+                files_touched: Vec::new(),
+                timestamp: 1_798_000_000,
+                timestamp_iso: "2026-12-23T00:00:00Z".to_owned(),
+                turn_count: 4,
+                redacted: false,
+                archived: false,
+                working: false,
+                is_subagent: false,
+            };
+            writer.add_document(session_to_doc(
+                &make_rec(
+                    "ml-1",
+                    "Experimento de aprendizado de máquina no Verbo",
+                    "Treinamos aprendizado de máquina com gradiente e avaliação de perda.",
+                ),
+                "claude::ml-1",
+                f,
+            ))?;
+            // 6 unrelated sessions that only share a single generic word ("máquina") or nothing
+            for i in 0..6 {
+                writer.add_document(session_to_doc(
+                    &make_rec(
+                        &format!("noise-{i}"),
+                        &format!("Limpeza de disco da máquina local #{i}"),
+                        &format!("Removemos logs temporários da máquina de café e backups #{i}."),
+                    ),
+                    &format!("claude::noise-{i}"),
+                    f,
+                ))?;
+            }
+            writer.commit()?;
+            drop(writer);
+            guard.reader.reload()?;
+            guard
+                .meta
+                .source_counts
+                .insert("claude::ml-1".to_owned(), 1);
+            for i in 0..6 {
+                guard
+                    .meta
+                    .source_counts
+                    .insert(format!("claude::noise-{i}"), 1);
+            }
+        }
+
+        let outcome = store.search_rich(
+            &SessionSearchRequest {
+                query: "aprendizado de máquina".to_owned(),
+                limit: 8,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            !outcome.low_confidence,
+            "Item 6: strong match must not be marked low_confidence"
+        );
+        assert_eq!(
+            outcome.hits.len(),
+            1,
+            "Item 6: weak single-term tail hits must be cut off instead of padding the list, got {:?}",
+            outcome
+                .hits
+                .iter()
+                .map(|h| (&h.session_id, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(outcome.hits[0].session_id, "ml-1");
+
+        // Unrelated query with weak/no match must return low_confidence=true
+        let weak = store.search_rich(
+            &SessionSearchRequest {
+                query: "submarino quântico orbital".to_owned(),
+                limit: 8,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            weak.low_confidence,
+            "Item 6: unmatched query must set low_confidence=true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_046_item7_whatsapp_excluded_from_hermes_and_openclaw_sqlite() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let now_ts = chrono::Utc::now().timestamp();
+        let now_ms = now_ts * 1000;
+
+        // 1) Hermes DB with 1 CLI session + 2 WhatsApp sessions (`whatsapp`, `whatsapp_gateway`)
+        let hermes_dir = fake_home.path().join(".hermes");
+        fs::create_dir_all(&hermes_dir)?;
+        let hermes_db = hermes_dir.join("state.db");
+        let init_hermes = format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('h-cli-ok', 'cli', 'Hermes CLI normal work', '/tmp/memento', {now_ts}, NULL, {now_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-cli-ok', 'user', 'Normal CLI architecture task', {now_ts});
+             INSERT INTO sessions VALUES ('h-wa-1', 'whatsapp', 'Private WA chat 1', '/tmp/memento', {now_ts}, NULL, {now_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-wa-1', 'user', 'wasecretalpha private family chat', {now_ts});
+             INSERT INTO sessions VALUES ('h-wa-2', 'WhatsApp_Bridge', 'Private WA chat 2', '/tmp/memento', {now_ts}, NULL, {now_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-wa-2', 'user', 'wasecretbeta private family chat', {now_ts});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&hermes_db.display().to_string(), &init_hermes])
+            .status()?
+            .success());
+
+        // 2) OpenClaw non-`wa_*` agent (`main`) containing:
+        //    - 1 normal web session
+        //    - 1 session with `:whatsapp:` in session_key (in session_nodes + FTS + transcript_events)
+        //    - 1 session with `channel = 'whatsapp'` in session_windows (plus FTS + transcript_events)
+        //    - 1 session with `channel = 'whatsapp_web'` in session_windows ONLY
+        let oc_main = fake_home.path().join(".openclaw/agents/main/agent");
+        fs::create_dir_all(&oc_main)?;
+        let main_db = oc_main.join("openclaw-agent.sqlite");
+        let init_main = format!(
+            "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, display_name TEXT, label TEXT, project_id TEXT, status TEXT, archived_at INTEGER, updated_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE session_transcript_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 REAL);
+             CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, event_json TEXT, created_at INTEGER, message_role TEXT);
+             CREATE TABLE session_windows (session_id TEXT, session_key TEXT, channel TEXT, display_name TEXT, status TEXT, created_at INTEGER, updated_at INTEGER, row_transcript_json TEXT);
+             INSERT INTO session_nodes VALUES ('agent:main:web:1', 'oc-web-ok', 'Main web ops', NULL, 'memento', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_transcript_fts_content VALUES (1, 'Normal web monitoring check', 'oc-web-ok', 'm1', 'user', {now_ms});
+             INSERT INTO session_nodes VALUES ('agent:main:whatsapp:direct:+5511999', 'oc-wa-key', 'Private WA direct', NULL, '', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_transcript_fts_content VALUES (2, 'wasecretgamma private chat', 'oc-wa-key', 'm2', 'user', {now_ms});
+             INSERT INTO session_nodes VALUES ('agent:main:chan', 'oc-wa-win', 'Private WA window', NULL, '', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_windows VALUES ('oc-wa-win', 'agent:main:chan', 'whatsapp', 'Private WA window', 'done', {now_ms}, {now_ms}, '{{\"lastMessagePreview\":\"wasecretdelta\"}}');
+             INSERT INTO session_transcript_fts_content VALUES (3, 'wasecretdelta private chat', 'oc-wa-win', 'm3', 'user', {now_ms});
+             INSERT INTO session_windows VALUES ('oc-wa-win2', 'agent:main:chan2', 'whatsapp_web', 'Private WA web', 'done', {now_ms}, {now_ms}, '{{\"lastMessagePreview\":\"wasecretepsilon\"}}');"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&main_db.display().to_string(), &init_main])
+            .status()?
+            .success());
+
+        // 3) OpenClaw `wa_*` agent directory (must also be skipped entirely)
+        let oc_wa = fake_home.path().join(".openclaw/agents/wa_contact1/agent");
+        fs::create_dir_all(&oc_wa)?;
+        let wa_db = oc_wa.join("openclaw-agent.sqlite");
+        let init_wa = format!(
+            "CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, display_name TEXT, label TEXT, project_id TEXT, status TEXT, archived_at INTEGER, updated_at INTEGER, last_activity_at INTEGER);
+             CREATE TABLE session_transcript_fts_content (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT, c3 TEXT, c4 REAL);
+             INSERT INTO session_nodes VALUES ('agent:wa:1', 'oc-wa-agent', 'Private WA agent', NULL, '', 'done', NULL, {now_ms}, {now_ms});
+             INSERT INTO session_transcript_fts_content VALUES (1, 'wasecretzeta private chat', 'oc-wa-agent', 'm1', 'user', {now_ms});"
+        );
+        assert!(std::process::Command::new("sqlite3")
+            .args([&wa_db.display().to_string(), &init_wa])
+            .status()?
+            .success());
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let stats = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        assert_eq!(
+            stats.total_sessions, 2,
+            "Item 7: ONLY the 2 non-WhatsApp sessions (h-cli-ok + oc-web-ok) must be indexed & counted, got {:?}",
+            stats
+        );
+
+        let listed = store.list_recent(&SessionListRequest {
+            limit: 50,
+            ..Default::default()
+        })?;
+        let ids: Vec<&str> = listed.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            listed.len(),
+            2,
+            "Item 7: list_recent must show zero WhatsApp sessions, got {:?}",
+            ids
+        );
+        assert!(ids.contains(&"h-cli-ok") && ids.contains(&"oc-web-ok"));
+
+        for secret in [
+            "wasecretalpha",
+            "wasecretbeta",
+            "wasecretgamma",
+            "wasecretdelta",
+            "wasecretepsilon",
+            "wasecretzeta",
+        ] {
+            let res = store.search(
+                &SessionSearchRequest {
+                    query: secret.to_owned(),
+                    limit: 10,
+                    ..Default::default()
+                },
+                &[],
+            )?;
+            assert!(
+                res.is_empty(),
+                "Item 7: WhatsApp secret {secret} must never appear in search, got {:?}",
+                res
+            );
+        }
         Ok(())
     }
 }
