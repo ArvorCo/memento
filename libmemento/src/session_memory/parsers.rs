@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -232,20 +232,103 @@ pub fn parse_claude_jsonl(
     )))
 }
 
-/// Parse an OpenAI Codex `.jsonl` session file by streaming line-by-line.
+/// Load the set of Codex thread IDs and rollout paths marked `archived != 0` in
+/// `~/.codex/state_5.sqlite` (and any future `state_*.sqlite`), read-only.
+pub fn load_codex_archived_set(home: &Path) -> (HashSet<String>, HashSet<String>) {
+    let mut archived_ids = HashSet::new();
+    let mut archived_paths = HashSet::new();
+    let codex_dir = home.join(".codex");
+    let mut dbs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&codex_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name.starts_with("state_") && name.ends_with(".sqlite") && p.is_file() {
+                    dbs.push(p);
+                }
+            }
+        }
+    }
+    dbs.sort();
+    for db_path in dbs {
+        let cols = sqlite_table_columns(&db_path, "threads");
+        if !cols.iter().any(|c| c == "archived") {
+            continue;
+        }
+        let has_rollout = cols.iter().any(|c| c == "rollout_path");
+        let sql = if has_rollout {
+            "SELECT id, COALESCE(rollout_path, '') AS rollout_path FROM threads WHERE archived != 0;"
+        } else {
+            "SELECT id, '' AS rollout_path FROM threads WHERE archived != 0;"
+        };
+        if let Ok(Some(rows)) = run_sqlite_json(&db_path, sql) {
+            for row in rows {
+                if let Some(id) = row.get("id").and_then(Value::as_str) {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() {
+                        archived_ids.insert(trimmed.to_owned());
+                    }
+                }
+                if let Some(rp) = row.get("rollout_path").and_then(Value::as_str) {
+                    let trimmed = rp.trim();
+                    if !trimmed.is_empty() {
+                        archived_paths.insert(trimmed.to_owned());
+                        if let Some(stripped) = trimmed.strip_suffix(".zst") {
+                            archived_paths.insert(stripped.to_owned());
+                        }
+                        if let Some(fname) = Path::new(trimmed).file_name().and_then(|s| s.to_str())
+                        {
+                            archived_paths.insert(fname.to_owned());
+                            if let Some(stripped) = fname.strip_suffix(".zst") {
+                                archived_paths.insert(stripped.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (archived_ids, archived_paths)
+}
+
+/// Parse an OpenAI Codex `.jsonl` (or `.jsonl.zst`) session file by streaming line-by-line.
 pub fn parse_codex_jsonl(
     path: &Path,
     known_repos: &HashMap<String, String>,
 ) -> Result<Option<SessionRecord>> {
+    parse_codex_jsonl_with_archived(path, known_repos, false)
+}
+
+/// Parse an OpenAI Codex `.jsonl` or `.jsonl.zst` session file, marking it archived when either
+/// `archived_override` is true (e.g. from `~/.codex/state_5.sqlite`) or the file lives under
+/// `archived_sessions`.
+pub fn parse_codex_jsonl_with_archived(
+    path: &Path,
+    known_repos: &HashMap<String, String>,
+    archived_override: bool,
+) -> Result<Option<SessionRecord>> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let is_zst = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"));
+    let boxed_read: Box<dyn Read> = if is_zst {
+        Box::new(zstd::stream::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    };
+    let reader = BufReader::with_capacity(64 * 1024, boxed_read);
 
     let mut session_id = path
-        .file_stem()
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("codex-session")
-        .to_owned();
+        .map(|s| {
+            s.trim_end_matches(".zst")
+                .trim_end_matches(".jsonl")
+                .to_owned()
+        })
+        .unwrap_or_else(|| "codex-session".to_owned());
     let mut repo = "global".to_owned();
     let mut branch: Option<String> = None;
     let mut first_user = String::new();
@@ -365,9 +448,10 @@ pub fn parse_codex_jsonl(
     } else {
         first_user
     };
-    let archived = path
-        .components()
-        .any(|c| c.as_os_str() == "archived_sessions");
+    let archived = archived_override
+        || path
+            .components()
+            .any(|c| c.as_os_str() == "archived_sessions");
     let mut rec = finalize_record(
         format!("codex::{session_id}"),
         session_id,

@@ -506,10 +506,15 @@ pub async fn preflight_post(
     });
 
     let pinned_fut = tokio::task::spawn_blocking(move || -> Result<Vec<OpsRecord>> {
+        // Only pin active handoffs scoped to the requested repo (avoid leaking unrelated global env/prefs)
         let mut pinned = Vec::new();
-        pinned.extend(ops_for_pinned.list(Some(OpsKind::Handoff), repo_pinned.as_deref(), 2)?);
-        pinned.extend(ops_for_pinned.list(Some(OpsKind::Preference), repo_pinned.as_deref(), 1)?);
-        pinned.extend(ops_for_pinned.list(Some(OpsKind::EnvFact), repo_pinned.as_deref(), 1)?);
+        if repo_pinned.is_some() {
+            pinned.extend(ops_for_pinned.list(
+                Some(OpsKind::Handoff),
+                repo_pinned.as_deref(),
+                2,
+            )?);
+        }
         Ok(pinned)
     });
 
@@ -528,16 +533,47 @@ pub async fn preflight_post(
         )
     });
 
-    let sess_fut = tokio::task::spawn_blocking(move || {
-        session_store.search(
+    let is_resume = is_resume_task(&task);
+    let sess_fut = tokio::task::spawn_blocking(move || -> Result<Vec<SessionHit>> {
+        // Item 8: Keep session index fresh (<15ms when unchanged) so active `working` sessions show up!
+        let _ = session_store.ensure_fresh(
+            &SessionDiscoverConfig::default(),
+            std::time::Duration::from_secs(2),
+        );
+        let mut merged: Vec<SessionHit> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        // Always inspect recent same-repo non-archived sessions (last 14 days) so active `working`
+        // sessions and resume tasks surface the actual ongoing work first (Item 5).
+        if let Ok(recent) = session_store.list_recent(&SessionListRequest {
+            recent_days: Some(14),
+            repo: repo_sess.clone(),
+            agent: None,
+            include_archived: false,
+            limit: 8,
+        }) {
+            for s in recent {
+                if (is_resume || s.working) && seen_ids.insert(s.id.clone()) {
+                    merged.push(s);
+                }
+            }
+        }
+        if let Ok(searched) = session_store.search(
             &SessionSearchRequest {
                 query: task_sess,
                 repo: repo_sess,
-                limit: 2,
+                limit: 4,
                 ..Default::default()
             },
             &sem_sess,
-        )
+        ) {
+            for s in searched {
+                if seen_ids.insert(s.id.clone()) {
+                    merged.push(s);
+                }
+            }
+        }
+        Ok(merged)
     });
 
     let vault_fut = async {
@@ -547,7 +583,7 @@ pub async fn preflight_post(
         let Some(Extension(h)) = hybrid else {
             return Vec::new();
         };
-        match h.search(task.clone(), semantic_pairs, 3).await {
+        match h.search(task.clone(), semantic_pairs, 6).await {
             Ok(rows) => rows
                 .into_iter()
                 .map(|r| PreflightVaultNote {
@@ -704,9 +740,32 @@ fn pack_preflight(
         true
     }
 
+    let is_resume = is_resume_task(&task);
+    let wants_bot_docs = task_mentions_bot_docs(&task);
+    let task_tokens = extract_preflight_content_tokens(&task);
+    let repo_lower = repo.as_deref().map(|r| r.to_ascii_lowercase());
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let ops_relevant = |hit: &OpsHit, min_same_repo: f64, min_global: f64| -> bool {
+        let same_repo = repo_lower
+            .as_deref()
+            .is_some_and(|r| hit.record.repo.eq_ignore_ascii_case(r));
+        if same_repo {
+            hit.score >= min_same_repo
+        } else if hit.record.repo.eq_ignore_ascii_case("global") {
+            hit.score >= min_global
+        } else {
+            hit.score >= min_global + 0.08
+        }
+    };
+
     // Priority 1: Active Handoffs
     let mut sec = String::new();
-    for hit in handoff_cands.into_iter().take(2) {
+    for hit in handoff_cands
+        .into_iter()
+        .filter(|h| ops_relevant(h, 0.40, 0.72))
+        .take(2)
+    {
         let line = format!(
             "- [handoff:{}] {}: {}",
             hit.record.repo,
@@ -725,7 +784,11 @@ fn pack_preflight(
 
     // Priority 2: Known Pitfalls / Error Fixes
     let mut sec = String::new();
-    for hit in pitfall_cands.into_iter().take(3) {
+    for hit in pitfall_cands
+        .into_iter()
+        .filter(|h| ops_relevant(h, 0.45, 0.68))
+        .take(3)
+    {
         let cmd_suffix = hit
             .record
             .command
@@ -862,7 +925,11 @@ fn pack_preflight(
 
     // Priority 4: Verified Commands & Tool Recipes
     let mut sec = String::new();
-    for hit in command_cands.into_iter().take(3) {
+    for hit in command_cands
+        .into_iter()
+        .filter(|h| ops_relevant(h, 0.45, 0.68))
+        .take(3)
+    {
         let cmd = hit
             .record
             .command
@@ -889,7 +956,11 @@ fn pack_preflight(
 
     // Priority 5: Architectural Decisions
     let mut sec = String::new();
-    for hit in decision_cands.into_iter().take(2) {
+    for hit in decision_cands
+        .into_iter()
+        .filter(|h| ops_relevant(h, 0.45, 0.68))
+        .take(2)
+    {
         let dec_id = hit
             .record
             .decision_id
@@ -915,7 +986,11 @@ fn pack_preflight(
 
     // Priority 6: Environment Facts & Preferences
     let mut sec = String::new();
-    for hit in env_pref_cands.into_iter().take(2) {
+    for hit in env_pref_cands
+        .into_iter()
+        .filter(|h| ops_relevant(h, 0.50, 0.72))
+        .take(2)
+    {
         let line = format!(
             "- [{}:{}] {}: {}",
             hit.record.kind,
@@ -933,16 +1008,79 @@ fn pack_preflight(
         used_tokens = estimate_tokens(&prompt);
     }
 
-    // Priority 6.5: Relevant Past Agent & Bot Sessions
+    // Priority 6.5: Relevant Past / Active Agent & Bot Sessions (Item 5)
     {
+        let mut filtered_sessions: Vec<(f64, SessionHit)> = session_candidates
+            .into_iter()
+            .filter_map(|sess| {
+                if sess.archived {
+                    return None;
+                }
+                let age_days = ((now_ts - sess.timestamp).max(0) as f64) / 86_400.0;
+                let same_repo = repo_lower
+                    .as_deref()
+                    .is_none_or(|r| sess.repo.eq_ignore_ascii_case(r));
+                let hay = format!("{} {}", sess.title, sess.summary).to_ascii_lowercase();
+                let overlap = task_tokens
+                    .iter()
+                    .filter(|t| hay.contains(t.as_str()))
+                    .count();
+
+                if is_resume {
+                    // On resume tasks, prioritize active & recent same-repo sessions; drop stale (>45d)
+                    // or unrelated other-repo noise!
+                    if !same_repo && overlap == 0 {
+                        return None;
+                    }
+                    if age_days > 45.0 && !sess.working {
+                        return None;
+                    }
+                    if !same_repo && age_days > 14.0 {
+                        return None;
+                    }
+                    let working_boost = if sess.working { 2.0 } else { 0.0 };
+                    let repo_boost = if same_repo { 1.0 } else { 0.0 };
+                    let recency = 1.0 / (1.0 + age_days / 7.0);
+                    let topic_boost = (overlap as f64 * 0.35).min(1.0);
+                    let rank_score =
+                        working_boost + repo_boost + recency + topic_boost + sess.score * 0.4;
+                    Some((rank_score, sess))
+                } else {
+                    // Non-resume tasks: require strong relevance and drop ancient (>90d) weak hits
+                    if age_days > 90.0 && sess.score < 0.85 {
+                        return None;
+                    }
+                    if !same_repo && (sess.score < 0.72 || overlap == 0) {
+                        return None;
+                    }
+                    if !sess.working && sess.score < 0.62 {
+                        return None;
+                    }
+                    if sess.working && overlap == 0 && sess.score < 0.55 {
+                        return None;
+                    }
+                    let recency = 1.0 / (1.0 + age_days / 30.0);
+                    let rank_score =
+                        sess.score + recency * 0.25 + if sess.working { 0.3 } else { 0.0 };
+                    Some((rank_score, sess))
+                }
+            })
+            .collect();
+        filtered_sessions.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
+        });
+
         let mut sec = String::new();
-        for sess in session_candidates.into_iter().take(2) {
+        for (_, sess) in filtered_sessions.into_iter().take(2) {
+            let status_tag = if sess.working { " [working]" } else { "" };
             let line = format!(
-                "- [session:{}:{}] {} ({}): {}",
+                "- [session:{}:{}] {} ({}){}: {}",
                 sess.agent,
                 sess.repo,
                 compact_line(&sess.title, 80),
                 sess.timestamp_iso.get(..10).unwrap_or(&sess.timestamp_iso),
+                status_tag,
                 compact_line(&sess.summary, 140)
             );
             if try_push(&mut used_tokens, prompt_budget, &mut sec, &line) {
@@ -956,10 +1094,29 @@ fn pack_preflight(
         }
     }
 
-    // Priority 7: Vault Notes (only if remaining budget allows)
+    // Priority 7: Vault Notes (Item 5: exclude bot SOUL.md / README.md unless explicitly requested,
+    // and require real score + lexical overlap so unrelated notes are never padded!)
     {
         let mut sec = String::new();
-        for note in vault_candidates.into_iter().take(2) {
+        for note in vault_candidates
+            .into_iter()
+            .filter(|note| {
+                if !wants_bot_docs && is_bot_persona_or_boilerplate_note(&note.source_path) {
+                    return false;
+                }
+                if note.score < 0.45 {
+                    return false;
+                }
+                if !task_tokens.is_empty() {
+                    let hay = format!("{} {}", note.source_path, note.excerpt).to_ascii_lowercase();
+                    if !task_tokens.iter().any(|t| hay.contains(t.as_str())) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(2)
+        {
             let line = format!(
                 "- [vault] {}: {}",
                 note.source_path,
@@ -1060,6 +1217,126 @@ fn pack_preflight(
     }
 
     resp
+}
+
+fn is_resume_task(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    [
+        "continuar",
+        "retomar",
+        "retome",
+        "onde parei",
+        "em andamento",
+        "sessão",
+        "sessao",
+        "continue",
+        "resume",
+        "pick up",
+        "where we left",
+        "in progress",
+        "ongoing",
+        "last session",
+        "handoff",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn task_mentions_bot_docs(task: &str) -> bool {
+    let lower = task.to_ascii_lowercase();
+    [
+        "soul.md",
+        "soul",
+        "readme.md",
+        "readme",
+        "persona",
+        "system prompt",
+        "bot prompt",
+        "identity.md",
+        "heartbeat.md",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_bot_persona_or_boilerplate_note(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        fname,
+        "soul.md"
+            | "identity.md"
+            | "heartbeat.md"
+            | "agents.md"
+            | "tools.md"
+            | "boot.md"
+            | "bootstrap.md"
+            | "user.md"
+            | "claude.md"
+    ) {
+        return true;
+    }
+    if fname == "readme.md" {
+        return true;
+    }
+    false
+}
+
+fn extract_preflight_content_tokens(task: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "that",
+        "this",
+        "what",
+        "where",
+        "when",
+        "how",
+        "which",
+        "into",
+        "about",
+        "app",
+        "para",
+        "como",
+        "onde",
+        "qual",
+        "quais",
+        "quando",
+        "com",
+        "sem",
+        "uma",
+        "uns",
+        "das",
+        "dos",
+        "nos",
+        "nas",
+        "por",
+        "que",
+        "continuar",
+        "retomar",
+        "continue",
+        "resume",
+        "task",
+        "work",
+        "fix",
+        "add",
+        "update",
+    ];
+    task.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+fn format_unix_iso(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 fn truncate_snippet_chars(snippet: &str, max_chars: usize) -> String {
@@ -1348,6 +1625,8 @@ pub async fn sessions_index_post(
 #[derive(Debug, Serialize)]
 pub struct SessionSearchResponse {
     pub hits: Vec<SessionHit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed_at: Option<String>,
     pub took_ms: f64,
 }
 
@@ -1365,12 +1644,23 @@ pub async fn sessions_search_post(
         mgr.semantic_expansion_terms(&req.query, 8).await
     };
     let sessions = Arc::clone(&layer.sessions);
-    let hits = tokio::task::spawn_blocking(move || sessions.search(&req, &semantic_terms))
+    let (hits, indexed_ts) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64)> {
+            let ts = sessions
+                .ensure_fresh(
+                    &SessionDiscoverConfig::default(),
+                    std::time::Duration::from_secs(2),
+                )
+                .unwrap_or_else(|_| sessions.last_indexed_at());
+            let hits = sessions.search(&req, &semantic_terms)?;
+            Ok((hits, ts))
+        })
         .await
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
     Ok(Json(SessionSearchResponse {
         hits,
+        indexed_at: format_unix_iso(indexed_ts),
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))
 }
@@ -1381,6 +1671,8 @@ pub struct SessionListResponse {
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed_at: Option<String>,
     pub took_ms: f64,
 }
 
@@ -1393,7 +1685,17 @@ pub async fn sessions_list_post(
     req.repo = normalize_repo_opt(&layer.code, req.repo);
     let recent_days = req.recent_days;
     let sessions_store = Arc::clone(&layer.sessions);
-    let sessions = tokio::task::spawn_blocking(move || sessions_store.list_recent(&req))
+    let (sessions, indexed_ts) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64)> {
+            let ts = sessions_store
+                .ensure_fresh(
+                    &SessionDiscoverConfig::default(),
+                    std::time::Duration::from_secs(2),
+                )
+                .unwrap_or_else(|_| sessions_store.last_indexed_at());
+            let list = sessions_store.list_recent(&req)?;
+            Ok((list, ts))
+        })
         .await
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
@@ -1402,6 +1704,7 @@ pub async fn sessions_list_post(
         sessions,
         count,
         recent_days,
+        indexed_at: format_unix_iso(indexed_ts),
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))
 }
@@ -1591,6 +1894,142 @@ mod tests {
             packed.prompt_block.contains("nada confiável encontrado"),
             "empty preflight prompt_block must explicitly say 'nada confiável encontrado', got:\n{}",
             packed.prompt_block
+        );
+    }
+
+    #[test]
+    fn tdd_044_item5_preflight_filters_bot_soul_readme_stale_sessions_and_prioritizes_active_on_resume(
+    ) {
+        let now_ts = chrono::Utc::now().timestamp();
+        let oct_2025_ts = now_ts - 420 * 86_400; // > 1 year old
+
+        let vault_notes = vec![
+            PreflightVaultNote {
+                source_path: "vault-lexical://aginus-core/SOUL.md".to_owned(),
+                score: 0.92,
+                excerpt: "Você é o Aginus, assistente robótico soberano no Mac e iPhone."
+                    .to_owned(),
+            },
+            PreflightVaultNote {
+                source_path: "vault-lexical://agents/belfort/README.md".to_owned(),
+                score: 0.88,
+                excerpt: "Bot de finanças para o Mac e Telegram.".to_owned(),
+            },
+            PreflightVaultNote {
+                source_path: "notes/random-unrelated.md".to_owned(),
+                score: 0.18,
+                excerpt: "Receita de bolo de cenoura.".to_owned(),
+            },
+        ];
+
+        let stale_old_session = SessionHit {
+            id: "s-old".to_owned(),
+            session_id: "s-old".to_owned(),
+            agent: "codex".to_owned(),
+            repo: "other-repo".to_owned(),
+            title: "Old Mac shell tweak".to_owned(),
+            summary: "Old tweak from October 2025".to_owned(),
+            source_path: "old.jsonl".to_owned(),
+            checkpoint_id: None,
+            branch: None,
+            files_touched: Vec::new(),
+            timestamp: oct_2025_ts,
+            timestamp_iso: "2025-10-15T12:00:00Z".to_owned(),
+            turn_count: 2,
+            archived: false,
+            working: false,
+            score: 0.50,
+        };
+        let active_mac_session = SessionHit {
+            id: "s-active".to_owned(),
+            session_id: "s-active".to_owned(),
+            agent: "t3/claudeAgent".to_owned(),
+            repo: "aginus".to_owned(),
+            title: "UX nativa SwiftUI Apple Mac".to_owned(),
+            summary: "Em andamento: finalizando workspace nativo do app Mac".to_owned(),
+            source_path: "statev2.sqlite#thread:s-active".to_owned(),
+            checkpoint_id: None,
+            branch: Some("main".to_owned()),
+            files_touched: Vec::new(),
+            timestamp: now_ts - 120,
+            timestamp_iso: chrono::Utc::now().to_rfc3339(),
+            turn_count: 14,
+            archived: false,
+            working: true,
+            score: 0.50,
+        };
+
+        let weak_global_pitfall = OpsHit {
+            record: OpsRecord {
+                id: "pit-weak".to_owned(),
+                kind: OpsKind::ErrorFix,
+                repo: "global".to_owned(),
+                title: "Homebrew cargo fails with libllhttp".to_owned(),
+                content: "Unrelated cargo PATH tweak".to_owned(),
+                command: Some("export PATH=...".to_owned()),
+                error_signature: None,
+                file_path: None,
+                symbol: None,
+                decision_id: None,
+                tags: Vec::new(),
+                fingerprint: None,
+                status: OpsStatus::Active,
+                use_count: 1,
+                created_at: 1,
+                updated_at: 1,
+                redacted: false,
+            },
+            score: 0.28,
+            stale_warning: None,
+        };
+
+        let packed = pack_preflight(
+            "continuar o app do Mac".to_owned(),
+            Some("aginus".to_owned()),
+            1500,
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![weak_global_pitfall],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![stale_old_session, active_mac_session],
+            vault_notes,
+            2.0,
+        );
+
+        assert!(
+            packed.vault_notes.is_empty() && !packed.prompt_block.contains("SOUL.md") && !packed.prompt_block.contains("README.md") && !packed.prompt_block.contains("### Vault Notes"),
+            "Item 5: preflight must exclude bot SOUL.md / README.md and low-score vault notes, got:\n{}",
+            packed.prompt_block
+        );
+        assert!(
+            packed.pitfalls.is_empty() && !packed.prompt_block.contains("### Known Pitfalls"),
+            "Item 5: preflight must omit weak unrelated pitfalls below score threshold, got:\n{}",
+            packed.prompt_block
+        );
+        assert!(
+            packed
+                .recent_sessions
+                .first()
+                .is_some_and(|s| s.session_id == "s-active"),
+            "Item 5: resume task must put active same-repo session first and exclude Oct 2025 stale session, got {:?}",
+            packed
+                .recent_sessions
+                .iter()
+                .map(|s| (&s.session_id, &s.timestamp_iso, s.working))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !packed
+                .recent_sessions
+                .iter()
+                .any(|s| s.session_id == "s-old"),
+            "Item 5: stale Oct 2025 unrelated session must be excluded"
         );
     }
 }

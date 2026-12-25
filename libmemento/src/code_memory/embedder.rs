@@ -66,7 +66,7 @@ pub trait SemanticEmbedder: Send + Sync {
     }
     fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>>;
     /// Minimum cosine similarity threshold for the low-confidence guard when lexical signal is weak.
-    /// E5 models have anisotropic cosines (~0.79 threshold); Qwen3-Embedding has isotropic cosines (~0.36).
+    /// E5 models have anisotropic cosines (~0.79 threshold); Qwen3-Embedding has isotropic cosines (~0.47).
     fn min_dense_sim(&self) -> f32 {
         0.790
     }

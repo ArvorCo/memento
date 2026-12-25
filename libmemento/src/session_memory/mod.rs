@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
@@ -41,6 +42,9 @@ struct PersistedSessionMeta {
     source_counts: HashMap<String, usize>,
     /// agent -> total indexed sessions
     by_agent: BTreeMap<String, usize>,
+    /// Unix timestamp (seconds UTC) of the most recent session index pass
+    #[serde(default)]
+    last_indexed_at: i64,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -224,6 +228,7 @@ struct SessionStoreInner {
 pub struct SessionStore {
     dir: PathBuf,
     inner: Mutex<SessionStoreInner>,
+    last_auto_refresh: Mutex<Option<Instant>>,
 }
 
 impl SessionStore {
@@ -276,7 +281,50 @@ impl SessionStore {
                 reader,
                 fields,
             }),
+            last_auto_refresh: Mutex::new(None),
         })
+    }
+
+    /// Unix timestamp (seconds UTC) of the most recent session index pass (0 if never indexed).
+    pub fn last_indexed_at(&self) -> i64 {
+        self.inner
+            .lock()
+            .map(|g| g.meta.last_indexed_at)
+            .unwrap_or(0)
+    }
+
+    /// Incrementally refresh sessions if at least `min_interval` has elapsed since the previous
+    /// auto-refresh, returning the UTC Unix timestamp of the latest index pass.
+    pub fn ensure_fresh(&self, cfg: &SessionDiscoverConfig, min_interval: Duration) -> Result<i64> {
+        let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        else {
+            return Ok(self.last_indexed_at());
+        };
+        self.ensure_fresh_in_home(cfg, &home, min_interval)
+    }
+
+    pub fn ensure_fresh_in_home(
+        &self,
+        cfg: &SessionDiscoverConfig,
+        home: &Path,
+        min_interval: Duration,
+    ) -> Result<i64> {
+        if min_interval > Duration::ZERO {
+            if let Ok(last) = self.last_auto_refresh.lock() {
+                if let Some(prev) = *last {
+                    if prev.elapsed() < min_interval {
+                        return Ok(self.last_indexed_at());
+                    }
+                }
+            }
+        }
+        let _ = self.index_all_in_home(cfg, home)?;
+        if let Ok(mut last) = self.last_auto_refresh.lock() {
+            *last = Some(Instant::now());
+        }
+        Ok(self.last_indexed_at())
     }
 
     pub fn stats(&self) -> Result<SessionStats> {
@@ -360,6 +408,7 @@ impl SessionStore {
                 key: String,
                 path: PathBuf,
                 stamp: String,
+                archived: bool,
             },
             DroidJsonl {
                 key: String,
@@ -618,13 +667,14 @@ impl SessionStore {
             }
         }
 
-        // 5. Codex CLI & GUI (`~/.codex/sessions`, `~/.codex/archived_sessions`)
+        // 5. Codex CLI & GUI (`~/.codex/sessions`, `~/.codex/archived_sessions`, plus `state_5.sqlite`)
         if cfg.allows("codex") {
+            let (codex_arch_ids, codex_arch_paths) = parsers::load_codex_archived_set(home);
             let codex_roots = [
-                home.join(".codex/sessions"),
-                home.join(".codex/archived_sessions"),
+                (home.join(".codex/sessions"), false),
+                (home.join(".codex/archived_sessions"), true),
             ];
-            for codex_root in codex_roots {
+            for (codex_root, dir_is_archived) in codex_roots {
                 if !codex_root.is_dir() {
                     continue;
                 }
@@ -637,16 +687,32 @@ impl SessionStore {
                         continue;
                     }
                     let p = entry.path();
-                    if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    let is_codex_rollout =
+                        fname.ends_with(".jsonl") || fname.ends_with(".jsonl.zst");
+                    if !is_codex_rollout {
                         continue;
                     }
                     let Ok(m) = entry.metadata() else { continue };
-                    if m.len() < 200 {
+                    if m.len() < 120 {
                         continue;
                     }
                     sources_scanned += 1;
                     let key = format!("codex::{}", p.display());
-                    let stamp = parsers::file_stamp(&m);
+                    let fname_no_zst = fname.strip_suffix(".zst").unwrap_or(fname);
+                    let full_str = p.to_string_lossy();
+                    let full_no_zst = full_str.strip_suffix(".zst").unwrap_or(&full_str);
+                    let is_archived = dir_is_archived
+                        || codex_arch_paths.contains(full_str.as_ref())
+                        || codex_arch_paths.contains(full_no_zst)
+                        || codex_arch_paths.contains(fname)
+                        || codex_arch_paths.contains(fname_no_zst)
+                        || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
+                    let stamp = format!(
+                        "{}:arch={}",
+                        parsers::file_stamp(&m),
+                        usize::from(is_archived)
+                    );
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -654,6 +720,7 @@ impl SessionStore {
                             key,
                             path: p.to_path_buf(),
                             stamp,
+                            archived: is_archived,
                         });
                     }
                 }
@@ -827,10 +894,11 @@ impl SessionStore {
 
         let sources_updated = jobs.len();
         if sources_updated == 0 && purge_keys.is_empty() {
-            let guard = self
+            let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+            guard.meta.last_indexed_at = chrono::Utc::now().timestamp();
             let total_sessions: usize = guard.meta.source_counts.values().sum();
             return Ok(SessionIndexStats {
                 sources_scanned,
@@ -885,12 +953,19 @@ impl SessionStore {
                                     .collect();
                                 local.push((key.clone(), stamp.clone(), recs));
                             }
-                            PendingJob::CodexJsonl { key, path, stamp } => {
-                                let recs = parsers::parse_codex_jsonl(path, repos_ref)
-                                    .ok()
-                                    .flatten()
-                                    .into_iter()
-                                    .collect();
+                            PendingJob::CodexJsonl {
+                                key,
+                                path,
+                                stamp,
+                                archived,
+                            } => {
+                                let recs = parsers::parse_codex_jsonl_with_archived(
+                                    path, repos_ref, *archived,
+                                )
+                                .ok()
+                                .flatten()
+                                .into_iter()
+                                .collect();
                                 local.push((key.clone(), stamp.clone(), recs));
                             }
                             PendingJob::DroidJsonl { key, path, stamp } => {
@@ -978,6 +1053,7 @@ impl SessionStore {
         drop(writer);
         guard.reader.reload()?;
         recompute_agent_counts_from_sources(&mut guard.meta);
+        guard.meta.last_indexed_at = chrono::Utc::now().timestamp();
         persist_meta(&self.dir, &guard.meta)?;
 
         let total_sessions: usize = guard.meta.source_counts.values().sum();
@@ -1731,6 +1807,131 @@ mod tests {
         )?;
         assert_eq!(cp_hits.len(), 1);
         assert_eq!(cp_hits[0].repo, "PNAD");
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_044_item7_codex_archived_from_sqlite_and_zst_and_item8_auto_refresh() -> Result<()> {
+        use std::io::Write;
+        use std::process::Command;
+
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let codex_dir = fake_home.path().join(".codex");
+        let sessions_dir = codex_dir.join("sessions/2026/12/24");
+        let archived_dir = codex_dir.join("archived_sessions");
+        fs::create_dir_all(&sessions_dir)?;
+        fs::create_dir_all(&archived_dir)?;
+
+        // 1) Active session in ~/.codex/sessions/ that state_5.sqlite later marks archived=1
+        let active_rollout = sessions_dir.join("rollout-2026-12-24-codex-sql-arch.jsonl");
+        fs::write(
+            &active_rollout,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"codex-sql-arch","cwd":"/tmp/aginus","git":{"branch":"main"}}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Refactor Mac pairing flow in HostConnection.swift"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Completed pairing refactor."}}"#,
+                "\n",
+            ),
+        )?;
+
+        // 2) Archived compressed `.jsonl.zst` session inside ~/.codex/archived_sessions/
+        let zst_path = archived_dir.join("rollout-2026-12-20-codex-zst-arch.jsonl.zst");
+        let zst_payload = concat!(
+            r#"{"type":"session_meta","payload":{"id":"codex-zst-arch","cwd":"/tmp/aginus","git":{"branch":"main"}}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Investigate archived Swift layout glitch"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Fixed archived Swift layout glitch."}}"#,
+            "\n",
+        );
+        {
+            let f = fs::File::create(&zst_path)?;
+            let mut enc = zstd::stream::Encoder::new(f, 3)?;
+            enc.write_all(zst_payload.as_bytes())?;
+            enc.finish()?;
+        }
+
+        // 3) Create ~/.codex/state_5.sqlite marking `codex-sql-arch` as archived=1
+        let db_path = codex_dir.join("state_5.sqlite");
+        let status = Command::new("sqlite3")
+            .arg(&db_path)
+            .arg(format!(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, title TEXT);
+                 INSERT INTO threads VALUES ('codex-sql-arch', '{}', 1, 'Refactor Mac pairing flow');",
+                active_rollout.display()
+            ))
+            .status()?;
+        assert!(
+            status.success(),
+            "sqlite3 must create test Codex state_5.sqlite"
+        );
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let cfg = SessionDiscoverConfig {
+            sources: vec!["codex".to_owned()],
+            ..Default::default()
+        };
+        store.index_all_in_home(&cfg, fake_home.path())?;
+
+        let codex_list = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            codex_list
+                .iter()
+                .any(|s| s.session_id == "codex-sql-arch" && s.archived),
+            "Item 7: Codex session with archived=1 in state_5.sqlite must be marked archived=true, got {:?}",
+            codex_list
+                .iter()
+                .map(|s| (&s.session_id, s.archived))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            codex_list
+                .iter()
+                .any(|s| s.session_id == "codex-zst-arch" && s.archived),
+            "Item 7: Codex .jsonl.zst inside archived_sessions must be indexed with archived=true, got {:?}",
+            codex_list
+                .iter()
+                .map(|s| (&s.session_id, s.archived))
+                .collect::<Vec<_>>()
+        );
+
+        // Item 8: Adding a brand new session on disk and calling ensure_fresh_in_home picks it up automatically
+        let fresh_rollout = sessions_dir.join("rollout-2026-12-24-codex-fresh-live.jsonl");
+        fs::write(
+            &fresh_rollout,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"codex-fresh-live","cwd":"/tmp/aginus","git":{"branch":"main"}}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Live session just started"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Working on live task now."}}"#,
+                "\n",
+            ),
+        )?;
+        let indexed_ts =
+            store.ensure_fresh_in_home(&cfg, fake_home.path(), std::time::Duration::ZERO)?;
+        assert!(
+            indexed_ts > 0,
+            "Item 8: ensure_fresh must return positive last_indexed_at timestamp"
+        );
+        let after_list = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            after_list
+                .iter()
+                .any(|s| s.session_id == "codex-fresh-live" && !s.archived),
+            "Item 8: ensure_fresh must auto-index new sessions before list/search"
+        );
         Ok(())
     }
 }
