@@ -4116,8 +4116,13 @@ mod tests {
         // Read persisted watermarks and exact per-row stamps for incremental delta test
         let (t3_wm, t3_prev_rs, oc_wm, oc_prev_rs) = {
             let g = store.inner.lock().unwrap();
-            let t3_k = format!("t3::{}", t3_db.display());
-            let oc_k = format!("openclaw::{}", oc_db.display());
+            // Looked up by kind: Windows accepts the same path written with either separator.
+            let key_of = |kind: &str| {
+                let mut keys = g.meta.db_watermarks.keys();
+                keys.find(|key| key.starts_with(kind)).cloned()
+            };
+            let t3_k = key_of("t3::").expect("t3 key persisted");
+            let oc_k = key_of("openclaw::").expect("openclaw key persisted");
             (
                 *g.meta
                     .db_watermarks
