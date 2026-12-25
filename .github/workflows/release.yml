@@ -402,8 +402,14 @@ jobs:
       - name: Install and exercise the published Homebrew formula
         shell: bash
         run: |
-          brew install --formula "$RUNNER_TEMP/memento-formula/memento.rb"
-          brew test memento
-          prefix="$(brew --prefix memento)"
+          # Homebrew only installs formulae that belong to a trusted tap, so the attached file gets a
+          # local one.
+          tap="memento/release-check"
+          brew tap-new --no-git "$tap"
+          cp "$RUNNER_TEMP/memento-formula/memento.rb" "$(brew --repository "$tap")/Formula/memento.rb"
+          brew trust --formula "$tap/memento"
+          brew install --formula "$tap/memento"
+          brew test "$tap/memento"
+          prefix="$(brew --prefix "$tap/memento")"
           test -f "$prefix/share/memento/skills/memento-runtime/SKILL.md"
           scripts/test-release-runtime.sh "$prefix/bin" auto
