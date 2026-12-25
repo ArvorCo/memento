@@ -80,6 +80,34 @@ pub fn lock_data_dir(data_dir: &Path) -> anyhow::Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Wait until the data directory is gone, or was made again and may belong to another daemon.
+/// Deleting the directory does not end a daemon by itself: it would stay open forever, unreachable.
+pub async fn data_dir_lost(lock: &std::fs::File, data_dir: &Path, period: std::time::Duration) {
+    let path = data_dir.join("mementod.lock");
+    loop {
+        tokio::time::sleep(period).await;
+        match std::fs::metadata(&path) {
+            #[cfg(unix)]
+            Ok(now) => {
+                use std::os::unix::fs::MetadataExt as _;
+                if lock
+                    .metadata()
+                    .is_ok_and(|held| (held.dev(), held.ino()) != (now.dev(), now.ino()))
+                {
+                    return;
+                }
+            }
+            // Windows does not let anyone replace the file while it is open.
+            #[cfg(windows)]
+            Ok(_) => {
+                let _ = lock;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {}
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn prepare_local_endpoint(data_dir: &Path) -> anyhow::Result<()> {
     let path = memento_ipc::unix_socket_path(data_dir);
@@ -201,6 +229,32 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use axum::routing::get;
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_notices_that_its_data_directory_is_gone() {
+        use std::time::Duration;
+        let period = Duration::from_millis(5);
+        let lost = |lock: std::fs::File, dir: std::path::PathBuf| async move {
+            let wait = data_dir_lost(&lock, &dir, period);
+            tokio::time::timeout(Duration::from_millis(500), wait)
+                .await
+                .is_ok()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data");
+
+        std::fs::create_dir(&dir).unwrap();
+        let lock = lock_data_dir(&dir).unwrap();
+        assert!(!lost(lock.try_clone().unwrap(), dir.clone()).await);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(lost(lock.try_clone().unwrap(), dir.clone()).await);
+
+        std::fs::create_dir(&dir).unwrap();
+        let _other = lock_data_dir(&dir).expect("another daemon may take the new directory");
+        assert!(lost(lock, dir).await);
+    }
 
     #[tokio::test]
     async fn http_auth_allows_health_without_token() {
