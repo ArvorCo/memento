@@ -2,6 +2,7 @@
 //! eigenvectors via Reciprocal Rank Fusion (RRF).
 
 use anyhow::{Context, Result};
+use libmemento::ops_memory::redact_secrets;
 use libmemento::vault_search::VaultIndex;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -143,7 +144,7 @@ impl Hybrid {
             if file.canonicalize()? != file || file.metadata()?.len() > 256_000 {
                 return Ok(None);
             }
-            let text = std::fs::read_to_string(file)?;
+            let text = redact_secrets(&std::fs::read_to_string(file)?).0;
             let total = text.chars().count();
             let offset = request.offset_chars.min(total);
             let content: String = text
@@ -305,6 +306,28 @@ fn same_source(left: &QueryResult, right: &QueryResult) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_note_is_read_without_its_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("acessos.md"), "# Acessos\n\nsenha: abacaxi2026\n").unwrap();
+        let db = temp.path().join("vault.tantivy");
+        VaultIndex::refresh(&db, &root).unwrap();
+        let page = Hybrid::new(db)
+            .unwrap()
+            .document(DocumentRequest {
+                source_path: format!("{PREFIX}acessos.md"),
+                offset_chars: 16,
+                max_chars: 100,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.content, ": [REDACTED_SECRET]\n");
+        assert!(!page.has_more);
+    }
 
     #[test]
     fn rrf_consensus_promotes_document_found_by_both_engines() {

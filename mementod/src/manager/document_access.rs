@@ -16,10 +16,11 @@ impl MementoManager {
         else {
             return Ok(None);
         };
-        let total_chars = document.canonical_text.chars().count();
+        // The whole text is masked, so that a page never starts between a name and its value.
+        let text = redact_secrets(&document.canonical_text).0;
+        let total_chars = text.chars().count();
         let offset_chars = request.offset_chars.min(total_chars);
-        let content = document
-            .canonical_text
+        let content = text
             .chars()
             .skip(offset_chars)
             .take(max_chars)
@@ -43,6 +44,57 @@ impl MementoManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn documents_and_answers_hide_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("acessos.md");
+        fs::write(
+            &path,
+            "# Acessos\n\nServidor da loja.\n\nsenha: abacaxi2026\n",
+        )
+        .unwrap();
+        let manager = MementoManager::new(temp.path()).unwrap();
+        manager
+            .import(&ImportRequest {
+                source: "file".to_string(),
+                path: Some(path.to_string_lossy().to_string()),
+            })
+            .await
+            .unwrap();
+
+        let response = manager
+            .query(&QueryRequest {
+                query: "senha do servidor da loja".to_string(),
+                top_k: 3,
+                reference_date: None,
+            })
+            .await
+            .unwrap();
+        assert!(response.results[0].content.contains("REDACTED"));
+        assert!(!serde_json::to_string(&response)
+            .unwrap()
+            .contains("abacaxi2026"));
+
+        let mut read = String::new();
+        let mut offset_chars = 0;
+        while let Some(page) = manager
+            .get_document(&DocumentRequest {
+                source_path: response.results[0].source_path.clone(),
+                offset_chars,
+                max_chars: 9,
+            })
+            .await
+            .unwrap()
+        {
+            read.push_str(&page.content);
+            let Some(next) = page.next_offset_chars else {
+                break;
+            };
+            offset_chars = next;
+        }
+        assert!(read.contains("senha: [REDACTED_SECRET]"), "{read}");
+    }
 
     #[tokio::test]
     async fn document_access_pages_unicode_by_character() {

@@ -349,7 +349,16 @@ impl OpsStore {
         let records: HashMap<String, OpsRecord> = if records_path.is_file() {
             let list: Vec<OpsRecord> =
                 serde_json::from_slice(&fs::read(&records_path)?).unwrap_or_default();
-            list.into_iter().map(|r| (r.id.clone(), r)).collect()
+            list.into_iter()
+                .map(|mut record| {
+                    // Records are masked when stored, but maybe by older rules.
+                    record.title = redact_secrets(&record.title).0;
+                    record.content = redact_secrets(&record.content).0;
+                    record.command = redact::redact_option(record.command).0;
+                    record.error_signature = redact::redact_option(record.error_signature).0;
+                    (record.id.clone(), record)
+                })
+                .collect()
         } else {
             HashMap::new()
         };

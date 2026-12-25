@@ -99,7 +99,12 @@ the built-in redactor scans and masks sensitive patterns:
 - Generic secret assignments (`PASSWORD=...`, `TOKEN=...`, `SECRET=...`, `API_KEY=...`, DSNs with embedded credentials),
   whatever surrounds the name (`STRIPE_SECRET_KEY`, `dbPassword`, `senha`). Types, paths, and references such as
   `process.env.X` stay readable
-- Table columns and JSON fields with such a name
+- Table columns and JSON fields with such a name, in CSV files and in Markdown
+- Passwords told in a sentence ("the password is ...", "a senha do wifi é ...")
+
+The same masking applies to notes before they enter the vault index, and to the answers and
+documents that the daemon returns. It makes a leak harder; it does not replace keeping
+credentials out of notes, since a program that can open the files still reads them.
 
 Redacted spans are replaced with `[REDACTED_SECRET]`, and `redacted: true` is recorded.
 

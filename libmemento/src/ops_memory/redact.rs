@@ -161,12 +161,103 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     redacted.then(|| clean.into_owned())
 }
 
+/// A password told in a sentence or with words between its name and value: "a senha do wifi é X".
+fn redact_told_passwords(input: &str) -> Option<String> {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<name>\b(?:password|passphrase|senha|contrase[nñ]a)(?:[ \t]+[\w-]{1,20}){0,4}?(?:[ \t]+(?:é|eh|is|es|era|was)[ \t]+|[ \t]*[:=][ \t]*)["'`*]{0,3})(?P<value>[^\s'"`,;}{)(\]\[|]{6,})"#,
+        )
+        .expect("valid told password regex")
+    });
+    let mut redacted = false;
+    let clean = pattern.replace_all(input, |found: &Captures<'_>| {
+        let value = &found["value"];
+        if value.contains(|ch: char| ch.is_ascii_digit()) && !is_reference(value) {
+            redacted = true;
+            format!("{}{REDACTED}", &found["name"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    redacted.then(|| clean.into_owned())
+}
+
+/// Mask Markdown tables, where the name is at the top of the column or in the cell before.
+fn redact_tables(input: &str) -> Option<String> {
+    fn split(line: &str) -> (&str, Vec<&str>, &str) {
+        let body = line.trim_end();
+        let row = body.trim_start();
+        let start = body.len() - row.strip_prefix('|').unwrap_or(row).len();
+        (
+            &line[..start],
+            body[start..].split('|').collect(),
+            &line[body.len()..],
+        )
+    }
+    fn bare(cell: &str) -> &str {
+        cell.trim().trim_matches(['`', '*', '"', '\''])
+    }
+    if !input.contains('|') {
+        return None;
+    }
+    let mut redacted = false;
+    let mut clean = String::with_capacity(input.len());
+    let mut header: Vec<&str> = Vec::new();
+    let mut above = "";
+    for line in input.split_inclusive('\n') {
+        let rule = line.contains('-')
+            && line
+                .chars()
+                .all(|ch| matches!(ch, '|' | '-' | ':') || ch.is_whitespace());
+        if !line.contains('|') {
+            header.clear();
+        } else if rule {
+            header = split(above).1.into_iter().map(bare).collect();
+        }
+        if rule || (header.is_empty() && !line.trim_start().starts_with('|')) {
+            clean.push_str(line);
+        } else {
+            let (start, cells, end) = split(line);
+            clean.push_str(start);
+            for (at, cell) in cells.iter().enumerate() {
+                if at > 0 {
+                    clean.push('|');
+                }
+                let value = bare(cell);
+                let by_column = header
+                    .get(at)
+                    .is_some_and(|name| redact_field(name, value) != value);
+                // Beside a name there may be its description, so only an evident value counts.
+                let by_row = at > 0
+                    && value.len() >= 6
+                    && is_credential(value, false)
+                    && redact_field(bare(cells[at - 1]), value) != value;
+                if by_column || by_row {
+                    redacted = true;
+                    clean.push_str(&cell.replacen(value, REDACTED, 1));
+                } else {
+                    clean.push_str(cell);
+                }
+            }
+            clean.push_str(end);
+        }
+        above = line;
+    }
+    redacted.then_some(clean)
+}
+
 /// Mask all detected secrets in `input`. Returns `(sanitized_text, did_redact)`.
 pub fn redact_secrets(input: &str) -> (String, bool) {
     // Names come first: the patterns below stop at the first space of a quoted value.
-    let named = redact_named_secrets(input);
-    let mut redacted = named.is_some();
-    let mut current = named.unwrap_or_else(|| input.to_owned());
+    let mut redacted = false;
+    let mut current = input.to_owned();
+    for mask in [redact_tables, redact_named_secrets, redact_told_passwords] {
+        if let Some(clean) = mask(&current) {
+            current = clean;
+            redacted = true;
+        }
+    }
     for re in secret_patterns() {
         if re.is_match(&current) {
             current = re.replace_all(&current, REDACTED).into_owned();
@@ -254,6 +345,42 @@ mod tests {
         ] {
             let (clean, did) = redact_secrets(&format!("use {secret} here"));
             assert!(did && !clean.contains(&body[..33]), "leaked: {clean}");
+        }
+    }
+
+    #[test]
+    fn redacts_passwords_in_tables_and_sentences() {
+        for (text, secret) in [
+            (
+                "| site | senha |\n|---|:--|\n| loja | abacaxi 27 |\n",
+                "abacaxi 27",
+            ),
+            (
+                "site | **Token**\n--- | ---\nloja | `abcd1234`\n",
+                "abcd1234",
+            ),
+            (
+                "| Usuário | ana |\n| Senha | abacaxi2026 |\n",
+                "abacaxi2026",
+            ),
+            ("a senha do wifi é abacaxi2026, anota aí", "abacaxi2026"),
+            ("Senha da casa da praia: abacaxi2026", "abacaxi2026"),
+            ("the password is pineapple2026.", "pineapple2026"),
+            ("la contraseña es girasol2026", "girasol2026"),
+        ] {
+            let (clean, did) = redact_secrets(text);
+            assert!(did && !clean.contains(secret), "{text} -> {clean}");
+            assert_eq!(clean.matches('|').count(), text.matches('|').count());
+            assert_eq!(clean.lines().count(), text.lines().count());
+        }
+        for text in [
+            "| campo | tipo |\n|---|---|\n| password | string |\n| token | texto2 |\n",
+            "| senha | regra |\n|---|---|\n",
+            "a senha é obrigatória para entrar",
+            "the password is required since 2026",
+            "let mask = password | 0xff2026;",
+        ] {
+            assert_eq!(redact_secrets(text), (text.to_owned(), false));
         }
     }
 

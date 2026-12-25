@@ -36,6 +36,7 @@ use tantivy::{
 };
 
 use crate::lang_stem::DetectedLang;
+use crate::ops_memory::redact_secrets;
 
 pub use notes::RefreshOptions;
 pub use passages::{TextHit, TextIndex, TextStats, MAX_TEXT_BYTES};
@@ -46,6 +47,8 @@ const STEM_TOKENIZER_NAME: &str = "vault_stemmed_ws";
 const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
+/// Raise it when the masking rules change, so that every note is read again.
+const NOTES_VERSION: u32 = 1;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Refresh {
@@ -58,6 +61,8 @@ pub struct Refresh {
 #[derive(Debug, Serialize, Deserialize)]
 struct VaultMeta {
     root: String,
+    #[serde(default)]
+    version: u32,
     fingerprints: HashMap<String, String>,
 }
 
@@ -272,7 +277,7 @@ fn register_tokenizers(index: &Index) {
 
 pub struct VaultIndex {
     dir: PathBuf,
-    _index: Index,
+    index: Index,
     reader: IndexReader,
     fields: VaultFields,
 }
@@ -550,13 +555,23 @@ impl VaultIndex {
                 let (index, fields) = create_index(database, false)?;
                 let fresh = VaultMeta {
                     root: root_text,
+                    version: NOTES_VERSION,
                     fingerprints: HashMap::new(),
                 };
                 (index, fields, fresh)
             };
 
+        let outdated = meta.version != NOTES_VERSION;
+        if outdated && index.schema() != build_schema(false).0 {
+            if let Some(counts) = Self::replace_older_layout(&index, database, &root, options)? {
+                return Ok(counts);
+            }
+        }
         let filter = notes::VaultFilter::from_root(&root, options)?;
         let mut previous = std::mem::take(&mut meta.fingerprints);
+        if outdated {
+            previous.clear();
+        }
         let mut next_fingerprints = HashMap::with_capacity(previous.len());
         let mut counts = Refresh::default();
         let mut changed_files = Vec::new();
@@ -595,7 +610,7 @@ impl VaultIndex {
         }
 
         // Fast path: nothing changed and meta already exists on disk.
-        if changed_files.is_empty() && previous.is_empty() && meta_path.is_file() {
+        if changed_files.is_empty() && previous.is_empty() && !outdated && meta_path.is_file() {
             return Ok(counts);
         }
 
@@ -662,6 +677,10 @@ impl VaultIndex {
             (1, 20 * 1024 * 1024)
         };
         let mut writer = index.writer_with_num_threads(threads, heap_budget)?;
+        if outdated {
+            // Searches keep the old notes until the commit below replaces them all at once.
+            writer.delete_all_documents()?;
+        }
 
         for (item, maybe_parsed) in parsed_batch {
             if item.existed {
@@ -741,6 +760,7 @@ impl VaultIndex {
             let _ = writer.wait_merging_threads();
         }
 
+        meta.version = NOTES_VERSION;
         meta.fingerprints = next_fingerprints;
         let tmp_root = database.join(".vault_root.txt.tmp");
         fs::write(&tmp_root, &meta.root)?;
@@ -749,6 +769,44 @@ impl VaultIndex {
         fs::write(&tmp_meta, serde_json::to_vec(&meta)?)?;
         fs::rename(&tmp_meta, &meta_path)?;
         Ok(counts)
+    }
+
+    /// Make the index anew when its layout lacks fields that searches use now. Searches keep the
+    /// old index until the new one takes its place. Returns nothing if the old one cannot be moved,
+    /// as on Windows while a daemon has it open.
+    fn replace_older_layout(
+        index: &Index,
+        database: &Path,
+        root: &Path,
+        options: &RefreshOptions,
+    ) -> Result<Option<Refresh>> {
+        // Holding the writer keeps another refresh from doing the same at the same time.
+        let writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 20 * 1024 * 1024)?;
+        let database = database.canonicalize()?;
+        let name = database.file_name().context("vault index has no name")?;
+        let beside = |suffix: &str| {
+            let mut name = name.to_owned();
+            name.push(suffix);
+            database.with_file_name(name)
+        };
+        let (fresh, old) = (beside(".memento-rebuild"), beside(".memento-replaced"));
+        for leftover in [&fresh, &old] {
+            if leftover.exists() {
+                fs::remove_dir_all(leftover)?;
+            }
+        }
+        let counts = Self::refresh_with_options(&fresh, root, options)?;
+        drop(writer);
+        if fs::rename(&database, &old).is_err() {
+            fs::remove_dir_all(&fresh)?;
+            return Ok(None);
+        }
+        if let Err(error) = fs::rename(&fresh, &database) {
+            fs::rename(&old, &database)?;
+            return Err(error).context("put the new vault index in place");
+        }
+        fs::remove_dir_all(&old)?;
+        Ok(Some(counts))
     }
 
     pub fn open(database: &Path) -> Result<Self> {
@@ -766,14 +824,18 @@ impl VaultIndex {
             .try_into()?;
         Ok(Self {
             dir: database.to_path_buf(),
-            _index: index,
+            index,
             reader,
             fields,
         })
     }
 
     /// Reload index reader to pick up newly committed segments without reopening mmap handles.
+    /// Fails when the index was made anew with other fields; it must be opened again then.
     pub fn reload(&self) -> Result<()> {
+        if self.index.load_metas()?.schema != self.index.schema() {
+            bail!("vault index has a new layout");
+        }
         self.reader.reload()?;
         Ok(())
     }
@@ -2257,9 +2319,10 @@ fn read_and_parse_file(
     if filter.is_private_content(&content) || content.trim().is_empty() {
         return Ok(None);
     }
+    // Masked here and not when shown: an excerpt may hold a value without the name before it.
     Ok(Some(notes::parse_owned(
         item.path.clone(),
-        &content,
+        &redact_secrets(&content).0,
         item.mtime,
         item.stamp.clone(),
         item.size,
@@ -2322,6 +2385,90 @@ mod tests {
         let hybrid = index.search_hybrid_question("seguranca login acesso", &semantic_terms, 5)?;
         assert_eq!(hybrid.len(), 1);
         assert_eq!(hybrid[0].path, "projects/auth.md");
+        Ok(())
+    }
+
+    #[test]
+    fn notes_enter_the_index_without_their_credentials() -> Result<()> {
+        const SECRET: &str = "abacaxi2026";
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(&root)?;
+        fs::write(
+            root.join("acessos.md"),
+            format!(
+                "# Acessos\n\nServidor da loja. {}\n\nsenha: {SECRET}\n",
+                "x ".repeat(400)
+            ),
+        )?;
+        let root = root.canonicalize()?;
+
+        // Indexes written before the notes were masked, which hold the file as it is now. The
+        // second one is so old that it lacks the fields for the inflection of words.
+        let current = build_schema(false).0;
+        let mut older = serde_json::to_value(&current)?;
+        older
+            .as_array_mut()
+            .expect("list of fields")
+            .retain(|field| {
+                !field["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .ends_with("_copy")
+            });
+        for (name, schema) in [
+            ("current.tantivy", current.clone()),
+            ("older.tantivy", serde_json::from_value(older)?),
+        ] {
+            let db = dir.path().join(name);
+            fs::create_dir_all(&db)?;
+            let old = Index::create_in_dir(&db, schema)?;
+            register_tokenizers(&old);
+            let fields = fields_from_schema(&old.schema())?;
+            let mut writer: tantivy::IndexWriter =
+                old.writer_with_num_threads(1, 20 * 1024 * 1024)?;
+            let mut doc = TantivyDocument::new();
+            doc.add_text(fields.path_exact, "acessos.md");
+            doc.add_text(fields.body, format!("senha: {SECRET}"));
+            writer.add_document(doc)?;
+            writer.commit()?;
+            drop(writer);
+            drop(old);
+            let stamp = notes::fingerprint(&fs::metadata(root.join("acessos.md"))?)?;
+            fs::write(
+                db.join(META_FILENAME),
+                serde_json::to_vec(&serde_json::json!({
+                    "root": root,
+                    "fingerprints": { "acessos.md": stamp },
+                }))?,
+            )?;
+
+            // Windows cannot replace an index that is open.
+            #[cfg(unix)]
+            let reader = VaultIndex::open(&db)?;
+            assert_eq!(VaultIndex::refresh(&db, &root)?.added, 1);
+            assert_eq!(VaultIndex::refresh(&db, &root)?.unchanged, 1);
+            #[cfg(unix)]
+            assert_eq!(reader.reload().is_ok(), name == "current.tantivy");
+            let index = VaultIndex::open(&db)?;
+            assert_eq!(index.index.schema(), current);
+            assert_eq!(index.total_docs()?, 1);
+            assert!(index.search_hybrid_question(SECRET, &[], 5)?.is_empty());
+            let mut found = index.search_hybrid_question("senha", &[], 5)?;
+            index.excerpts(&mut found)?;
+            let shown = found[0].body_match.as_deref().expect("matched text");
+            assert!(shown.contains("REDACTED"), "{shown}");
+            for file in fs::read_dir(&db)? {
+                let path = file?.path();
+                let bytes = fs::read(&path)?;
+                let held = bytes
+                    .windows(SECRET.len())
+                    .any(|part| part == SECRET.as_bytes());
+                assert!(!held, "{} still holds the password", path.display());
+            }
+        }
+        let left = fs::read_dir(dir.path())?.count();
+        assert_eq!(left, 3, "the vault and its two indexes");
         Ok(())
     }
 

@@ -73,6 +73,7 @@ use libmemento::matrix::{
     diffuse_tokens, project_tokens_to_eigenspace, GraphDiffusionConfig, RetrievalConfig,
     SemanticMatrix,
 };
+use libmemento::ops_memory::redact_secrets;
 use libmemento::storage::{
     ChunkTokenAdjacency, DocChunkEdge, EigenSegmentFile, EmbeddingSegmentFile, GraphSegmentFile,
     LexicalSegmentFile, ManifestMetadata, ManifestStore, MetadataSegmentFile,
