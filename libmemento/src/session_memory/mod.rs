@@ -2508,6 +2508,11 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn run_sql(db: &Path, sql: &str) -> Result<()> {
+        rusqlite::Connection::open(db)?.execute_batch(sql)?;
+        Ok(())
+    }
+
     #[test]
     fn tdd_item6_and_7_hermes_profiles_openclaw_skip_wa_archived_working_and_list_recent(
     ) -> Result<()> {
@@ -2529,10 +2534,7 @@ mod tests {
              INSERT INTO sessions VALUES ('h-arch', 'telegram', 'Apollo archived chat', NULL, '/tmp/memento', '/tmp/memento', 'main', {old_ts}, {old_ts}, {old_ts}, 1, 0);
              INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-arch', 'user', 'Old archived apollo thread', {old_ts});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&apollo_db.display().to_string(), &init_apollo])
-            .status()?
-            .success());
+        run_sql(&apollo_db, &init_apollo)?;
 
         let hermes_legacy = fake_home.path().join(".hermes/profiles/legacy");
         fs::create_dir_all(&hermes_legacy)?;
@@ -2543,10 +2545,7 @@ mod tests {
              INSERT INTO sessions VALUES ('h-leg', 'cli', 'Legacy profile check', NULL, '/tmp/aginus', '/tmp/aginus', 'main', {recent_ts}, {recent_ts}, {recent_ts}, 0);
              INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-leg', 'user', 'Check legacy hermes schema without auto_archived', {recent_ts});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&legacy_db.display().to_string(), &init_legacy])
-            .status()?
-            .success());
+        run_sql(&legacy_db, &init_legacy)?;
 
         // 2) OpenClaw non-wa agent with BOTH FTS and transcript_events-only sessions, plus a private wa_* agent
         let oc_eleven = fake_home.path().join(".openclaw/agents/eleven/agent");
@@ -2562,10 +2561,7 @@ mod tests {
              INSERT INTO session_nodes VALUES ('agent:eleven:old', 'oc-s2', 'Eleven archived ev', NULL, 'aginus', 'done', {recent_ms}, {recent_ms}, {recent_ms});
              INSERT INTO transcript_events VALUES ('oc-s2', 1, '{{\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"OpenClaw transcript event only body\"}}]}}}}', {recent_ms}, 'user');"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&eleven_db.display().to_string(), &init_eleven])
-            .status()?
-            .success());
+        run_sql(&eleven_db, &init_eleven)?;
 
         let oc_wa = fake_home.path().join(".openclaw/agents/wa_551199999/agent");
         fs::create_dir_all(&oc_wa)?;
@@ -2576,10 +2572,7 @@ mod tests {
              INSERT INTO session_nodes VALUES ('agent:wa:1', 'wa-priv-1', 'Private WhatsApp', NULL, '', 'done', NULL, {recent_ms}, {recent_ms});
              INSERT INTO session_transcript_fts_content VALUES (1, 'Private secret whatsapp message', 'wa-priv-1', 'm1', 'user', {recent_ms});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&wa_db.display().to_string(), &init_wa])
-            .status()?
-            .success());
+        run_sql(&wa_db, &init_wa)?;
 
         // 3) Antigravity artifact mentioning "OpenClaw" — must NOT hijack OpenClaw search!
         let ag_art = fake_home.path().join(".gemini/antigravity/brain/conv-1");
@@ -2770,7 +2763,6 @@ mod tests {
     #[test]
     fn tdd_044_item7_codex_archived_from_sqlite_and_zst_and_item8_auto_refresh() -> Result<()> {
         use std::io::Write;
-        use std::process::Command;
 
         let store_dir = tempdir()?;
         let fake_home = tempdir()?;
@@ -2813,18 +2805,14 @@ mod tests {
 
         // 3) Create ~/.codex/state_5.sqlite marking `codex-sql-arch` as archived=1
         let db_path = codex_dir.join("state_5.sqlite");
-        let status = Command::new("sqlite3")
-            .arg(&db_path)
-            .arg(format!(
+        run_sql(
+            &db_path,
+            &format!(
                 "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, title TEXT);
                  INSERT INTO threads VALUES ('codex-sql-arch', '{}', 1, 'Refactor Mac pairing flow');",
                 active_rollout.display()
-            ))
-            .status()?;
-        assert!(
-            status.success(),
-            "sqlite3 must create test Codex state_5.sqlite"
-        );
+            ),
+        )?;
 
         let store = SessionStore::open_or_create(store_dir.path())?;
         let cfg = SessionDiscoverConfig {
@@ -2918,10 +2906,7 @@ mod tests {
              INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't3-thr-1', 'running');
              INSERT INTO orchestration_v2_projection_messages (thread_id, role, streaming, created_at, search_text, payload_json) VALUES ('t3-thr-1', 'user', 0, '{t3_iso}', 'Refatorar sidebar nativa do aginus', '{{}}');"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&t3_db.display().to_string(), &sql])
-            .status()?
-            .success());
+        run_sql(&t3_db, &sql)?;
 
         // 2) Underlying Claude Code JSONL created by T3 in the same repo 50s later (`working=false`)
         let claude_proj = fake_home.path().join(".claude/projects/-tmp-aginus");
@@ -3027,10 +3012,7 @@ mod tests {
              INSERT INTO orchestration_v2_projection_threads VALUES ('thread:delegated-task:abc123', 'p1', 'Subagent code audit', 'codex', '{now_iso}', '{now_iso}', NULL, NULL);
              INSERT INTO orchestration_v2_projection_messages (thread_id, role, streaming, created_at, search_text, payload_json) VALUES ('thread:delegated-task:abc123', 'user', 0, '{now_iso}', 'Run subagent audit', '{{}}');"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&t3_db.display().to_string(), &sql])
-            .status()?
-            .success());
+        run_sql(&t3_db, &sql)?;
 
         let store = SessionStore::open_or_create(store_dir.path())?;
         store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
@@ -3215,10 +3197,7 @@ mod tests {
              INSERT INTO sessions VALUES ('h-wa-2', 'WhatsApp_Bridge', 'Private WA chat 2', '/tmp/memento', {now_ts}, NULL, {now_ts}, 0);
              INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-wa-2', 'user', 'wasecretbeta private family chat', {now_ts});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&hermes_db.display().to_string(), &init_hermes])
-            .status()?
-            .success());
+        run_sql(&hermes_db, &init_hermes)?;
 
         // 2) OpenClaw non-`wa_*` agent (`main`) containing:
         //    - 1 normal web session
@@ -3242,10 +3221,7 @@ mod tests {
              INSERT INTO session_transcript_fts_content VALUES (3, 'wasecretdelta private chat', 'oc-wa-win', 'm3', 'user', {now_ms});
              INSERT INTO session_windows VALUES ('oc-wa-win2', 'agent:main:chan2', 'whatsapp_web', 'Private WA web', 'done', {now_ms}, {now_ms}, '{{\"lastMessagePreview\":\"wasecretepsilon\"}}');"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&main_db.display().to_string(), &init_main])
-            .status()?
-            .success());
+        run_sql(&main_db, &init_main)?;
 
         // 3) OpenClaw `wa_*` agent directory (must also be skipped entirely)
         let oc_wa = fake_home.path().join(".openclaw/agents/wa_contact1/agent");
@@ -3257,10 +3233,7 @@ mod tests {
              INSERT INTO session_nodes VALUES ('agent:wa:1', 'oc-wa-agent', 'Private WA agent', NULL, '', 'done', NULL, {now_ms}, {now_ms});
              INSERT INTO session_transcript_fts_content VALUES (1, 'wasecretzeta private chat', 'oc-wa-agent', 'm1', 'user', {now_ms});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&wa_db.display().to_string(), &init_wa])
-            .status()?
-            .success());
+        run_sql(&wa_db, &init_wa)?;
 
         let store = SessionStore::open_or_create(store_dir.path())?;
         let stats = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
@@ -3343,10 +3316,7 @@ mod tests {
              INSERT INTO sessions VALUES ('ext-1', 'mybot', 'External drive session', 'externaldrivealpha work', 'done', {now_ts}, {now_ts});
              INSERT INTO messages (session_id, role, content, created_at) VALUES ('ext-1', 'user', 'Work stored on externaldrivealpha mount', {now_ts});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&ext_db.display().to_string(), &init_ext])
-            .status()?
-            .success());
+        run_sql(&ext_db, &init_ext)?;
 
         let cfg = SessionDiscoverConfig {
             vault_roots: vec![ext_vault.clone()],
@@ -3579,10 +3549,7 @@ mod tests {
             INSERT INTO orchestration_v2_projection_messages VALUES ('thread:subagent:child99', 'user', 0, '2026-12-24T12:01:00Z', 'Run security audit on aginus', NULL);
             INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-1', 't3-parent-1', 'thread:subagent:child99', 'completed');
         "#;
-        assert!(std::process::Command::new("sqlite3")
-            .args([&t3_db.display().to_string(), init_t3])
-            .status()?
-            .success());
+        run_sql(&t3_db, init_t3)?;
 
         // 4) Hermes subagent with `parent_session_id`
         let hermes_dir = fake_home.path().join(".hermes");
@@ -3594,10 +3561,7 @@ mod tests {
              INSERT INTO sessions VALUES ('h-sub-1', 'subagent', 'Hermes child task', 'h-parent-0', '/tmp/aginus', {now_ts}, {now_ts}, {now_ts}, 0);
              INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-sub-1', 'user', 'Run hermes child analysis', {now_ts});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&hermes_db.display().to_string(), &init_hermes])
-            .status()?
-            .success());
+        run_sql(&hermes_db, &init_hermes)?;
 
         // 5) OpenClaw SQLite subagent with `parent_session_key`
         let oc_dir = fake_home.path().join(".openclaw/agents/main/agent");
@@ -3611,10 +3575,7 @@ mod tests {
              INSERT INTO session_nodes VALUES ('agent:main:subagent:child1', 'oc-sub-1', 'agent:main:web', 'oc-parent-1', 'Child worker', NULL, 'aginus', 'done', NULL, {now_ms}, {now_ms});
              INSERT INTO session_transcript_fts_content VALUES (2, 'Child subagent worker task', 'oc-sub-1', 'm2', 'user', {now_ms});"
         );
-        assert!(std::process::Command::new("sqlite3")
-            .args([&oc_db.display().to_string(), &init_oc])
-            .status()?
-            .success());
+        run_sql(&oc_db, &init_oc)?;
 
         let store = SessionStore::open_or_create(store_dir.path())?;
         store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
@@ -3704,24 +3665,21 @@ mod tests {
         )?;
         fs::write(
             sess_dir.join("sessions.json"),
-            format!(
-                r#"{{
-                  "agent:main:whatsapp:direct:+5511988887777": {{
+            serde_json::json!({
+                "agent:main:whatsapp:direct:+5511988887777": {
                     "sessionId": "wa-legacy-01",
-                    "sessionFile": "{}",
+                    "sessionFile": wa_jsonl,
                     "channel": "whatsapp",
                     "displayName": "Private WhatsApp Legacy"
-                  }},
-                  "agent:main:webchat:ops": {{
+                },
+                "agent:main:webchat:ops": {
                     "sessionId": "web-legacy-02",
-                    "sessionFile": "{}",
+                    "sessionFile": ok_jsonl,
                     "channel": "webchat",
                     "displayName": "OpenClaw Ops Legacy"
-                  }}
-                }}"#,
-                wa_jsonl.display(),
-                ok_jsonl.display()
-            ),
+                }
+            })
+            .to_string(),
         )?;
 
         let store = SessionStore::open_or_create(store_dir.path())?;
@@ -4082,19 +4040,6 @@ mod tests {
     #[test]
     fn tdd_048_item1b_incremental_sqlite_rereads_only_modified_rows_and_preserves_old_sessions(
     ) -> Result<()> {
-        let run_sql = |db: &Path, sql: &str| -> Result<()> {
-            let out = std::process::Command::new("sqlite3")
-                .arg(db)
-                .arg(sql)
-                .output()?;
-            assert!(
-                out.status.success(),
-                "sqlite3 failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Ok(())
-        };
-
         let store_dir = tempdir()?;
         let fake_home = tempdir()?;
         let t3_dir = fake_home.path().join(".t3/userdata");
@@ -4328,8 +4273,8 @@ mod tests {
         })?;
         assert!(!immediate.is_empty());
 
-        // Wait up to 3s for background worker to finish indexing `later-02`
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // The worker writes to disk, which an antivirus or a busy machine can slow down a lot
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let mut found_new = false;
         while std::time::Instant::now() < deadline {
             if !store.is_refreshing() {

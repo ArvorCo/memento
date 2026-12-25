@@ -3,7 +3,6 @@
 import argparse
 import ast
 import errno
-import fcntl
 import fnmatch
 import json
 import os
@@ -19,6 +18,11 @@ import urllib.request
 from collections import Counter
 from contextlib import closing
 from pathlib import Path, PurePosixPath
+
+if __package__:
+    from .file_lock import exclusive_lock
+else:
+    from file_lock import exclusive_lock
 
 GENERATED = {
     "node_modules",
@@ -384,8 +388,7 @@ def main():
         if base.is_relative_to(authorized) or authorized.is_relative_to(base):
             raise RuntimeError("Voicer projector must use a separate generation store")
     os.umask(0o077)
-    with (base / "worker.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with exclusive_lock(base / "worker.lock", wait=False):
         publish(source, base, args.binary, args.vs, voicer_authorized_state=authorized)
 
 

@@ -1,7 +1,6 @@
 """Persist the ordered path selection for `vs orphans --all --jsonl`."""
 
 import argparse
-import fcntl
 import json
 import os
 import sys
@@ -9,8 +8,10 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 if __package__:
+    from .file_lock import exclusive_lock
     from .vs_corpus import atomic_text, settings
 else:
+    from file_lock import exclusive_lock
     from vs_corpus import atomic_text, settings
 
 SNAPSHOT_VERSION = 1
@@ -104,8 +105,7 @@ def select_paths(state, config):
         return cached
 
     # Serialize cold/stale refreshes and recheck after another process may have published.
-    with (state / "orphans.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_lock(state / "orphans.lock"):
         current_revision = revision(config)
         cached = load_snapshot(path, current_revision)
         if cached is not None and revision(config) == current_revision:
@@ -139,7 +139,9 @@ def main():
     try:
         state = args.state.resolve(strict=True)
         info = state.stat()
-        if not state.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        # Windows has no owner id to compare, so the check refuses to run there.
+        owner = os.getuid() if hasattr(os, "getuid") else None
+        if not state.is_dir() or info.st_uid != owner or info.st_mode & 0o077:
             raise RuntimeError("orphan snapshot state must be an owner-only directory")
         paths = select_paths(state, settings(args.vs))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
