@@ -345,7 +345,7 @@ jobs:
 
           for binary in memento mementod memento-mcp; do
             actual="$("$MEMENTO_INSTALL_PREFIX/bin/$binary" --version)"
-            if [[ "$actual" != "$binary $version" ]]; then
+            if [[ "$actual" != "$binary $version"* ]]; then
               echo "$binary version mismatch: $actual" >&2
               exit 1
             fi

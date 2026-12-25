@@ -39,7 +39,16 @@ pub fn endpoint_exists() -> bool {
 
 pub fn start_daemon() -> Result<()> {
     let exe = which_mementod()?;
-    let log_path = data_dir().join("mementod.log");
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create Memento data directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to chmod 0700 {}", dir.display()))?;
+    }
+    let log_path = dir.join("mementod.log");
 
     #[cfg(unix)]
     {
@@ -125,12 +134,18 @@ async fn wait_for_daemon_ready_after_start(timeout: std::time::Duration) -> Resu
         let alive = daemon_process_is_alive();
         if alive {
             saw_pid = true;
-        } else if saw_pid || started.elapsed() >= std::time::Duration::from_secs(3) {
-            // Daemon exited early (e.g. bind failure or bad config) — fail immediately
-            // with log context instead of hanging for 90s.
+        } else if saw_pid || started.elapsed() >= std::time::Duration::from_secs(5) {
+            // Daemon exited early or never wrote a PID (e.g. bind failure or bad config) — fail
+            // immediately with log context instead of hanging for 90s.
             let log_tail = read_daemon_log_tail();
             if let Some(tail) = log_tail {
                 anyhow::bail!("mementod exited before becoming ready:\n{tail}");
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(8) {
+                anyhow::bail!(
+                    "mementod failed to start within 8s (data_dir={})",
+                    data_dir().display()
+                );
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;

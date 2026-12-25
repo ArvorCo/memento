@@ -196,3 +196,64 @@ fn p3_9_version_bumped_and_capabilities_json_exposed() {
     assert!(graph_opts.contains("--no-hygiene"));
     assert!(graph_opts.contains("--no-cache"));
 }
+
+#[test]
+fn tdd_045_item9_fresh_machine_creates_data_dir_0700_and_starts_daemon() {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    // Use a short /tmp path so the Unix socket never hits macOS sun_len limits.
+    let stamp = std::process::id();
+    let root = PathBuf::from(format!("/tmp/m9-cli-{stamp}"));
+    let _ = fs::remove_dir_all(&root);
+    let fake_home = root.join("home");
+    let data_dir = root.join("data"); // intentionally NOT created beforehand!
+    fs::create_dir_all(&fake_home).unwrap();
+
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(pid_raw) = fs::read_to_string(self.1.join("mementod.pid")) {
+                if let Ok(pid) = pid_raw.trim().parse::<i32>() {
+                    #[cfg(unix)]
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                }
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone(), data_dir.clone());
+
+    let started = Instant::now();
+    let out = memento_bin()
+        .args(["status", "--json"])
+        .env("HOME", &fake_home)
+        .env("MEMENTO_DATA_DIR", &data_dir)
+        .env("MEMENTO_HTTP_ADDR", "127.0.0.1:0")
+        .env("MEMENTO_EMBED_DISABLE", "1")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "fresh startup must respond quickly, took {:?}",
+        elapsed
+    );
+    assert!(data_dir.is_dir(), "data_dir must be created automatically");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "data_dir must have mode 0700, got {:o}", mode);
+    }
+    let status_json: Value = serde_json::from_slice(&out).unwrap();
+    assert!(
+        status_json.is_object(),
+        "status --json must return valid JSON object"
+    );
+}
