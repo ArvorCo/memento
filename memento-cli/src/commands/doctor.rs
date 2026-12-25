@@ -637,24 +637,21 @@ fn command_exists(command: &str) -> bool {
     };
 
     env::split_paths(&path_var).any(|dir| {
-        let direct = dir.join(command);
-        if direct.exists() {
-            return true;
-        }
-
+        let direct = dir.join(command).exists();
         #[cfg(windows)]
         {
-            if let Some(exts) = env::var_os("PATHEXT") {
-                for ext in env::split_paths(&exts) {
-                    let candidate = dir.join(format!("{}{}", command, ext.to_string_lossy()));
-                    if candidate.exists() {
-                        return true;
-                    }
-                }
-            }
+            direct
+                || env::var_os("PATHEXT").is_some_and(|exts| {
+                    env::split_paths(&exts).any(|ext| {
+                        dir.join(format!("{}{}", command, ext.to_string_lossy()))
+                            .exists()
+                    })
+                })
         }
-
-        false
+        #[cfg(not(windows))]
+        {
+            direct
+        }
     })
 }
 
