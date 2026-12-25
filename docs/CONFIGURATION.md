@@ -299,6 +299,17 @@ max_file_bytes = 104857600
 content, emits provenance frontmatter, uses stable output names, and removes
 only files recorded as owned by its manifest.
 
+Two optional keys control pictures inside PDFs:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `pdf_visuals` | `false` | Read PDFs by layout, with local OCR and a source citation for each embedded picture |
+| `ocr_languages` | `["pt-BR", "en-US"]` | Languages for that OCR, in order of preference |
+
+They need `pypdfium2`, `pillow`, and a local OCR engine. Run
+`memento-vault-sync capabilities` to check. See
+[Reading the pictures in a PDF](INGESTION.md#reading-the-pictures-in-a-pdf).
+
 ### Database sources
 
 ```toml

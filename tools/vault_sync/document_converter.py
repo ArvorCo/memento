@@ -20,6 +20,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from tools.vault_sync.markdown import normalize_markdown
+from tools.vault_sync.ocr import DEFAULT_OCR_LANGUAGES, AppleVisionOcr, TesseractOcr, select_ocr_engine
 
 PANDOC_EXTENSIONS = {
     ".docx",
@@ -53,6 +54,20 @@ class ConversionError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True)
+class ConversionOptions:
+    """Opt-in conversion behavior, configured per document source."""
+
+    pdf_visuals: bool = False
+    ocr_languages: tuple[str, ...] = DEFAULT_OCR_LANGUAGES
+    ocr_cache_dir: Path | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        """Identify the output-affecting options, so changing them reconverts sources."""
+        return f"pdf-visuals:{'+'.join(self.ocr_languages)}" if self.pdf_visuals else ""
+
+
 @dataclass
 class ConversionResult:
     markdown: str
@@ -73,15 +88,21 @@ def conversion_capabilities() -> dict[str, bool]:
         "email_native": True,
         "calendar_contacts_subtitles_native": True,
         "pdf_ocr": shutil.which("pdftoppm") is not None and shutil.which("tesseract") is not None,
+        "pdf_visuals": importlib.util.find_spec("pypdfium2") is not None
+        and importlib.util.find_spec("PIL") is not None,
+        "ocr_apple_vision": AppleVisionOcr.available(),
+        "ocr_tesseract": TesseractOcr.available(),
         "legacy_office": shutil.which("libreoffice") is not None or shutil.which("textutil") is not None,
     }
 
 
-def convert_document(path: Path) -> ConversionResult:
+def convert_document(path: Path, options: ConversionOptions | None = None) -> ConversionResult:
     suffix = path.suffix.lower()
     if suffix in TEXT_EXTENSIONS:
         return ConversionResult(_read_text(path), "text", suffix.lstrip(".") or "text")
     if suffix == ".pdf":
+        if options is not None and options.pdf_visuals:
+            return _convert_pdf_with_visuals(path, options)
         return _convert_pdf(path)
     if suffix == ".csv" or suffix == ".tsv":
         return _convert_delimited(path, "\t" if suffix == ".tsv" else ",")
@@ -166,6 +187,21 @@ def _convert_legacy_doc(path: Path) -> ConversionResult:
                 output.converter = "textutil+pandoc"
                 return output
     raise ConversionError("legacy .doc conversion requires LibreOffice or textutil plus pandoc")
+
+
+def _convert_pdf_with_visuals(path: Path, options: ConversionOptions) -> ConversionResult:
+    if importlib.util.find_spec("pypdfium2") is None or importlib.util.find_spec("PIL") is None:
+        raise ConversionError("pdf_visuals needs pypdfium2 and pillow; install tools/vault_sync/requirements.txt")
+    ocr = select_ocr_engine(options.ocr_languages, cache_dir=options.ocr_cache_dir)
+    if ocr is None:
+        raise ConversionError("pdf_visuals needs a local OCR engine: Apple Vision (macOS) or Tesseract")
+    from tools.vault_sync.pdf_visual import extract_pdf, render_pdf_markdown
+
+    content = extract_pdf(path, ocr=ocr)
+    if not any(page.blocks for page in content.pages):
+        return _convert_pdf(path)
+    warnings = [f"{content.unread_figures} pictures had no readable text"] if content.unread_figures else []
+    return ConversionResult(render_pdf_markdown(content), f"pdf-visual+{ocr.name}", "pdf", warnings)
 
 
 def _convert_pdf(path: Path) -> ConversionResult:

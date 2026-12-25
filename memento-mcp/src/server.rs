@@ -688,20 +688,28 @@ fn format_compact_code_search(val: &Value) -> String {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let texts = format_texts(val);
     if hits.is_empty() {
-        let notice = val
-            .get("notice")
-            .and_then(Value::as_str)
-            .unwrap_or("nada confiável encontrado");
-        out.push_str(notice);
-        return out;
+        if texts.is_empty() {
+            let notice = val
+                .get("notice")
+                .and_then(Value::as_str)
+                .unwrap_or("nada confiável encontrado");
+            out.push_str(notice);
+        } else {
+            out.push_str(&texts);
+        }
+        return out.trim_end().to_owned();
     }
-    if val
+    let low_confidence = val
         .get("low_confidence")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        && !warned_low_conf
-    {
+        .unwrap_or(false);
+    if low_confidence {
+        // The code did not answer the query well, so the texts come first.
+        out.push_str(&texts);
+    }
+    if low_confidence && !warned_low_conf {
         let notice = val
             .get("notice")
             .and_then(Value::as_str)
@@ -827,7 +835,28 @@ fn format_compact_code_search(val: &Value) -> String {
             }
         }
     }
+    if !low_confidence {
+        out.push_str(&texts);
+    }
     out.trim_end().to_owned()
+}
+
+/// Passages of plain-text project files, one line of reference and one of excerpt each.
+fn format_texts(val: &Value) -> String {
+    let texts = val.get("texts").and_then(Value::as_array);
+    let mut out = String::new();
+    for text in texts.into_iter().flatten() {
+        out.push_str(&format!(
+            "- {}/{}:L{}-L{} (text, {})\n  {}\n",
+            text["repo"].as_str().unwrap_or(""),
+            text["file_path"].as_str().unwrap_or(""),
+            text["line_start"].as_u64().unwrap_or(0),
+            text["line_end"].as_u64().unwrap_or(0),
+            text["lang"].as_str().unwrap_or(""),
+            text["snippet"].as_str().unwrap_or(""),
+        ));
+    }
+    out
 }
 
 fn compact_search_response(
@@ -1124,6 +1153,34 @@ mod tests {
             "rendered output must include other candidate symbols line:\n{rendered}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn texts_follow_good_code_hits_and_lead_when_the_code_did_not_answer() {
+        let text = serde_json::json!({
+            "repo": "radio", "file_path": "roteiros/roteiro1.txt", "lang": "pt",
+            "line_start": 3, "line_end": 9, "snippet": "A **polícia** prendeu quinze", "score": 0.9
+        });
+        let code = serde_json::json!({
+            "repo": "radio", "file_path": "src/a.py", "lang": "python", "symbol": "publicar",
+            "qualified_name": "publicar", "kind": "fn", "line_start": 1, "line_end": 2, "score": 0.9
+        });
+        let render = |hits: Value, low: bool| {
+            format_compact_code_search(&serde_json::json!({
+                "hits": hits, "texts": [text.clone()], "low_confidence": low
+            }))
+        };
+        let reference = "radio/roteiros/roteiro1.txt:L3-L9 (text, pt)";
+        let alone = render(serde_json::json!([]), false);
+        assert!(
+            alone.contains(reference) && !alone.contains("nada confiável"),
+            "{alone}"
+        );
+        for (low, texts_first) in [(false, false), (true, true)] {
+            let out = render(serde_json::json!([code.clone()]), low);
+            let at = |needle: &str| out.find(needle).unwrap_or(usize::MAX);
+            assert_eq!(at(reference) < at("src/a.py"), texts_first, "{out}");
+        }
     }
 
     #[test]

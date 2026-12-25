@@ -119,7 +119,7 @@ pub struct RememberToolRequest {
 pub struct SearchCodeToolRequest {
     pub query: String,
     pub repo: Option<String>,
-    /// fn|method|struct|class|actor|interface|enum|const|test|doc
+    /// fn|method|struct|class|actor|interface|enum|const|test|doc|text (.txt files)
     pub kind: Option<String>,
     pub include_tests: Option<bool>,
     pub limit: Option<usize>,

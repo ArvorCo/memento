@@ -21,6 +21,7 @@ Use this priority order (know **when** to call Memento vs direct text search):
 2. **Conceptual / cross-language code lookup (20+ languages: Rust, Swift, Kotlin, TS/JS, Python, Go, Java, C/C++, Ruby, C#, PHP, Scala, Haskell, R, Julia, Lean 4, SQL, Shell, Markdown)**:
    - MCP: `memento_search_code`, `memento_code_graph`
    - CLI: `memento code search "<query>" --repo <repo>`, `memento code graph "<symbol>"`
+   - Plain-text files (`.txt`: scripts, transcripts, articles) of the same projects are searched too, in any language; use `kind: "text"` / `--kind text` for them alone.
    - Top 1–3 hits include masked source snippets with `path:line`; read only the returned range when more context is needed.
    - **For a known exact identifier or filename**, direct local text search (`rg`/`grep`) is already fast and does not need a Memento round-trip.
 3. **When any build, test, or command fails**, diagnose immediately before blind retries:

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import sys
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -20,6 +21,8 @@ from tools.vault_sync.document_converter import conversion_capabilities
 from tools.vault_sync.document_import import import_documents
 from tools.vault_sync.filesystem_sync import sync_markdown_root
 from tools.vault_sync.icloud_sync import sync_icloud
+from tools.vault_sync.io_utils import atomic_write_json, atomic_write_text
+from tools.vault_sync.ocr import DEFAULT_OCR_LANGUAGES, select_ocr_engine
 from tools.vault_sync.presets import detect_preset_name, write_preset
 from tools.vault_sync.session_importers import (
     import_chatgpt,
@@ -48,6 +51,16 @@ def build_parser() -> argparse.ArgumentParser:
         "import-documents", help="Discover and convert configured document sources into Markdown."
     )
     documents_parser.add_argument("source", nargs="?", default="all", help="Configured source name or all.")
+    extract_parser = subparsers.add_parser(
+        "extract-pdf",
+        help="Read one PDF by layout: prose, embedded screenshots with local OCR, and their source links.",
+    )
+    extract_parser.add_argument("pdf", type=Path)
+    extract_parser.add_argument("--output", type=Path, required=True, help="Output path; .json or .md.")
+    extract_parser.add_argument("--images-dir", type=Path, default=None, help="Also save each picture as JPEG.")
+    extract_parser.add_argument("--ocr-cache", type=Path, default=None, help="Reuse OCR results across runs.")
+    extract_parser.add_argument("--ocr-engine", choices=["auto", "apple-vision", "tesseract"], default="auto")
+    extract_parser.add_argument("--languages", default=",".join(DEFAULT_OCR_LANGUAGES), help="BCP 47 list.")
     databases_parser = subparsers.add_parser(
         "import-databases", help="Import configured read-only database queries into Markdown."
     )
@@ -194,6 +207,33 @@ def run_import_documents(config_path: str | None, source_name: str, json_output:
     return 0 if all(result.failed == 0 for result in results) else 1
 
 
+def run_extract_pdf(args: argparse.Namespace) -> int:
+    from tools.vault_sync.pdf_visual import extract_pdf, render_pdf_markdown
+
+    languages = tuple(value.strip() for value in args.languages.split(",") if value.strip())
+    engine = select_ocr_engine(languages, preferred=args.ocr_engine, cache_dir=args.ocr_cache)
+    if engine is None:
+        print("no local OCR engine available: install Tesseract or use macOS with pyobjc", file=sys.stderr)
+        return 2
+    content = extract_pdf(args.pdf, ocr=engine, images_dir=args.images_dir)
+    if args.output.suffix.lower() == ".json":
+        atomic_write_json(args.output, content.to_dict())
+    else:
+        atomic_write_text(args.output, render_pdf_markdown(content))
+    captures = Counter(block.capture.kind for page in content.pages for block in page.blocks if block.capture)
+    summary = {
+        "command": "extract-pdf",
+        "pdf": str(args.pdf),
+        "pages": content.page_count,
+        "source_links": content.source_links,
+        "captures": dict(captures),
+        "unread_figures": content.unread_figures,
+        "ocr_engine": engine.name,
+    }
+    print(json.dumps(summary, ensure_ascii=False) if args.json else f"[extract-pdf] {summary}")
+    return 0
+
+
 def run_import_databases(config_path: str | None, source_name: str, json_output: bool = False) -> int:
     config = load_config(config_path)
     selected = [item for item in config.database_imports if source_name == "all" or item.name == source_name]
@@ -338,6 +378,8 @@ def main() -> int:
         if args.json:
             return _emit_captured_json(args.command, lambda: run_import_whatsapp(args.config))
         return run_import_whatsapp(args.config)
+    if args.command == "extract-pdf":
+        return run_extract_pdf(args)
     if args.command == "import-documents":
         return run_import_documents(args.config, args.source, args.json)
     if args.command == "import-databases":
@@ -358,9 +400,7 @@ def main() -> int:
         )
     if args.command == "import-sessions":
         if args.json:
-            return _emit_captured_json(
-                args.command, lambda: run_import_sessions(args.config, args.connector)
-            )
+            return _emit_captured_json(args.command, lambda: run_import_sessions(args.config, args.connector))
         return run_import_sessions(args.config, args.connector)
     parser.error("unknown command")
     return 2

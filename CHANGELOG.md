@@ -3,7 +3,59 @@
 All notable changes to Memento are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.8] - 2026-12-25
+
+### Added
+
+- layout-aware PDF reading (`pdf_visuals`, `extract-pdf`) that turns embedded
+  screenshots into cited quotes: X posts, news articles, videos, and other social
+  or official sources, classified from the picture itself and its hyperlink
+- on-device OCR through Apple Vision, with Tesseract as the cross-platform
+  engine and a content-addressed cache
+- publication date and time for each screenshot, decided by repeated readings,
+  URL and weekday evidence, and exact X status timestamps, with a confidence level
+- PDF backgrounds that an exporter cut into pieces are no longer read as pictures,
+  and no date later than the last dated link of a news document is accepted
+- detection and repair of hyperlinks that a PDF attaches to the wrong picture, and
+  of post links whose id does not match the clock printed in the screenshot
+- multi-format document extraction for indexed project directories (`txt`, `md`,
+  `csv`, `tsv`, `json`, `jsonl`, `ipynb`, `yaml`, `toml`, `html`, `xml`, `pdf`,
+  `docx`, `pptx`, `xlsx`, `odt`, `ods`, `odp`, `epub`, `rtf`, and legacy office
+  formats), searchable as multilingual prose beside the code (`memento code search`,
+  `memento_search_code`) or alone with `--kind text`
+- reading of pages merged into one bitmap: framed or linked pictures are told apart
+  from the surrounding prose, which is recovered column by column
+- automatic background dense-vector backfill (`POST /code/backfill` and on first
+  search after `memento models download`) so repos indexed before models were
+  downloaded gain hybrid vectors without manual re-indexing
+
+### Fixed
+
+- `sessions list`, `sessions search`, and `preflight` now respond immediately from
+  the existing index (<500 ms even with multi-GB SQLite databases) and refresh
+  changed session stores incrementally row-by-row in the background with a warning
+- `preflight` stays under 500 ms during initial repository indexing by bounding
+  background embedding micro-batches and launching code/session/pinned lookups in
+  parallel with semantic expansion
+- `sessions search` `low_confidence` now accepts clearly separated top-1 hits and
+  transcript matches while still flagging weak single-word generic overlaps
+- session title cleaning strips Codex `# Context from my IDE setup:` /
+  `<user_action>` wrappers and Claude `Original request` / complementary guidance
+  scaffolding
+- Portuguese code search on large (>15k-symbol) repositories fixes MarianMT
+  `unk_id` corruption, repeat loops, `"como ..."` -> `"as ..."` rewrites,
+  preserved English technical nouns, contract/e2e probe filtering, and demotion of
+  boilerplate constructors (`*.init`, short `default`/`new`, `__init__`,
+  `constructor`) on behavioral questions
+- macOS Intel (`x86_64-apple-darwin`) release binaries are now ad-hoc signed and
+  verified with `codesign --verify --strict`, and Windows `.zip` release archives
+  now emit POSIX `/` path separators
+- projects that hold only documents were written again on every `memento code index`
+  run, because their absent embeddings were taken for a pending backfill
+- a code search over all projects walked every one of them on disk before it
+  answered, which took seconds in a large workspace; projects that do not fit in
+  the 150 ms budget, or are known to be slow to walk, are now checked in the
+  background, at most once a minute
 
 ## [0.3.0] - 2026-08-20
 

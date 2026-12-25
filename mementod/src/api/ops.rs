@@ -25,6 +25,7 @@ use libmemento::session_memory::{
     SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionListRequest, SessionSearchRequest,
     SessionStats, SessionStore,
 };
+use libmemento::vault_search::TextHit;
 use serde::{Deserialize, Serialize};
 
 use super::hybrid::Hybrid;
@@ -42,6 +43,9 @@ impl OpsLayer {
         let ops = OpsStore::open_or_create(&data_dir.join("ops"))?;
         let code = CodeStore::open_or_create(&data_dir.join("code"))?;
         let sessions = SessionStore::open_or_create(&data_dir.join("sessions"))?;
+        // Item 2 (0.4.8): If models are present and any repo was indexed without dense vectors,
+        // start background vector backfill right away without waiting for manual `code index`.
+        let _ = code.trigger_vector_backfill(None);
         Ok(Self {
             ops: Arc::new(ops),
             code: Arc::new(code),
@@ -468,15 +472,10 @@ pub async fn preflight_post(
     let budget_tokens = req.token_budget.clamp(300, 8_000);
     let verbose = req.verbose;
 
-    // 1. Sub-millisecond eigenvector neighbor expansion
-    let semantic_pairs = mgr.semantic_expansion_terms(&task, 12).await;
-    let semantic_terms: Vec<String> = semantic_pairs
-        .iter()
-        .take(8)
-        .map(|(t, _)| t.clone())
-        .collect();
-
-    // 2. Parallel retrieval across OpsStore, CodeStore, SessionStore, and optional Vault
+    // Item 3 (0.4.8): Spawn `code_fut`, `pinned_fut`, and `sess_fut` IMMEDIATELY at t=0ms
+    // WITHOUT waiting on `mgr.semantic_expansion_terms` (which scans vault vocabulary), and pass
+    // `&[]` for code semantic terms (matching `code_search_post`). That way `code_fut` grabs
+    // GPU query priority immediately while `ops` + `vault` run concurrently!
     let ops_for_search = Arc::clone(&layer.ops);
     let ops_for_pinned = Arc::clone(&layer.ops);
     let code_store = Arc::clone(&layer.code);
@@ -488,23 +487,27 @@ pub async fn preflight_post(
     let task_ops = task.clone();
     let task_code = task.clone();
     let task_sess = task.clone();
-    let sem_ops = semantic_pairs.clone();
-    let sem_code = semantic_pairs.clone();
-    let sem_sess = semantic_pairs.clone();
+    let task_sem = task.clone();
+    let task_vault = task.clone();
     let include_code = req.include_code;
     let include_vault = req.include_vault;
 
-    let ops_search_fut = tokio::task::spawn_blocking(move || {
-        ops_for_search.search(
-            &OpsSearchRequest {
-                query: task_ops,
-                kinds: Vec::new(),
-                repo: repo_search,
-                include_global: true,
-                include_superseded: false,
-                limit: 12,
-            },
-            &sem_ops,
+    let is_resume = is_resume_task(&task);
+    let pure_resume = is_pure_resume_task(&task, req.repo.as_deref());
+    let preflight_bm25_only = req.bm25_only;
+    let code_fut = tokio::task::spawn_blocking(move || {
+        if !include_code || pure_resume {
+            return Ok(libmemento::code_memory::CodeSearchOutcome::default());
+        }
+        code_store.search_rich_with_mode(
+            &task_code,
+            repo_code.as_deref(),
+            None,
+            false,
+            &[],
+            6,
+            3,
+            preflight_bm25_only,
         )
     });
 
@@ -521,30 +524,13 @@ pub async fn preflight_post(
         Ok(pinned)
     });
 
-    let is_resume = is_resume_task(&task);
-    let pure_resume = is_pure_resume_task(&task, req.repo.as_deref());
-    let preflight_bm25_only = req.bm25_only;
-    let code_fut = tokio::task::spawn_blocking(move || {
-        if !include_code || pure_resume {
-            return Ok(libmemento::code_memory::CodeSearchOutcome::default());
-        }
-        code_store.search_rich_with_mode(
-            &task_code,
-            repo_code.as_deref(),
-            None,
-            false,
-            &sem_code,
-            6,
-            3,
-            preflight_bm25_only,
-        )
-    });
-
-    let sess_fut = tokio::task::spawn_blocking(move || -> Result<Vec<SessionHit>> {
-        // Item 8: Keep session index fresh (<15ms when unchanged) so active `working` sessions show up!
-        let _ = session_store.ensure_fresh(
-            &SessionDiscoverConfig::default(),
-            std::time::Duration::from_secs(2),
+    let sess_fut = tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, bool)> {
+        // Item 1a + Item 3: NEVER block preflight on slow SQLite/walkdir re-indexing!
+        // Serve immediately from the current Tantivy index and trigger a coalesced background
+        // refresh when stale.
+        let (_ts, sess_refreshing) = session_store.trigger_background_refresh(
+            SessionDiscoverConfig::default(),
+            std::time::Duration::from_secs(5),
         );
         let mut merged: Vec<SessionHit> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -571,7 +557,7 @@ pub async fn preflight_post(
                 limit: 4,
                 ..Default::default()
             },
-            &sem_sess,
+            &[],
         ) {
             if !searched.low_confidence {
                 for s in searched.hits {
@@ -581,38 +567,69 @@ pub async fn preflight_post(
                 }
             }
         }
-        Ok(merged)
+        Ok((merged, sess_refreshing))
     });
 
-    let vault_fut = async {
-        if !include_vault {
-            return Vec::new();
-        }
-        let Some(Extension(h)) = hybrid else {
-            return Vec::new();
+    let sem_ops_vault_fut = async {
+        let semantic_pairs = mgr.semantic_expansion_terms(&task_sem, 12).await;
+        let semantic_terms: Vec<String> = semantic_pairs
+            .iter()
+            .take(8)
+            .map(|(t, _)| t.clone())
+            .collect();
+        let sem_ops = semantic_pairs.clone();
+        let ops_search_fut = tokio::task::spawn_blocking(move || {
+            ops_for_search.search(
+                &OpsSearchRequest {
+                    query: task_ops,
+                    kinds: Vec::new(),
+                    repo: repo_search,
+                    include_global: true,
+                    include_superseded: false,
+                    limit: 12,
+                },
+                &sem_ops,
+            )
+        });
+        let vault_fut = async {
+            if !include_vault {
+                return Vec::new();
+            }
+            let Some(Extension(h)) = hybrid else {
+                return Vec::new();
+            };
+            match h.search(task_vault, semantic_pairs, 6).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| PreflightVaultNote {
+                        source_path: r.source_path,
+                        score: r.score,
+                        excerpt: compact_line(&r.content, 200),
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
         };
-        match h.search(task.clone(), semantic_pairs, 6).await {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|r| PreflightVaultNote {
-                    source_path: r.source_path,
-                    score: r.score,
-                    excerpt: compact_line(&r.content, 200),
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        let (ops_res, vault_candidates) = tokio::join!(ops_search_fut, vault_fut);
+        (semantic_terms, ops_res, vault_candidates)
     };
 
-    let (ops_res, pinned_res, code_res, sess_res, vault_candidates) =
-        tokio::join!(ops_search_fut, pinned_fut, code_fut, sess_fut, vault_fut);
+    let (code_res, pinned_res, sess_res, (semantic_terms, ops_res, vault_candidates)) =
+        tokio::join!(code_fut, pinned_fut, sess_fut, sem_ops_vault_fut);
 
     let mut all_ops = ops_res
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
     let pinned_records = pinned_res.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let code_outcome = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let session_candidates = sess_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let mut code_outcome = code_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let (session_candidates, sess_refreshing) =
+        sess_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+    if sess_refreshing {
+        let w = "atualizando sessões em segundo plano".to_owned();
+        if !code_outcome.warnings.contains(&w) {
+            code_outcome.warnings.push(w);
+        }
+    }
 
     let mut seen_ids: HashSet<String> = all_ops.iter().map(|h| h.record.id.clone()).collect();
     for rec in pinned_records {
@@ -1757,6 +1774,9 @@ fn default_code_limit() -> usize {
 #[derive(Debug, Serialize)]
 pub struct CodeSearchResponse {
     pub hits: Vec<CodeHit>,
+    /// Passages of plain-text project files that answer the same query.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<TextHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1789,6 +1809,7 @@ pub async fn code_search_post(
         no_translate: req.no_translate,
         no_rerank: req.no_rerank,
         include_timings: req.include_timings,
+        include_texts: true,
     };
     let outcome = tokio::task::spawn_blocking(move || {
         code.search_rich_with_options(
@@ -1809,6 +1830,7 @@ pub async fn code_search_post(
     let took_ms = started.elapsed().as_secs_f64() * 1000.0;
     let resp = CodeSearchResponse {
         hits: outcome.hits,
+        texts: outcome.texts,
         warnings: outcome.warnings,
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
@@ -1819,7 +1841,8 @@ pub async fn code_search_post(
     let tokens_sent = serde_json::to_string(&resp)
         .map(|s| estimate_tokens(&s))
         .unwrap_or(0);
-    let cited: Vec<String> = resp.hits.iter().map(|h| h.file_path.clone()).collect();
+    let mut cited: Vec<String> = resp.hits.iter().map(|h| h.file_path.clone()).collect();
+    cited.extend(resp.texts.iter().map(|t| t.file_path.clone()));
     let low_conf = resp.low_confidence;
     let ops_tel = Arc::clone(&layer.ops);
     let sess_id = req.session_id.clone();
@@ -1902,6 +1925,44 @@ pub async fn code_repos_get(
         .map_err(internal_err)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct CodeBackfillRequest {
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CodeBackfillResponse {
+    pub repos_backfilling: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+pub async fn code_backfill_post(
+    layer: Option<Extension<OpsLayer>>,
+    req: Option<Json<CodeBackfillRequest>>,
+) -> Result<Json<CodeBackfillResponse>, (StatusCode, String)> {
+    let layer = require_layer(layer)?;
+    let repo = normalize_repo_opt(&layer.code, req.and_then(|Json(r)| r.repo));
+    let code = Arc::clone(&layer.code);
+    let repos_backfilling =
+        tokio::task::spawn_blocking(move || code.trigger_vector_backfill(repo.as_deref()))
+            .await
+            .map_err(|e| internal_err(e.into()))?;
+    let warning = if repos_backfilling.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "gerando vetores semânticos em segundo plano para {} (busca híbrida ficará completa ao terminar)",
+            repos_backfilling.join(", ")
+        ))
+    };
+    Ok(Json(CodeBackfillResponse {
+        repos_backfilling,
+        warning,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Agent & Bot Session Memory Endpoints: /sessions/index, /sessions/search, /sessions/stats
 // ---------------------------------------------------------------------------
@@ -1925,6 +1986,8 @@ pub struct SessionSearchResponse {
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<String>,
     pub took_ms: f64,
@@ -1944,25 +2007,29 @@ pub async fn sessions_search_post(
         mgr.semantic_expansion_terms(&req.query, 8).await
     };
     let sessions = Arc::clone(&layer.sessions);
-    let (outcome, indexed_ts) = tokio::task::spawn_blocking(
-        move || -> Result<(libmemento::session_memory::SessionSearchOutcome, i64)> {
-            let ts = sessions
-                .ensure_fresh(
-                    &SessionDiscoverConfig::default(),
-                    std::time::Duration::from_secs(2),
-                )
-                .unwrap_or_else(|_| sessions.last_indexed_at());
+    let (outcome, indexed_ts, refreshing) = tokio::task::spawn_blocking(
+        move || -> Result<(libmemento::session_memory::SessionSearchOutcome, i64, bool)> {
+            let (ts, refreshing) = sessions.trigger_background_refresh(
+                SessionDiscoverConfig::default(),
+                std::time::Duration::from_secs(5),
+            );
             let outcome = sessions.search_rich(&req, &semantic_terms)?;
-            Ok((outcome, ts))
+            Ok((outcome, ts, refreshing))
         },
     )
     .await
     .map_err(|e| internal_err(e.into()))?
     .map_err(internal_err)?;
+    let warnings = if refreshing {
+        vec!["atualizando sessões em segundo plano".to_owned()]
+    } else {
+        Vec::new()
+    };
     Ok(Json(SessionSearchResponse {
         hits: outcome.hits,
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
+        warnings,
         indexed_at: format_unix_iso(indexed_ts),
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))
@@ -1974,6 +2041,8 @@ pub struct SessionListResponse {
     pub count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<String>,
     pub took_ms: f64,
@@ -1988,25 +2057,29 @@ pub async fn sessions_list_post(
     req.repo = normalize_repo_opt(&layer.code, req.repo);
     let recent_days = req.recent_days;
     let sessions_store = Arc::clone(&layer.sessions);
-    let (sessions, indexed_ts) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64)> {
-            let ts = sessions_store
-                .ensure_fresh(
-                    &SessionDiscoverConfig::default(),
-                    std::time::Duration::from_secs(2),
-                )
-                .unwrap_or_else(|_| sessions_store.last_indexed_at());
+    let (sessions, indexed_ts, refreshing) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64, bool)> {
+            let (ts, refreshing) = sessions_store.trigger_background_refresh(
+                SessionDiscoverConfig::default(),
+                std::time::Duration::from_secs(5),
+            );
             let list = sessions_store.list_recent(&req)?;
-            Ok((list, ts))
+            Ok((list, ts, refreshing))
         })
         .await
         .map_err(|e| internal_err(e.into()))?
         .map_err(internal_err)?;
     let count = sessions.len();
+    let warnings = if refreshing {
+        vec!["atualizando sessões em segundo plano".to_owned()]
+    } else {
+        Vec::new()
+    };
     Ok(Json(SessionListResponse {
         sessions,
         count,
         recent_days,
+        warnings,
         indexed_at: format_unix_iso(indexed_ts),
         took_ms: started.elapsed().as_secs_f64() * 1000.0,
     }))

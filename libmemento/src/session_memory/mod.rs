@@ -9,7 +9,8 @@ pub mod parsers;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -45,6 +46,15 @@ struct PersistedSessionMeta {
     /// Unix timestamp (seconds UTC) of the most recent session index pass
     #[serde(default)]
     last_indexed_at: i64,
+    /// SQLite source key -> highest observed row Unix timestamp (seconds UTC) for incremental reads
+    #[serde(default)]
+    db_watermarks: HashMap<String, i64>,
+    /// SQLite source key -> indexed session record IDs (kept for backward compatibility)
+    #[serde(default)]
+    db_record_ids: HashMap<String, Vec<String>>,
+    /// SQLite source key -> per-row lightweight stamps (`record_id -> updated_at|archived|working`)
+    #[serde(default)]
+    db_row_stamps: HashMap<String, HashMap<String, String>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -242,8 +252,12 @@ struct SessionStoreInner {
 
 pub struct SessionStore {
     dir: PathBuf,
-    inner: Mutex<SessionStoreInner>,
-    last_auto_refresh: Mutex<Option<Instant>>,
+    inner: Arc<Mutex<SessionStoreInner>>,
+    /// Serializes Tantivy `IndexWriter` commits WITHOUT holding `self.inner` so concurrent
+    /// `list_recent` / `search_rich` / `preflight` calls NEVER block on indexing.
+    writer_lock: Arc<Mutex<()>>,
+    last_auto_refresh: Arc<Mutex<Option<Instant>>>,
+    refresh_in_flight: Arc<AtomicBool>,
 }
 
 impl SessionStore {
@@ -290,13 +304,15 @@ impl SessionStore {
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            inner: Mutex::new(SessionStoreInner {
+            inner: Arc::new(Mutex::new(SessionStoreInner {
                 meta,
                 index,
                 reader,
                 fields,
-            }),
-            last_auto_refresh: Mutex::new(None),
+            })),
+            writer_lock: Arc::new(Mutex::new(())),
+            last_auto_refresh: Arc::new(Mutex::new(None)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -306,6 +322,84 @@ impl SessionStore {
             .lock()
             .map(|g| g.meta.last_indexed_at)
             .unwrap_or(0)
+    }
+
+    /// True if a background session refresh is currently running.
+    pub fn is_refreshing(&self) -> bool {
+        self.refresh_in_flight.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking refresh for interactive `sessions list`, `sessions search`, and `preflight`
+    /// endpoints (Item 1a): returns `(last_indexed_at, is_refreshing)` immediately (<1 ms) and
+    /// spawns at most one background refresh thread whenever `min_interval` has elapsed.
+    pub fn trigger_background_refresh(
+        self: &Arc<Self>,
+        cfg: SessionDiscoverConfig,
+        min_interval: Duration,
+    ) -> (i64, bool) {
+        let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        else {
+            return (self.last_indexed_at(), false);
+        };
+        self.trigger_background_refresh_in_home(cfg, home, min_interval)
+    }
+
+    pub fn trigger_background_refresh_in_home(
+        self: &Arc<Self>,
+        cfg: SessionDiscoverConfig,
+        home: PathBuf,
+        min_interval: Duration,
+    ) -> (i64, bool) {
+        let ts = self.last_indexed_at();
+        if self.refresh_in_flight.load(Ordering::Acquire) {
+            return (ts, true);
+        }
+        if min_interval > Duration::ZERO && ts > 0 {
+            if let Ok(last) = self.last_auto_refresh.lock() {
+                if let Some(prev) = *last {
+                    if prev.elapsed() < min_interval {
+                        return (ts, false);
+                    }
+                }
+            }
+        }
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return (ts, true);
+        }
+
+        let store = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("memento-sessions-refresh".to_owned())
+            .spawn(move || {
+                struct RefreshGuard {
+                    flag: Arc<AtomicBool>,
+                    last: Arc<Mutex<Option<Instant>>>,
+                }
+                impl Drop for RefreshGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.last.lock() {
+                            *g = Some(Instant::now());
+                        }
+                        self.flag.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = RefreshGuard {
+                    flag: Arc::clone(&store.refresh_in_flight),
+                    last: Arc::clone(&store.last_auto_refresh),
+                };
+                let _ = store.index_all_in_home(&cfg, &home);
+            });
+        if spawned.is_err() {
+            self.refresh_in_flight.store(false, Ordering::Release);
+            return (ts, false);
+        }
+        (ts, true)
     }
 
     /// Incrementally refresh sessions if at least `min_interval` has elapsed since the previous
@@ -374,12 +468,18 @@ impl SessionStore {
     ) -> Result<SessionIndexStats> {
         let known_repos = collect_known_repos(&cfg.project_roots);
 
-        let prev_fp = {
+        let (prev_fp, prev_watermarks, prev_row_stamps, index_clone, fields) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
-            guard.meta.fingerprints.clone()
+            (
+                guard.meta.fingerprints.clone(),
+                guard.meta.db_watermarks.clone(),
+                guard.meta.db_row_stamps.clone(),
+                guard.index.clone(),
+                guard.fields,
+            )
         };
 
         // Track keys that should always be purged (private `wa_*` OpenClaw agents or
@@ -492,7 +592,7 @@ impl SessionStore {
                         .ok()
                         .map(|wm| parsers::file_stamp(&wm))
                         .unwrap_or_default();
-                    let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
+                    let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -519,7 +619,7 @@ impl SessionStore {
                     .ok()
                     .map(|wm| parsers::file_stamp(&wm))
                     .unwrap_or_default();
-                let stamp = format!("v4|{}|{wal_stamp}", parsers::file_stamp(&m));
+                let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
                 if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                     sources_unchanged += 1;
                 } else {
@@ -567,7 +667,7 @@ impl SessionStore {
                         .ok()
                         .map(|wm| parsers::file_stamp(&wm))
                         .unwrap_or_default();
-                    let stamp = format!("{}|{wal_stamp}", parsers::file_stamp(&m));
+                    let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -681,7 +781,7 @@ impl SessionStore {
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
                     seen_keys.insert(key.clone());
-                    let stamp = format!("v3|{}", parsers::file_stamp(&m));
+                    let stamp = format!("v4|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -738,7 +838,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "v3|{}:arch={}",
+                        "v4|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
@@ -825,7 +925,7 @@ impl SessionStore {
                                 .ok()
                                 .map(|wm| parsers::file_stamp(&wm))
                                 .unwrap_or_default();
-                            let stamp = format!("v3|{}|{wal_stamp}", parsers::file_stamp(&m));
+                            let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
                             if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                                 sources_unchanged += 1;
                             } else {
@@ -980,23 +1080,67 @@ impl SessionStore {
             .min(jobs.len().max(1));
         let chunk_size = jobs.len().div_ceil(worker_count).max(1);
 
-        type ParsedJob = (String, String, Vec<SessionRecord>);
+        struct ParsedJob {
+            key: String,
+            stamp: String,
+            full_replace: bool,
+            records: Vec<SessionRecord>,
+            deleted_ids: Vec<String>,
+            watermark: Option<i64>,
+            row_stamps: Option<HashMap<String, String>>,
+        }
         let parsed_batches: Vec<Vec<ParsedJob>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in jobs.chunks(chunk_size) {
                 let repos_ref = &known_repos;
+                let prev_fp_ref = &prev_fp;
+                let prev_wm_ref = &prev_watermarks;
+                let prev_rs_ref = &prev_row_stamps;
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
+                    let db_since = |key: &str| -> (Option<i64>, Option<&HashMap<String, String>>) {
+                        if prev_fp_ref.get(key).is_some_and(|fp| fp.starts_with("v5|")) {
+                            (
+                                prev_wm_ref.get(key).copied().filter(|&w| w > 0),
+                                prev_rs_ref.get(key).filter(|m| !m.is_empty()),
+                            )
+                        } else {
+                            (None, None)
+                        }
+                    };
                     for job in chunk {
                         match job {
                             PendingJob::T3Sqlite { key, path, stamp } => {
-                                let recs =
-                                    parsers::parse_t3_sqlite(path, repos_ref).unwrap_or_default();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                let (since_ts, prev_rs) = db_since(key);
+                                let batch = parsers::parse_t3_sqlite_incremental(
+                                    path, repos_ref, since_ts, prev_rs,
+                                )
+                                .unwrap_or_default();
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: batch.full_replace,
+                                    records: batch.records,
+                                    deleted_ids: batch.deleted_ids,
+                                    watermark: Some(batch.max_ts),
+                                    row_stamps: Some(batch.row_stamps),
+                                });
                             }
                             PendingJob::AginusSqlite { key, path, stamp } => {
-                                let recs = parsers::parse_aginus_sqlite(path).unwrap_or_default();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                let (since_ts, prev_rs) = db_since(key);
+                                let batch = parsers::parse_aginus_sqlite_incremental(
+                                    path, since_ts, prev_rs,
+                                )
+                                .unwrap_or_default();
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: batch.full_replace,
+                                    records: batch.records,
+                                    deleted_ids: batch.deleted_ids,
+                                    watermark: Some(batch.max_ts),
+                                    row_stamps: Some(batch.row_stamps),
+                                });
                             }
                             PendingJob::EntireRepo {
                                 key,
@@ -1006,7 +1150,15 @@ impl SessionStore {
                             } => {
                                 let recs =
                                     parsers::parse_entire_repo(repo, root).unwrap_or_default();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::ClaudeJsonl { key, path, stamp } => {
                                 let recs = parsers::parse_claude_jsonl(path, repos_ref)
@@ -1014,7 +1166,15 @@ impl SessionStore {
                                     .flatten()
                                     .into_iter()
                                     .collect();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::CodexJsonl {
                                 key,
@@ -1029,7 +1189,15 @@ impl SessionStore {
                                 .flatten()
                                 .into_iter()
                                 .collect();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::DroidJsonl { key, path, stamp } => {
                                 let recs = parsers::parse_droid_jsonl(path, repos_ref)
@@ -1037,7 +1205,15 @@ impl SessionStore {
                                     .flatten()
                                     .into_iter()
                                     .collect();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::OpenClawMd {
                                 key,
@@ -1050,7 +1226,15 @@ impl SessionStore {
                                     .flatten()
                                     .into_iter()
                                     .collect();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::OpenClawJsonl {
                                 key,
@@ -1069,7 +1253,15 @@ impl SessionStore {
                                 .flatten()
                                 .into_iter()
                                 .collect();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: true,
+                                    records: recs,
+                                    deleted_ids: Vec::new(),
+                                    watermark: None,
+                                    row_stamps: None,
+                                });
                             }
                             PendingJob::OpenClawSqlite {
                                 key,
@@ -1077,9 +1269,20 @@ impl SessionStore {
                                 path,
                                 stamp,
                             } => {
-                                let recs = parsers::parse_openclaw_sqlite(path, agent, repos_ref)
-                                    .unwrap_or_default();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                let (since_ts, prev_rs) = db_since(key);
+                                let batch = parsers::parse_openclaw_sqlite_incremental(
+                                    path, agent, repos_ref, since_ts, prev_rs,
+                                )
+                                .unwrap_or_default();
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: batch.full_replace,
+                                    records: batch.records,
+                                    deleted_ids: batch.deleted_ids,
+                                    watermark: Some(batch.max_ts),
+                                    row_stamps: Some(batch.row_stamps),
+                                });
                             }
                             PendingJob::HermesSqlite {
                                 key,
@@ -1087,13 +1290,24 @@ impl SessionStore {
                                 path,
                                 stamp,
                             } => {
-                                let recs = parsers::parse_hermes_sqlite(
+                                let (since_ts, prev_rs) = db_since(key);
+                                let batch = parsers::parse_hermes_sqlite_incremental(
                                     path,
                                     profile.as_deref(),
                                     repos_ref,
+                                    since_ts,
+                                    prev_rs,
                                 )
                                 .unwrap_or_default();
-                                local.push((key.clone(), stamp.clone(), recs));
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: batch.full_replace,
+                                    records: batch.records,
+                                    deleted_ids: batch.deleted_ids,
+                                    watermark: Some(batch.max_ts),
+                                    row_stamps: Some(batch.row_stamps),
+                                });
                             }
                         }
                     }
@@ -1103,37 +1317,118 @@ impl SessionStore {
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
 
+        // Write Tantivy changes under `self.writer_lock` WITHOUT holding `self.inner`, so
+        // concurrent `list_recent` / `search_rich` / `preflight` calls NEVER block on commits!
+        let mut sessions_indexed = 0usize;
+        struct MetaUpdate {
+            key: String,
+            stamp: String,
+            full_replace: bool,
+            added_ids: Vec<String>,
+            deleted_ids: Vec<String>,
+            watermark: Option<i64>,
+            row_stamps: Option<HashMap<String, String>>,
+        }
+        let mut meta_updates: Vec<MetaUpdate> = Vec::new();
+        {
+            let _wguard = self
+                .writer_lock
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session writer lock poisoned"))?;
+            let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 32_000_000)?;
+            for stale_key in &purge_keys {
+                writer.delete_term(Term::from_field_text(fields.source_key, stale_key));
+            }
+            for batch in parsed_batches {
+                for job in batch {
+                    if job.full_replace {
+                        writer.delete_term(Term::from_field_text(fields.source_key, &job.key));
+                    } else {
+                        for del_id in &job.deleted_ids {
+                            writer.delete_term(Term::from_field_text(fields.id, del_id));
+                        }
+                        for rec in &job.records {
+                            writer.delete_term(Term::from_field_text(fields.id, &rec.id));
+                        }
+                    }
+                    let mut added_ids = Vec::with_capacity(job.records.len());
+                    for rec in &job.records {
+                        writer.add_document(session_to_doc(rec, &job.key, fields))?;
+                        added_ids.push(rec.id.clone());
+                        sessions_indexed += 1;
+                    }
+                    meta_updates.push(MetaUpdate {
+                        key: job.key,
+                        stamp: job.stamp,
+                        full_replace: job.full_replace,
+                        added_ids,
+                        deleted_ids: job.deleted_ids,
+                        watermark: job.watermark,
+                        row_stamps: job.row_stamps,
+                    });
+                }
+            }
+            writer.commit()?;
+            writer.wait_merging_threads()?;
+        }
+
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
-        let fields = guard.fields;
-        let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 32_000_000)?;
+        guard.reader.reload()?;
         for stale_key in &purge_keys {
-            writer.delete_term(Term::from_field_text(fields.source_key, stale_key));
             guard.meta.fingerprints.remove(stale_key);
             guard.meta.source_counts.remove(stale_key);
+            guard.meta.db_watermarks.remove(stale_key);
+            guard.meta.db_record_ids.remove(stale_key);
+            guard.meta.db_row_stamps.remove(stale_key);
         }
-        let mut sessions_indexed = 0usize;
-
-        for batch in parsed_batches {
-            for (key, stamp, recs) in batch {
-                writer.delete_term(Term::from_field_text(fields.source_key, &key));
-                let count = recs.len();
-                for rec in recs {
-                    let agent_bucket = rec.agent.split('/').next().unwrap_or(&rec.agent).to_owned();
-                    writer.add_document(session_to_doc(&rec, &key, fields))?;
-                    sessions_indexed += 1;
-                    *guard.meta.by_agent.entry(agent_bucket).or_default() += 1;
+        for upd in meta_updates {
+            guard.meta.fingerprints.insert(upd.key.clone(), upd.stamp);
+            if let Some(wm) = upd.watermark {
+                let id_set: HashSet<String> = if upd.full_replace {
+                    upd.added_ids.into_iter().collect()
+                } else {
+                    let mut cur: HashSet<String> = guard
+                        .meta
+                        .db_record_ids
+                        .get(&upd.key)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    for del in upd.deleted_ids {
+                        cur.remove(&del);
+                    }
+                    for add in upd.added_ids {
+                        cur.insert(add);
+                    }
+                    cur
+                };
+                let count = id_set.len();
+                guard
+                    .meta
+                    .db_record_ids
+                    .insert(upd.key.clone(), id_set.into_iter().collect());
+                if let Some(rs) = upd.row_stamps {
+                    guard.meta.db_row_stamps.insert(upd.key.clone(), rs);
                 }
-                guard.meta.fingerprints.insert(key.clone(), stamp);
-                guard.meta.source_counts.insert(key, count);
+                if wm > 0 {
+                    let prev_wm = guard.meta.db_watermarks.get(&upd.key).copied().unwrap_or(0);
+                    guard
+                        .meta
+                        .db_watermarks
+                        .insert(upd.key.clone(), prev_wm.max(wm));
+                }
+                guard.meta.source_counts.insert(upd.key, count);
+            } else {
+                guard
+                    .meta
+                    .source_counts
+                    .insert(upd.key, upd.added_ids.len());
             }
         }
-
-        writer.commit()?;
-        writer.wait_merging_threads()?;
-        guard.reader.reload()?;
         recompute_agent_counts_from_sources(&mut guard.meta);
         guard.meta.last_indexed_at = chrono::Utc::now().timestamp();
         persist_meta(&self.dir, &guard.meta)?;
@@ -1363,7 +1658,8 @@ impl SessionStore {
         let total_idf: f64 = token_idfs.iter().sum::<f64>().max(1e-6);
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
-        let mut scored: Vec<(SessionHit, usize, f64, f64)> = Vec::new();
+        // (hit, matched_tokens, title_matched_tokens, idf_cov, raw_bm25)
+        let mut scored: Vec<(SessionHit, usize, usize, f64, f64)> = Vec::new();
         for (raw, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
@@ -1382,12 +1678,18 @@ impl SessionStore {
             {
                 continue;
             }
+            let title_folded = fold_text(&format!("{} {}", rec.title, rec.repo));
+            let title_words: Vec<&str> = title_folded
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
             let hay_folded = fold_text(&format!(
-                "{} {} {} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 rec.agent,
                 rec.repo,
                 rec.title,
                 rec.summary,
+                rec.transcript,
                 rec.checkpoint_id.as_deref().unwrap_or(""),
                 rec.files_touched.join(" ")
             ));
@@ -1396,6 +1698,7 @@ impl SessionStore {
                 .filter(|w| !w.is_empty())
                 .collect();
             let mut matched_tokens = 0usize;
+            let mut title_matched_tokens = 0usize;
             let mut matched_idf = 0.0f64;
             for (idx, tok) in tokens.iter().enumerate() {
                 let hit_tok = hay_words.iter().any(|w| {
@@ -1406,6 +1709,14 @@ impl SessionStore {
                 if hit_tok {
                     matched_tokens += 1;
                     matched_idf += token_idfs[idx];
+                    let in_title = title_words.iter().any(|w| {
+                        *w == tok.as_str()
+                            || (tok.len() >= 5 && w.starts_with(tok.as_str()))
+                            || (w.len() >= 5 && tok.starts_with(*w))
+                    });
+                    if in_title {
+                        title_matched_tokens += 1;
+                    }
                 }
             }
             let idf_cov = if tokens.is_empty() {
@@ -1461,6 +1772,7 @@ impl SessionStore {
                     score,
                 },
                 matched_tokens,
+                title_matched_tokens,
                 idf_cov,
                 raw as f64,
             ));
@@ -1471,27 +1783,47 @@ impl SessionStore {
                 b.0.score
                     .total_cmp(&a.0.score)
                     .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
                     .then_with(|| b.0.timestamp.cmp(&a.0.timestamp))
             });
         } else {
             scored.sort_by_key(|b| std::cmp::Reverse(b.0.timestamp));
         }
 
-        // Item 6 + Item 4: Score cutoff + IDF-coverage-aware `low_confidence` signaling so
-        // unrelated tail hits and single-common-word coincidences are clearly flagged.
+        // Item 6 + Item 4 (0.4.8): Score cutoff + IDF-coverage + #1-vs-#2 separation margin
+        // so clear separated hits (e.g. `0.40 vs 0.14` on a rare title anchor like "android")
+        // are accepted with `low_confidence=false`, while generic single-word overlaps
+        // (`"aprendizado de máquina"`, `0.44 vs 0.40`) remain `low_confidence=true`.
         let mut low_confidence = used_semantic_fallback;
         let mut notice = None;
         let filtered_hits: Vec<SessionHit> = if has_query && !scored.is_empty() {
             let top_score = scored[0].0.score;
             let top_matched = scored[0].1;
-            let top_idf_cov = scored[0].2;
+            let top_title_matched = scored[0].2;
+            let top_idf_cov = scored[0].3;
+            let top_raw = scored[0].4;
+            let second_score = scored.get(1).map(|x| x.0.score).unwrap_or(0.0);
+            let second_raw = scored.get(1).map(|x| x.4).unwrap_or(0.0);
             let multi_term = tokens.len() >= 2;
             let min_abs = 0.50;
             let min_rel = top_score * 0.65;
 
+            let strong_separation = !used_semantic_fallback
+                && top_matched >= 1
+                && (top_title_matched >= 1 || top_idf_cov >= 0.48)
+                && ((scored.len() == 1
+                    && (!multi_term || top_title_matched >= 1 || top_matched >= 2))
+                    || (scored.len() >= 2
+                        && top_score - second_score >= 0.16
+                        && top_score >= second_score * 1.65)
+                    || (second_raw > 0.0
+                        && top_raw >= second_raw * 1.85
+                        && top_title_matched >= 1
+                        && top_idf_cov >= 0.30));
+
             let strong: Vec<SessionHit> = scored
                 .iter()
-                .filter(|(hit, matched, idf_cov, _raw)| {
+                .filter(|(hit, matched, _tmatched, idf_cov, _raw)| {
                     if hit.score < min_abs || hit.score < min_rel {
                         return false;
                     }
@@ -1506,13 +1838,21 @@ impl SessionStore {
                     }
                     true
                 })
-                .map(|(h, _, _, _)| h.clone())
+                .map(|(h, _, _, _, _)| h.clone())
                 .collect();
 
-            if strong.is_empty()
-                || (multi_term && top_matched == 0 && !used_semantic_fallback)
-                || (multi_term && top_matched < 2 && top_idf_cov < 0.62)
-            {
+            if !strong.is_empty() && (!multi_term || top_matched >= 2 || top_idf_cov >= 0.62) {
+                strong
+            } else if strong_separation {
+                // Top-1 clearly dominates the runner-up on a specific title/rare-term anchor:
+                // return the dominant match(es) confidently without flagging low_confidence!
+                scored
+                    .into_iter()
+                    .filter(|(h, matched, _, _, _)| *matched >= 1 && h.score >= top_score * 0.65)
+                    .take(limit)
+                    .map(|(h, _, _, _, _)| h)
+                    .collect()
+            } else {
                 low_confidence = true;
                 notice = Some(
                     "baixa confiança: nenhuma correspondência forte; exibindo melhores candidatos"
@@ -1520,15 +1860,13 @@ impl SessionStore {
                 );
                 scored
                     .into_iter()
-                    .filter(|(_, matched, _, raw)| *matched > 0 || *raw >= 4.0)
+                    .filter(|(_, matched, _, _, raw)| *matched > 0 || *raw >= 4.0)
                     .take(3)
-                    .map(|(h, _, _, _)| h)
+                    .map(|(h, _, _, _, _)| h)
                     .collect()
-            } else {
-                strong
             }
         } else {
-            scored.into_iter().map(|(h, _, _, _)| h).collect()
+            scored.into_iter().map(|(h, _, _, _, _)| h).collect()
         };
 
         let mut deduped = if req.agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -3362,6 +3700,489 @@ mod tests {
         assert!(
             wa_search.is_empty(),
             "Item 8: legacy OpenClaw :whatsapp: must never appear in search"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_048_item6_strips_codex_ide_setup_user_action_and_original_request_titles() -> Result<()>
+    {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let codex_dir = fake_home.path().join(".codex/sessions/2026/12/25");
+        let claude_dir = fake_home.path().join(".claude/projects/-tmp-aginus");
+        fs::create_dir_all(&codex_dir)?;
+        fs::create_dir_all(&claude_dir)?;
+
+        // 1) Codex IDE setup wrapper -> must extract text after `## My request for Codex:`
+        fs::write(
+            codex_dir
+                .join("rollout-2026-12-25T10-00-00-11111111-1111-1111-1111-111111111111.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"11111111-1111-1111-1111-111111111111","cwd":"/tmp/RadioCafe"}}"#,
+                "\n",
+                r##"{"type":"event_msg","payload":{"type":"user_message","message":"# Context from my IDE setup:\n\n## Active file: src/page.tsx\n\n## Open tabs:\n- a.txt\n\n## My request for Codex:\nBuild a link validator button for the merge editor page"}}"##,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"I will add the validator button in merge-editor."}}"#,
+                "\n",
+            ),
+        )?;
+
+        // 2) Codex `<user_action><context>User initiated a review...` -> skip `<user_action>` and use actual user message
+        fs::write(
+            codex_dir
+                .join("rollout-2026-12-25T10-05-00-22222222-2222-2222-2222-222222222222.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"22222222-2222-2222-2222-222222222222","cwd":"/tmp/amigo-app"}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_action>\n  <context>User initiated a review task. Here's the full review output.</context>\n  <action>review</action>\n  <results>Swapped client IDs</results>\n</user_action>"}]}}"#,
+                "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Open a GitHub issue for the iOS Google sign-in regression"}]}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Opening the issue now."}}"#,
+                "\n",
+            ),
+        )?;
+
+        // 3) Claude `Original request\n...` wrapper with AGINUS complementary guidance footer
+        fs::write(
+            claude_dir.join("claude-orig-req-01.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-25T10:10:00Z","message":{"role":"user","content":"Original request\nEm um layout SwiftUI, qual container empilha as views na vertical?\n\nAGINUS · Complementary guidance\nKeep the user's own voice."}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-25T10:10:05Z","message":{"role":"assistant","content":[{"type":"text","text":"VStack"}]}}"#,
+                "\n",
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        let list = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        let title_of = |sid: &str| {
+            list.iter()
+                .find(|s| s.session_id == sid)
+                .map(|s| s.title.clone())
+                .unwrap_or_default()
+        };
+
+        let t1 = title_of("11111111-1111-1111-1111-111111111111");
+        assert!(
+            t1.starts_with("Build a link validator button")
+                && !t1.contains("Context from my IDE setup"),
+            "Item 6: IDE setup wrapper must be stripped, got {t1:?}"
+        );
+        let t2 = title_of("22222222-2222-2222-2222-222222222222");
+        assert!(
+            t2.starts_with("Open a GitHub issue") && !t2.contains("<user_action>"),
+            "Item 6: <user_action> review wrapper must be skipped, got {t2:?}"
+        );
+        let t3 = title_of("claude-orig-req-01");
+        assert!(
+            t3.starts_with("Em um layout SwiftUI")
+                && !t3.starts_with("Original request")
+                && !t3.contains("Complementary guidance"),
+            "Item 6: Original request wrapper + AGINUS guidance must be stripped, got {t3:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_048_item4_low_confidence_accepts_separated_and_transcript_hits_while_rejecting_generic_overlap(
+    ) -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let claude_dir = fake_home.path().join(".claude/projects/-tmp-aginus");
+        fs::create_dir_all(&claude_dir)?;
+
+        // Session 1: clear Android hit (matches rare term `android` in title, huge separation over rest)
+        fs::write(
+            claude_dir.join("sess-android.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:00Z","message":{"role":"user","content":"App Android e release R2"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T10:00:10Z","message":{"role":"assistant","content":[{"type":"text","text":"Configurei o build Kotlin Android e o upload para R2."}]}}"#,
+                "\n",
+            ),
+        )?;
+        // Session 2: clear native Mac interface hit (`nativa` in title, `mac` and `interface` in transcript)
+        fs::write(
+            claude_dir.join("sess-mac.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T11:00:00Z","message":{"role":"user","content":"UX nativa SwiftUI Apple"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T11:00:10Z","message":{"role":"assistant","content":[{"type":"text","text":"Implementei a interface do app de desktop para Mac usando SwiftUI."}]}}"#,
+                "\n",
+            ),
+        )?;
+        // Session 3: clear Rust rewrite hit (`Rust` in title, `rewrite` and `project` in transcript)
+        fs::write(
+            claude_dir.join("sess-rust.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/aginus","timestamp":"2026-12-24T12:00:00Z","message":{"role":"user","content":"Reengenharia completa em Rust"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T12:00:10Z","message":{"role":"assistant","content":[{"type":"text","text":"We will rewrite the entire project core in Rust for speed and low memory."}]}}"#,
+                "\n",
+            ),
+        )?;
+        // Background sessions containing the generic word `maquina` (for false-positive control)
+        for i in 0..8 {
+            fs::write(
+                claude_dir.join(format!("sess-maquina-{i}.jsonl")),
+                format!(
+                    "{{\"type\":\"user\",\"cwd\":\"/tmp/ops\",\"timestamp\":\"2026-12-20T10:0{i}:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Verificar espaço em disco e SSH nesta máquina {i}\"}}}}\n\
+                     {{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T10:0{i}:10Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"A máquina {i} tem disco livre suficiente.\"}}]}}}}\n"
+                ),
+            )?;
+        }
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        // 1) "aplicativo para celular android" -> sess-android #1 with low_confidence=false!
+        let r_android = store.search_rich(
+            &SessionSearchRequest {
+                query: "aplicativo para celular android".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_android.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-android")
+        );
+        assert!(
+            !r_android.low_confidence,
+            "Item 4: separated #1 Android match must NOT be flagged low_confidence, got {:?}",
+            r_android
+        );
+
+        // 2) "interface nativa do mac" -> sess-mac #1 with low_confidence=false!
+        let r_mac = store.search_rich(
+            &SessionSearchRequest {
+                query: "interface nativa do mac".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_mac.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-mac")
+        );
+        assert!(
+            !r_mac.low_confidence,
+            "Item 4: transcript + title match for native mac interface must NOT be low_confidence, got {:?}",
+            r_mac
+        );
+
+        // 3) "rewrite the project in rust" -> sess-rust #1 with low_confidence=false!
+        let r_rust = store.search_rich(
+            &SessionSearchRequest {
+                query: "rewrite the project in rust".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_rust.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-rust")
+        );
+        assert!(
+            !r_rust.low_confidence,
+            "Item 4: transcript + title match for Rust rewrite must NOT be low_confidence, got {:?}",
+            r_rust
+        );
+
+        // 4) Control: "aprendizado de máquina" must STILL be low_confidence=true!
+        let r_ml = store.search_rich(
+            &SessionSearchRequest {
+                query: "aprendizado de máquina".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            r_ml.low_confidence,
+            "Item 4 control: generic single-word overlap (`máquina`) must remain low_confidence=true, got {:?}",
+            r_ml
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_048_item1b_incremental_sqlite_rereads_only_modified_rows_and_preserves_old_sessions(
+    ) -> Result<()> {
+        let run_sql = |db: &Path, sql: &str| -> Result<()> {
+            let out = std::process::Command::new("sqlite3")
+                .arg(db)
+                .arg(sql)
+                .output()?;
+            assert!(
+                out.status.success(),
+                "sqlite3 failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let t3_dir = fake_home.path().join(".t3/userdata");
+        let oc_dir = fake_home.path().join(".openclaw/agents/dev/agent");
+        fs::create_dir_all(&t3_dir)?;
+        fs::create_dir_all(&oc_dir)?;
+
+        let t3_db = t3_dir.join("statev2.sqlite");
+        run_sql(
+            &t3_db,
+            r#"CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_root TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                archived_at TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                role TEXT,
+                search_text TEXT,
+                payload_json TEXT,
+                streaming INTEGER DEFAULT 0,
+                created_at TEXT
+            );
+            INSERT INTO projection_projects VALUES ('p1', 'alpha', '/tmp/alpha');
+            INSERT INTO orchestration_v2_projection_threads VALUES
+                ('th-old', 'p1', 'Old untouched thread', 'claudeAgent', NULL, '2026-12-20T10:00:00Z', '2026-12-20T10:05:00Z', NULL),
+                ('th-del', 'p1', 'Thread to delete', 'claudeAgent', NULL, '2026-12-20T11:00:00Z', '2026-12-20T11:05:00Z', NULL);
+            INSERT INTO orchestration_v2_projection_messages VALUES
+                ('m1', 'th-old', 'user', 'Keep original quantum scheduler design', NULL, 0, '2026-12-20T10:01:00Z'),
+                ('m1a', 'th-old', 'assistant', 'Keeping scheduler design intact.', NULL, 0, '2026-12-20T10:02:00Z'),
+                ('m2', 'th-del', 'user', 'Temporary scratchpad conversation', NULL, 0, '2026-12-20T11:01:00Z'),
+                ('m2a', 'th-del', 'assistant', 'Done.', NULL, 0, '2026-12-20T11:02:00Z');"#,
+        )?;
+
+        let oc_db = oc_dir.join("openclaw-agent.sqlite");
+        run_sql(
+            &oc_db,
+            r#"CREATE TABLE session_nodes (
+                current_session_id TEXT PRIMARY KEY,
+                session_key TEXT,
+                display_name TEXT,
+                updated_at INTEGER,
+                archived_at INTEGER
+            );
+            CREATE TABLE transcript_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                message_role TEXT,
+                event_json TEXT,
+                created_at INTEGER
+            );
+            INSERT INTO session_nodes VALUES
+                ('oc-old', 'agent:dev:main', 'Old OpenClaw session', 1766225100000, NULL);
+            INSERT INTO transcript_events (session_id, message_role, event_json, created_at) VALUES
+                ('oc-old', 'user', '{"role":"user","content":"Original preserved OpenClaw notes"}', 1766224805000),
+                ('oc-old', 'assistant', '{"role":"assistant","content":"Saved those notes."}', 1766224810000);"#,
+        )?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        let st1 = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        assert_eq!(st1.total_sessions, 3);
+
+        // Read persisted watermarks and exact per-row stamps for incremental delta test
+        let (t3_wm, t3_prev_rs, oc_wm, oc_prev_rs) = {
+            let g = store.inner.lock().unwrap();
+            let t3_k = format!("t3::{}", t3_db.display());
+            let oc_k = format!("openclaw::{}", oc_db.display());
+            (
+                *g.meta
+                    .db_watermarks
+                    .get(&t3_k)
+                    .expect("t3 watermark persisted"),
+                g.meta
+                    .db_row_stamps
+                    .get(&t3_k)
+                    .cloned()
+                    .expect("t3 row stamps persisted"),
+                *g.meta
+                    .db_watermarks
+                    .get(&oc_k)
+                    .expect("openclaw watermark persisted"),
+                g.meta
+                    .db_row_stamps
+                    .get(&oc_k)
+                    .cloned()
+                    .expect("openclaw row stamps persisted"),
+            )
+        };
+
+        std::thread::sleep(Duration::from_millis(20));
+        run_sql(
+            &t3_db,
+            r#"UPDATE orchestration_v2_projection_threads
+               SET deleted_at = '2026-12-25T09:00:00Z' WHERE thread_id = 'th-del';
+               INSERT INTO orchestration_v2_projection_threads VALUES
+                  ('th-new', 'p1', 'Brand new incremental thread', 'claudeAgent', NULL, '2026-12-25T09:05:00Z', '2026-12-25T09:06:00Z', NULL);
+               INSERT INTO orchestration_v2_projection_messages VALUES
+                  ('m3', 'th-new', 'user', 'Incremental row sync for T3 database', NULL, 0, '2026-12-25T09:05:30Z'),
+                  ('m3a', 'th-new', 'assistant', 'Synced incrementally.', NULL, 0, '2026-12-25T09:05:45Z');"#,
+        )?;
+        run_sql(
+            &oc_db,
+            r#"INSERT INTO session_nodes VALUES
+                  ('oc-new', 'agent:dev:sub', 'Fresh OpenClaw delta', 1766653600000, NULL);
+               INSERT INTO transcript_events (session_id, message_role, event_json, created_at) VALUES
+                  ('oc-new', 'user', '{"role":"user","content":"Only this new OpenClaw row should be read"}', 1766653550000),
+                  ('oc-new', 'assistant', '{"role":"assistant","content":"Confirmed incremental read."}', 1766653560000);"#,
+        )?;
+
+        // Verify incremental parsers ONLY return the changed row (`full_replace == false`)
+        let empty_repos = HashMap::new();
+        let t3_delta = parsers::parse_t3_sqlite_incremental(
+            &t3_db,
+            &empty_repos,
+            Some(t3_wm),
+            Some(&t3_prev_rs),
+        )?;
+        assert!(!t3_delta.full_replace, "T3 must use incremental delta mode");
+        assert_eq!(
+            t3_delta.records.len(),
+            1,
+            "T3 incremental parser must only re-read the 1 new thread, not th-old"
+        );
+        assert_eq!(t3_delta.records[0].session_id, "th-new");
+        assert!(
+            t3_delta.deleted_ids.iter().any(|id| id == "t3::th-del"),
+            "deleted T3 thread must appear in deleted_ids, got {:?}",
+            t3_delta.deleted_ids
+        );
+        assert!(
+            !t3_delta.deleted_ids.iter().any(|id| id == "t3::th-old"),
+            "untouched T3 thread must NOT be deleted"
+        );
+
+        let oc_delta = parsers::parse_openclaw_sqlite_incremental(
+            &oc_db,
+            "dev",
+            &empty_repos,
+            Some(oc_wm),
+            Some(&oc_prev_rs),
+        )?;
+        assert!(
+            !oc_delta.full_replace,
+            "OpenClaw must use incremental delta mode"
+        );
+        assert_eq!(
+            oc_delta.records.len(),
+            1,
+            "OpenClaw incremental parser must only re-read oc-new, not oc-old"
+        );
+        assert_eq!(oc_delta.records[0].session_id, "oc-new");
+        assert!(oc_delta.deleted_ids.is_empty());
+
+        // Run incremental index update through SessionStore: old untouched sessions preserved,
+        // new sessions indexed, deleted session pruned!
+        let st2 = store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+        assert_eq!(st2.total_sessions, 4);
+        let listed = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        let ids: HashSet<&str> = listed.iter().map(|s| s.session_id.as_str()).collect();
+        assert!(ids.contains("th-old"), "untouched T3 row must remain");
+        assert!(ids.contains("th-new"), "new T3 row must be indexed");
+        assert!(!ids.contains("th-del"), "deleted T3 row must be pruned");
+        assert!(ids.contains("oc-old"), "untouched OpenClaw row must remain");
+        assert!(ids.contains("oc-new"), "new OpenClaw row must be indexed");
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_048_item1a_background_refresh_returns_immediately_without_blocking() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let claude_dir = fake_home.path().join(".claude/projects/-tmp-bgtest");
+        fs::create_dir_all(&claude_dir)?;
+
+        fs::write(
+            claude_dir.join("initial-01.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/bgtest","timestamp":"2026-12-24T10:00:00Z","message":{"role":"user","content":"Initial indexed session"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-24T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Initial reply."}]}}"#,
+                "\n",
+            ),
+        )?;
+
+        let store = Arc::new(SessionStore::open_or_create(store_dir.path())?);
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        // Write a second session after initial index
+        fs::write(
+            claude_dir.join("later-02.jsonl"),
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/bgtest","timestamp":"2026-12-25T10:00:00Z","message":{"role":"user","content":"Background refreshed session zebra"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-25T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Zebra reply."}]}}"#,
+                "\n",
+            ),
+        )?;
+
+        // Trigger non-blocking background refresh with Duration::ZERO cooldown
+        let t0 = std::time::Instant::now();
+        let (_ts, started_bg) = store.trigger_background_refresh_in_home(
+            SessionDiscoverConfig::default(),
+            fake_home.path().to_path_buf(),
+            Duration::ZERO,
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(started_bg, "background refresh should be triggered");
+        assert!(
+            elapsed_ms < 50.0,
+            "Item 1a: trigger_background_refresh must return immediately (<50ms), took {elapsed_ms:.1}ms"
+        );
+
+        // Immediate read must succeed without blocking
+        let immediate = store.list_recent(&SessionListRequest {
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert!(!immediate.is_empty());
+
+        // Wait up to 3s for background worker to finish indexing `later-02`
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut found_new = false;
+        while std::time::Instant::now() < deadline {
+            if !store.is_refreshing() {
+                let after = store.list_recent(&SessionListRequest {
+                    limit: 10,
+                    ..Default::default()
+                })?;
+                if after.iter().any(|s| s.session_id == "later-02") {
+                    found_new = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            found_new,
+            "Item 1a: background refresh must eventually index new session `later-02`"
         );
         Ok(())
     }

@@ -52,12 +52,14 @@ def import_documents(vault: VaultConfig, config: DocumentImportConfig) -> Docume
             source_hash = sha256_file(source_path)
             output_relative = _output_relative(Path(relative_name))
             output_path = destination_root / output_relative
-            if previous_entry.get("sha256") == source_hash and output_path.exists():
+            options = config.conversion.fingerprint if source_path.suffix.lower() == ".pdf" else ""
+            same_options = previous_entry.get("options", "") == options
+            if previous_entry.get("sha256") == source_hash and same_options and output_path.exists():
                 current_entries[relative_name] = previous_entry
                 result.skipped += 1
                 continue
 
-            conversion = convert_document(source_path)
+            conversion = convert_document(source_path, config.conversion)
             title = markdown_title(source_path, conversion.markdown)
             source_label = source_path.resolve().as_uri()
             if source_path.suffix.lower() in {".md", ".markdown", ".mdx"}:
@@ -91,6 +93,7 @@ def import_documents(vault: VaultConfig, config: DocumentImportConfig) -> Docume
                 "size": size,
                 "output": output_relative.as_posix(),
                 "converter": conversion.converter,
+                "options": options,
             }
             if previous_entry:
                 result.updated += 1

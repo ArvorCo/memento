@@ -769,18 +769,249 @@ fn is_code_like_token(tok: &str) -> bool {
     ascii_letters >= 3 && ascii_upper == ascii_letters
 }
 
-#[cfg(feature = "onnx")]
-fn extract_preserved_identifiers(query: &str) -> Vec<String> {
+fn is_preserved_english_tech_term(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "gateway"
+            | "hook"
+            | "hooks"
+            | "log"
+            | "logs"
+            | "cache"
+            | "token"
+            | "tokens"
+            | "webhook"
+            | "webhooks"
+            | "timeout"
+            | "payload"
+            | "schema"
+            | "socket"
+            | "sockets"
+            | "proxy"
+            | "stream"
+            | "streams"
+            | "worker"
+            | "workers"
+            | "shard"
+            | "shards"
+            | "router"
+            | "plugin"
+            | "plugins"
+            | "prompt"
+            | "prompts"
+            | "snapshot"
+            | "bundle"
+            | "thread"
+            | "threads"
+            | "daemon"
+            | "endpoint"
+            | "endpoints"
+            | "callback"
+            | "callbacks"
+            | "vault"
+            | "query"
+            | "branch"
+            | "commit"
+            | "patch"
+            | "queue"
+            | "batch"
+            | "retry"
+            | "cursor"
+            | "offset"
+            | "layout"
+            | "canvas"
+            | "script"
+            | "scripts"
+            | "cron"
+            | "sync"
+            | "auth"
+            | "oauth"
+            | "playwright"
+            | "chromium"
+            | "sqlite"
+            | "postgres"
+            | "redis"
+            | "docker"
+            | "swift"
+            | "swiftui"
+            | "kotlin"
+            | "rust"
+            | "typescript"
+            | "javascript"
+            | "python"
+            | "macos"
+            | "linux"
+            | "windows"
+            | "ios"
+            | "android"
+            | "whatsapp"
+            | "telegram"
+            | "slack"
+            | "nostr"
+            | "github"
+            | "homebrew"
+            | "tantivy"
+            | "onnx"
+            | "metal"
+            | "markdown"
+            | "json"
+            | "yaml"
+            | "toml"
+            | "html"
+            | "http"
+            | "https"
+            | "grpc"
+            | "regex"
+            | "uuid"
+            | "base64"
+            | "sha256"
+            | "hmac"
+            | "keychain"
+            | "fallback"
+            | "runtime"
+            | "backend"
+            | "frontend"
+            | "handler"
+            | "middleware"
+            | "pipeline"
+            | "parser"
+            | "tokenizer"
+            | "embedder"
+            | "reranker"
+            | "scheduler"
+            | "orchestrator"
+    )
+}
+
+pub(crate) fn extract_preserved_identifiers(query: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for raw in query.split_whitespace() {
         let tok = raw.trim_matches(|c: char| {
             !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != ':' && c != '.'
         });
-        if tok.len() >= 3 && is_code_like_token(tok) {
-            out.push(tok.to_owned());
+        if tok.len() >= 3 && (is_code_like_token(tok) || is_preserved_english_tech_term(tok)) {
+            let key = tok.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(tok.to_owned());
+            }
         }
     }
     out
+}
+
+fn contains_term_or_singular(lower_text: &str, term: &str) -> bool {
+    let lt = term.to_ascii_lowercase();
+    if lower_text.contains(&lt) {
+        return true;
+    }
+    if lt.len() > 4 && lt.ends_with('s') {
+        let singular = &lt[..lt.len() - 1];
+        if lower_text.contains(singular) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fix MarianMT (`opus-mt-ROMANCE-en`) mistaking a sentence-initial Romance interrogative
+/// (`como ...` / `cómo ...` / `comme ...` / `come ...`) for the conjunction `as ...` / `like ...`.
+/// Runs in O(1) without a second ONNX decoder pass, preserving all other translated words.
+pub(crate) fn fix_leading_interrogative_as(orig: &str, translated: &str) -> String {
+    let orig_first = orig
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase();
+    if !matches!(orig_first.as_str(), "como" | "cómo" | "comme" | "come") {
+        return translated.to_owned();
+    }
+    let trimmed = translated.trim();
+    for prefix in ["as ", "As ", "like ", "Like "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return format!("how {rest}");
+        }
+    }
+    translated.to_owned()
+}
+
+pub(crate) fn collect_repeat_bans(generated: &[u32], pad_ban: i64) -> Vec<i64> {
+    let mut banned = Vec::with_capacity(6);
+    banned.push(pad_ban);
+    let len = generated.len();
+    if len >= 2 {
+        let prev1 = generated[len - 1];
+        let prev2 = generated[len - 2];
+        // Prevent 3 identical tokens in a row (`A A [A]`)
+        if prev1 == prev2 {
+            banned.push(prev1 as i64);
+        }
+        // Prevent immediate 2-token cycle (`A B A [B]`)
+        if len >= 3 && generated[len - 3] == prev1 {
+            banned.push(prev2 as i64);
+        }
+        // Standard HuggingFace no_repeat_ngram_size=3: ban any token that would repeat a 3-gram
+        for i in 0..len.saturating_sub(2) {
+            if generated[i] == prev2 && generated[i + 1] == prev1 {
+                let next = generated[i + 2] as i64;
+                if !banned.contains(&next) {
+                    banned.push(next);
+                }
+            }
+        }
+    }
+    banned
+}
+
+pub(crate) fn patch_marian_tokenizer_json(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut json = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+    let mut modified = false;
+
+    // 1. Optimum-exported MarianMT tokenizer.json sometimes writes
+    //    `"normalizer": {"type": "Precompiled", "precompiled_charsmap": null}`,
+    //    which `tokenizers 1.0` rejects. Replace null Precompiled normalizer with NFKC cleanly.
+    let needs_norm_fix = json
+        .get("normalizer")
+        .and_then(|n| n.as_object())
+        .is_some_and(|obj| {
+            obj.get("type").and_then(|t| t.as_str()) == Some("Precompiled")
+                && obj
+                    .get("precompiled_charsmap")
+                    .is_none_or(serde_json::Value::is_null)
+        });
+    if needs_norm_fix {
+        json["normalizer"] = serde_json::json!({"type": "NFKC"});
+        modified = true;
+    }
+
+    // 2. Xenova/opus-mt-ROMANCE-en tokenizer.json sets `model.unk_id = 2` (which is `","`!)
+    //    instead of `1` (`"<unk>"`), corrupting out-of-vocab characters into commas.
+    let unk_is_at_1 = json
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(1))
+        .and_then(|entry| entry.as_array())
+        .and_then(|pair| pair.first())
+        .and_then(|tok| tok.as_str())
+        == Some("<unk>");
+    let current_unk_id = json
+        .get("model")
+        .and_then(|m| m.get("unk_id"))
+        .and_then(|u| u.as_u64());
+    if unk_is_at_1 && current_unk_id != Some(1) {
+        if let Some(model_obj) = json.get_mut("model").and_then(|m| m.as_object_mut()) {
+            model_obj.insert("unk_id".to_owned(), serde_json::json!(1));
+            modified = true;
+        }
+    }
+
+    if modified {
+        serde_json::to_vec(&json).ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "onnx")]
@@ -971,14 +1202,14 @@ impl LoadedMarian {
         let mut first_outputs = self.decoder_first.run(first_inputs)?;
         let first_id_opt = if let Some(v) = first_outputs.get("logits") {
             let (s, d) = v.try_extract_tensor::<f32>()?;
-            argmax_last_logit(s, d, pad_ban)
+            argmax_last_logit(s, d, &[pad_ban])
         } else {
             let first = first_outputs
                 .iter()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("decoder_first returned no logits"))?;
             let (s, d) = first.1.try_extract_tensor::<f32>()?;
-            argmax_last_logit(s, d, pad_ban)
+            argmax_last_logit(s, d, &[pad_ban])
         };
         let Some(mut cur_token) = first_id_opt else {
             return Ok(String::new());
@@ -1066,16 +1297,17 @@ impl LoadedMarian {
                 }
                 self.decoder_past.run(past_inputs)?
             };
+            let banned = collect_repeat_bans(&generated, pad_ban);
             let next_id_opt: Option<i64> = if let Some(v) = dec_outputs.get("logits") {
                 let (logits_shape, logits_data) = v.try_extract_tensor::<f32>()?;
-                argmax_last_logit(logits_shape, logits_data, pad_ban)
+                argmax_last_logit(logits_shape, logits_data, &banned)
             } else {
                 let first = dec_outputs
                     .iter()
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("decoder_past returned no logits"))?;
                 let (logits_shape, logits_data) = first.1.try_extract_tensor::<f32>()?;
-                argmax_last_logit(logits_shape, logits_data, pad_ban)
+                argmax_last_logit(logits_shape, logits_data, &banned)
             };
             let Some(next_id) = next_id_opt else {
                 break;
@@ -1303,21 +1535,24 @@ impl QueryTranslator for OnnxMarianTranslator {
                 let loaded = LoadedMarian::load(&repo_id, &self.cache_dir)?;
                 models_guard.insert(repo_id.clone(), loaded);
             }
-            let mut translated = models_guard
+            let raw_translated = models_guard
                 .get_mut(&repo_id)
                 .expect("translator loaded")
                 .translate(normalized)?;
             drop(models_guard);
 
+            let mut translated = fix_leading_interrogative_as(normalized, &raw_translated);
+
             if translated.is_empty() || translated.eq_ignore_ascii_case(normalized) {
                 return Ok(None);
             }
 
-            // Preserve any exact code identifiers from the original query that MT altered.
+            // Preserve any exact code identifiers or unambiguous English tech terms
+            // from the original query that MT dropped or altered.
             let lower_out = translated.to_ascii_lowercase();
             let mut missing_idents = Vec::new();
             for ident in extract_preserved_identifiers(normalized) {
-                if !lower_out.contains(&ident.to_ascii_lowercase()) {
+                if !contains_term_or_singular(&lower_out, &ident) {
                     missing_idents.push(ident);
                 }
             }
@@ -1380,31 +1615,15 @@ pub fn default_translator(code_dir: &Path) -> Arc<dyn QueryTranslator> {
 #[cfg(feature = "onnx")]
 fn load_marian_tokenizer(tok_path: &Path) -> Result<Tokenizer> {
     let raw = fs::read(tok_path).with_context(|| format!("read {}", tok_path.display()))?;
-    // Optimum-exported MarianMT tokenizer.json sometimes writes
-    // `"normalizer": {"type": "Precompiled", "precompiled_charsmap": null}`, which
-    // `tokenizers 1.0` rejects. Replace null Precompiled normalizer with NFKC cleanly.
-    if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&raw) {
-        let needs_fix = json
-            .get("normalizer")
-            .and_then(|n| n.as_object())
-            .is_some_and(|obj| {
-                obj.get("type").and_then(|t| t.as_str()) == Some("Precompiled")
-                    && obj
-                        .get("precompiled_charsmap")
-                        .is_none_or(serde_json::Value::is_null)
-            });
-        if needs_fix {
-            json["normalizer"] = serde_json::json!({"type": "NFKC"});
-            let patched = serde_json::to_vec(&json)?;
-            return tokenizers::from_bytes(patched)
-                .map_err(|e| anyhow::anyhow!("load patched MarianMT tokenizer: {e}"));
-        }
+    if let Some(patched) = patch_marian_tokenizer_json(&raw) {
+        return tokenizers::from_bytes(patched)
+            .map_err(|e| anyhow::anyhow!("load patched MarianMT tokenizer: {e}"));
     }
     tokenizers::from_bytes(raw).map_err(|e| anyhow::anyhow!("load MarianMT tokenizer: {e}"))
 }
 
 #[cfg(feature = "onnx")]
-fn argmax_last_logit(logits_shape: &[i64], logits_data: &[f32], ban_id: i64) -> Option<i64> {
+fn argmax_last_logit(logits_shape: &[i64], logits_data: &[f32], banned: &[i64]) -> Option<i64> {
     let vocab_size = *logits_shape.last().unwrap_or(&0) as usize;
     if vocab_size == 0 || logits_data.len() < vocab_size {
         return None;
@@ -1413,7 +1632,7 @@ fn argmax_last_logit(logits_shape: &[i64], logits_data: &[f32], ban_id: i64) -> 
     let mut best_id = 0usize;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &val) in last_logits.iter().enumerate() {
-        if i as i64 == ban_id {
+        if banned.contains(&(i as i64)) {
             continue;
         }
         if val > best_val {
@@ -1514,16 +1733,80 @@ mod tests {
     }
 
     #[test]
+    fn tdd_048_item5_preserves_dropped_english_tech_terms_in_pt_queries() {
+        let preserved = extract_preserved_identifiers(
+            "como é montado o serviço do gateway de hooks nos logs do daemon",
+        );
+        for expected in ["gateway", "hooks", "logs", "daemon"] {
+            assert!(
+                preserved.iter().any(|p| p.eq_ignore_ascii_case(expected)),
+                "Item 5: expected technical English term {expected:?} to be preserved, got {preserved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_048_item5_fix_interrogative_as_unk_patch_and_repeat_bans() {
+        assert_eq!(
+            fix_leading_interrogative_as(
+                "como um agente ocupado é substituído",
+                "as an occupied agent is replaced"
+            ),
+            "how an occupied agent is replaced"
+        );
+        assert_eq!(
+            fix_leading_interrogative_as("como funciona o cache", "how the cache works"),
+            "how the cache works"
+        );
+        assert_eq!(
+            fix_leading_interrogative_as("apagar conta", "delete account"),
+            "delete account"
+        );
+
+        // Tokenizer JSON patch: fixes both Precompiled(null) normalizer AND unk_id=2 -> 1
+        let broken = br#"{
+            "normalizer": {"type": "Precompiled", "precompiled_charsmap": null},
+            "model": {"unk_id": 2, "vocab": [["</s>", 0.0], ["<unk>", 0.0], [",", -1.0]]}
+        }"#;
+        let patched = patch_marian_tokenizer_json(broken).expect("must patch broken tokenizer");
+        let parsed: serde_json::Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(parsed["normalizer"]["type"], "NFKC");
+        assert_eq!(parsed["model"]["unk_id"], 1);
+
+        // Repeat bans prevent 3-gram loops, 2-gram alternating loops, and 3x identical loops
+        let bans_3gram = collect_repeat_bans(&[10, 20, 30, 10, 20], 59513);
+        assert!(bans_3gram.contains(&30));
+        let bans_2gram = collect_repeat_bans(&[10, 20, 10], 59513);
+        assert!(bans_2gram.contains(&20));
+        let bans_same = collect_repeat_bans(&[10, 10], 59513);
+        assert!(bans_same.contains(&10));
+    }
+
+    #[test]
     #[ignore = "live local MarianMT translator quality + latency benchmark"]
     fn live_marian_translator_pt_to_en() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
         let tr = OnnxMarianTranslator::new(cache_dir);
         let queries = [
             "apagar conta",
-            "como são calculadas as posições das notas no grafo",
-            "quais agentes instalados o onboarding encontra neste computador",
-            "por quanto tempo uma resposta em cache vale antes de expirar",
-            "onde fica definido o máximo de notas desenhadas no grafo do vault",
+            "como o aplicativo impede que o agente vaze segredos",
+            "Como o aplicativo impede que o agente vaze segredos?",
+            "quando a conexão cai antes da resposta o que impede o mesmo pedido de rodar duas vezes",
+            "Quando a conexão cai antes da resposta, o que impede o mesmo pedido de rodar duas vezes?",
+            "qual código rejeita um convite de pareamento cujo endereço é público",
+            "Qual código rejeita um convite de pareamento cujo endereço é público?",
+            "como é montado o identificador do serviço LaunchAgent do gateway no macOS para um perfil específico",
+            "Como é montado o identificador do serviço LaunchAgent do gateway no macOS para um perfil específico?",
+            "como é instalado ou atualizado um pacote de hooks a partir de uma pasta local validando se o nome bate com o esperado",
+            "Como é instalado ou atualizado um pacote de hooks a partir de uma pasta local validando se o nome bate com o esperado?",
+            "como abrir o livro-razão recusando cópias antigas ou divergentes antes de migrar ou apagar",
+            "Como abrir o livro-razão recusando cópias antigas ou divergentes antes de migrar ou apagar?",
+            "como um espectro político é agrupado em bloco de direita, esquerda, centro ou indefinido",
+            "Como um espectro político é agrupado em bloco de direita, esquerda, centro ou indefinido?",
+            "como uma capa em HTML é aberta no Chromium via Playwright e salva como imagem PNG",
+            "Como uma capa em HTML é aberta no Chromium via Playwright e salva como imagem PNG?",
+            "como o numero de tokens economizados e decidido ao salvar uma resposta no cache",
+            "Como o número de tokens economizados é decidido ao salvar uma resposta no cache?",
         ];
         // Warmup
         let _ = tr.translate_to_english("olá mundo")?;
@@ -1531,7 +1814,7 @@ mod tests {
             let t0 = Instant::now();
             let en = tr.translate_to_english(q)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            eprintln!("TR ({:.1}ms): {q:?} -> {en:?}", ms);
+            eprintln!("TR ({:5.1}ms): {q:?}\n          -> {en:?}", ms);
             assert!(en.as_ref().is_some_and(|s| !s.is_empty()));
         }
         Ok(())

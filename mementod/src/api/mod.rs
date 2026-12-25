@@ -51,6 +51,7 @@ pub fn routes(state: Arc<MementoManager>) -> Router {
         .route("/code/search", post(ops::code_search_post))
         .route("/code/graph", post(ops::code_graph_post))
         .route("/code/repos", get(ops::code_repos_get))
+        .route("/code/backfill", post(ops::code_backfill_post))
         // Agent & Bot Session Traces (Hermes + profiles, T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw)
         .route("/sessions/index", post(ops::sessions_index_post))
         .route("/sessions/search", post(ops::sessions_search_post))

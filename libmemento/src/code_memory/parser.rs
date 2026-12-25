@@ -385,16 +385,34 @@ fn summarize_markdown_slice(slice: &[&str]) -> (String, Vec<String>) {
 
 fn is_test_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
+    let fname = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     lower.contains("/tests/")
         || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/e2e/")
+        || lower.starts_with("e2e/")
+        || lower.contains("/scripts/contracts/")
+        || lower.starts_with("scripts/contracts/")
         || lower.ends_with("_test.rs")
         || lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.py")
+        || lower.ends_with("_test.ts")
+        || lower.ends_with("_test.tsx")
+        || lower.ends_with("_test.js")
+        || lower.ends_with("_test.jsx")
         || lower.contains(".test.")
         || lower.contains(".spec.")
-        || Path::new(&lower)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("test_"))
+        || lower.contains("_probe.")
+        || lower.contains(".probe.")
+        || fname.starts_with("test_")
+        || fname.ends_with("probe.py")
+        || fname.ends_with("probe.ts")
+        || fname.ends_with("probe.js")
+        || fname.ends_with("probe.rs")
 }
 
 fn node_text<'a>(node: Node<'a>, bytes: &'a [u8]) -> &'a str {

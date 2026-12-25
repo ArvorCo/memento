@@ -1,7 +1,9 @@
 //! High-speed Lucene-class local document index powered by Tantivy (mmap + Block-Max WAND
 //! + Levenshtein FST fuzzy + columnar fast fields), integrated with Memento's eigenvectors.
 
+pub mod doc_extract;
 mod notes;
+mod passages;
 mod query;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,14 +28,17 @@ use tantivy::schema::{
 use tantivy::snippet::SnippetGenerator;
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{
-    AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
+    AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
     WhitespaceTokenizer,
 };
 use tantivy::{
     DocAddress, DocId, Index, IndexReader, Order, ReloadPolicy, Score, Searcher, SegmentReader,
 };
 
+use crate::lang_stem::DetectedLang;
+
 pub use notes::RefreshOptions;
+pub use passages::{TextHit, TextIndex, TextStats, MAX_TEXT_BYTES};
 
 const TOKENIZER_NAME: &str = "folded";
 const UNFOLDED_TOKENIZER_NAME: &str = "unfolded";
@@ -85,9 +90,44 @@ struct VaultFields {
     /// Language-detected Snowball-stemmed + CJK-bigram `copyField` queried at lower weight
     /// than primary exact/folded fields (`Option` for seamless backwards-compat on existing indexes).
     stemmed_copy: Option<Field>,
+    /// Present only when documents are passages of a larger, possibly multilingual, text file.
+    passage: Option<PassageFields>,
 }
 
-fn build_schema() -> (Schema, VaultFields) {
+#[derive(Clone, Copy)]
+struct PassageFields {
+    lang: Field,
+    line_start: Field,
+    line_end: Field,
+}
+
+/// Languages tried for every query word against passages, besides the one detected in the query.
+/// A short query says little about its own language, and the texts it looks for may use another.
+const PASSAGE_QUERY_LANGS: [(Language, f32); 6] = [
+    (Language::Portuguese, 2.0),
+    (Language::Spanish, 2.0),
+    (Language::English, 2.0),
+    (Language::French, 1.0),
+    (Language::Italian, 1.0),
+    (Language::German, 1.0),
+];
+
+/// Create an empty index in `dir`; `passages` adds the language and line range of each document.
+fn create_index(dir: &Path, passages: bool) -> Result<(Index, VaultFields)> {
+    let (schema, fields) = build_schema(passages);
+    let settings = IndexSettings {
+        docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+        ..IndexSettings::default()
+    };
+    let index = Index::builder()
+        .schema(schema)
+        .settings(settings)
+        .create_in_dir(dir)?;
+    register_tokenizers(&index);
+    Ok((index, fields))
+}
+
+fn build_schema(passages: bool) -> (Schema, VaultFields) {
     let mut builder = Schema::builder();
     let text_indexing = TextFieldIndexing::default()
         .set_tokenizer(TOKENIZER_NAME)
@@ -127,6 +167,11 @@ fn build_schema() -> (Schema, VaultFields) {
     let excerpt = builder.add_text_field("excerpt", STORED);
     let unfolded_copy = Some(builder.add_text_field("unfolded_copy", unfolded_only));
     let stemmed_copy = Some(builder.add_text_field("stemmed_copy", stem_only));
+    let passage = passages.then(|| PassageFields {
+        lang: builder.add_text_field("lang", STRING | STORED),
+        line_start: builder.add_i64_field("line_start", STORED),
+        line_end: builder.add_i64_field("line_end", STORED),
+    });
 
     let schema = builder.build();
     let fields = VaultFields {
@@ -152,6 +197,7 @@ fn build_schema() -> (Schema, VaultFields) {
         excerpt,
         unfolded_copy,
         stemmed_copy,
+        passage,
     };
     (schema, fields)
 }
@@ -185,6 +231,18 @@ fn fields_from_schema(schema: &Schema) -> Result<VaultFields> {
         excerpt: f("excerpt")?,
         unfolded_copy: schema.get_field("unfolded_copy").ok(),
         stemmed_copy: schema.get_field("stemmed_copy").ok(),
+        passage: match (
+            schema.get_field("lang"),
+            schema.get_field("line_start"),
+            schema.get_field("line_end"),
+        ) {
+            (Ok(lang), Ok(line_start), Ok(line_end)) => Some(PassageFields {
+                lang,
+                line_start,
+                line_end,
+            }),
+            _ => None,
+        },
     })
 }
 
@@ -234,6 +292,9 @@ pub struct Note {
     pub body_match: Option<String>,
     pub match_count: Option<usize>,
     pub score: Option<f64>,
+    /// Language and first and last line of a passage; empty and zero for whole notes.
+    lang: String,
+    lines: (usize, usize),
     doc_address: Option<DocAddress>,
     highlight_query: Option<Arc<dyn Query>>,
 }
@@ -486,16 +547,7 @@ impl VaultIndex {
                 let fields = fields_from_schema(&index.schema())?;
                 (index, fields, existing)
             } else {
-                let (schema, fields) = build_schema();
-                let settings = IndexSettings {
-                    docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
-                    ..IndexSettings::default()
-                };
-                let index = Index::builder()
-                    .schema(schema)
-                    .settings(settings)
-                    .create_in_dir(database)?;
-                register_tokenizers(&index);
+                let (index, fields) = create_index(database, false)?;
                 let fresh = VaultMeta {
                     root: root_text,
                     fingerprints: HashMap::new(),
@@ -1270,6 +1322,54 @@ impl VaultIndex {
         terms: &query::Terms,
         fuzzy: bool,
     ) -> Arc<dyn Query> {
+        Arc::new(BooleanQuery::new(
+            self.build_terms_clauses(searcher, terms, fuzzy),
+        ))
+    }
+
+    /// Like [`Self::build_terms_query`], but satisfied by `required` of the terms.
+    fn build_query_requiring(
+        &self,
+        searcher: &Searcher,
+        terms: &query::Terms,
+        fuzzy: bool,
+        required: usize,
+    ) -> Arc<dyn Query> {
+        let clauses = self.build_terms_clauses(searcher, terms, fuzzy);
+        let (needed, mut optional): (Vec<_>, Vec<_>) = clauses
+            .into_iter()
+            .partition(|(occur, _)| *occur == Occur::Must);
+        let required = required.min(needed.len());
+        let needed = needed.into_iter().map(|(_, clause)| clause).collect();
+        optional.push((
+            Occur::Must,
+            Box::new(BooleanQuery::union_with_minimum_required_clauses(
+                needed, required,
+            )),
+        ));
+        Arc::new(BooleanQuery::new(optional))
+    }
+
+    /// Snowball stemmers to try for a query word, with the boost of a match.
+    fn stem_languages(&self, detected: DetectedLang, boost: f32) -> Vec<(DetectedLang, f32)> {
+        let mut langs = vec![(detected, boost)];
+        if self.fields.passage.is_some() {
+            langs.extend(
+                PASSAGE_QUERY_LANGS
+                    .iter()
+                    .map(|&(lang, boost)| (DetectedLang::Snowball(lang), boost))
+                    .filter(|(lang, _)| *lang != detected),
+            );
+        }
+        langs
+    }
+
+    fn build_terms_clauses(
+        &self,
+        searcher: &Searcher,
+        terms: &query::Terms,
+        fuzzy: bool,
+    ) -> Vec<(Occur, Box<dyn Query>)> {
         let len = terms.0.len();
         let full_raw: String = terms
             .0
@@ -1376,21 +1476,39 @@ impl VaultIndex {
 
             // Tier ^2 (Snowball) or ^3 (CJK bigrams): `stemmed_copy`
             if let Some(stem_field) = self.fields.stemmed_copy {
-                let stems = crate::lang_stem::build_stemmed_copy_tokens(
-                    &item.raw,
-                    Some(detected_lang),
-                    false,
-                    8,
-                );
                 let stem_boost = if is_cjk { 3.0 } else { 2.0 };
-                for st in stems {
-                    term_or.push(Box::new(BoostQuery::new(
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(stem_field, &st),
-                            IndexRecordOption::WithFreqs,
-                        )),
-                        stem_boost,
-                    )));
+                let mut tried = HashSet::new();
+                for (lang, boost) in self.stem_languages(detected_lang, stem_boost) {
+                    let stems = crate::lang_stem::build_stemmed_copy_tokens(
+                        &item.raw,
+                        Some(lang),
+                        false,
+                        8,
+                    );
+                    for st in stems {
+                        if !tried.insert(st.clone()) {
+                            continue;
+                        }
+                        term_or.push(Box::new(BoostQuery::new(
+                            Box::new(TermQuery::new(
+                                Term::from_field_text(stem_field, &st),
+                                IndexRecordOption::WithFreqs,
+                            )),
+                            boost,
+                        )));
+                    }
+                }
+            }
+
+            // Plurals that Snowball stems apart ("prisão" and "prisões") still find each other.
+            if self.fields.passage.is_some() {
+                for variant in query::inflectional_variants(&item.raw) {
+                    if variant != item.folded {
+                        term_or.push(Box::new(BoostQuery::new(
+                            self.multi_field_exact_term(&variant),
+                            2.0,
+                        )));
+                    }
                 }
             }
 
@@ -1584,7 +1702,7 @@ impl VaultIndex {
             }
         }
 
-        Arc::new(BooleanQuery::new(clauses))
+        clauses
     }
 
     fn build_filter_clauses(
@@ -1951,6 +2069,15 @@ impl VaultIndex {
             body_match: None,
             match_count: None,
             score,
+            lang: self
+                .fields
+                .passage
+                .map(|passage| first_str(passage.lang))
+                .unwrap_or_default(),
+            lines: self.fields.passage.map_or((0, 0), |passage| {
+                let line = |field| usize::try_from(first_i64(field)).unwrap_or(0);
+                (line(passage.line_start), line(passage.line_end))
+            }),
             doc_address: Some(addr),
             highlight_query,
         })

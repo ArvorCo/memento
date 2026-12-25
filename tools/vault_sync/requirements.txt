@@ -2,3 +2,6 @@ pypdf>=6.0,<7
 python-docx>=1.2,<2
 python-pptx>=1.0,<2
 openpyxl>=3.1,<4
+pypdfium2>=5.0,<6
+pillow>=11,<13
+pyobjc-framework-vision>=11,<14; sys_platform == 'darwin'

@@ -16,6 +16,7 @@ Memento has two complementary ingestion layers:
 | Local Codex or Claude sessions | `memento sync codex` / `memento sync claude` | Native parser and replace-on-sync behavior |
 | PDF with a usable text layer | Direct sync or feeder | Direct is fast; feeder adds richer cleanup/provenance |
 | Image-only PDF or Office document | `memento-vault-sync import-documents` | Local converters and OCR fallback |
+| Designed PDF that quotes screenshots of posts and articles | Feeder with `pdf_visuals = true` | Layout reading, OCR of each picture, and source citations |
 | Chat exports, Apple Notes, iCloud, or database rows | Vault feeder | Source-specific normalization and manifests |
 | Several sources feeding one Obsidian brain | Vault feeder + `memento sync obsidian` | Inspectable output and shared link graph |
 
@@ -201,6 +202,7 @@ memento-vault-sync --config ~/.memento/config/vault_sync.toml \
 | CSV, TSV | Markdown table-oriented conversion |
 | JSON | Readable structured Markdown/code representation |
 | PDF | `pdftotext -layout` → pypdf layout → local OCR |
+| PDF with `pdf_visuals = true` | PDFium layout blocks + OCR of every embedded picture |
 | DOCX, ODT, RTF, PPTX, XLSX, HTML, EPUB, notebook, Org, RST, TeX | Pandoc |
 | Legacy DOC | LibreOffice or macOS `textutil`, then Pandoc |
 
@@ -229,6 +231,74 @@ line-break hyphenation. Multi-page output retains page markers. Complex tables,
 handwriting, mathematical layout, and poor scans still need human review.
 
 OCR remains local but is slower and depends on installed language data.
+
+### Reading the pictures in a PDF
+
+Magazines, reports, and newsletters often say half of what they say through
+screenshots. Text extraction drops them. Set `pdf_visuals = true` on a document
+source to read them as well:
+
+```toml
+[[document_import.sources]]
+name = "newsletters"
+enabled = true
+source = "~/Documents/Newsletters"
+destination = "documents/newsletters"
+manifest = "documents-newsletters.json"
+include_extensions = [".pdf"]
+pdf_visuals = true
+ocr_languages = ["pt-BR", "en-US"]
+```
+
+The document's own prose stays prose, in reading order across columns. Each
+picture becomes a quote with what could be established about it:
+
+| Field | How it is decided |
+| --- | --- |
+| Kind | X post, news article, video, Instagram, Facebook, TikTok, Telegram, official source, or plain image. What the picture shows outranks the link's domain, because a link to an article can cover a screenshot of a post |
+| Source | The hyperlink printed over the picture |
+| Author or outlet | Handle in the post URL; masthead recognized in the picture |
+| Date and time | X status ids encode the exact moment, unless the clock printed under the post shows that the link leads to another one; then the clock wins and `linked_post_at` keeps the other moment. Otherwise the printed dateline, read at least three times at different resolutions, with a vote on the digits |
+| Headline | The lines that match the words in the article URL, or else the largest type |
+
+Pages exported or scanned as a single bitmap have no text layer. They are read
+with OCR too: linked or framed pictures are separated first, and what remains is
+the page's own prose, column by column.
+
+Two safeguards protect citations:
+
+- **Sliced backgrounds.** Some exporters cut the page background into many pieces
+  that run under prose and screenshots. When the pieces cover the whole page they
+  are ignored, and pictures come from the links and the colored frames.
+- **Shifted links.** Layout tools sometimes attach a run of links to the
+  neighboring picture. A link moves only when it contradicts the picture under it
+  *and* matches a nearby one. Corrected links are labeled `realigned`, and the
+  address printed in the PDF is kept in `printed_url`.
+- **Date confidence.** `exact` comes from a post id. `confirmed` means two
+  readings, the URL, or the printed weekday agree and nothing contradicts them.
+  `disputed` means readings differ: the majority wins, close calls go to the date
+  that fits the printed update and the age of the PDF, and the rest are listed in
+  `date_alternatives`. A weekday that does not match its date discards that
+  reading. Check disputed dates and `single_reading` before quoting them. No
+  date later than the PDF itself is accepted. When the PDF links to many dated
+  posts and articles, its last link sets a closer limit, because a publication
+  that follows the news cannot quote what came after it. The short clock of the
+  phone app ("21:05 • 29 set. 26") also dates a post, but it overrides the link
+  only when neither the linked author nor that day appears in the picture.
+
+OCR uses Apple Vision on macOS and Tesseract elsewhere. Both run on the machine,
+and results are cached under `<state_dir>/ocr-cache`. Changing `pdf_visuals` or
+`ocr_languages` reconverts the affected PDFs on the next run.
+
+To work with the structure instead of Markdown, extract one file:
+
+```bash
+memento-vault-sync --json extract-pdf report.pdf \
+  --output report.json --images-dir report-images --ocr-cache ~/.cache/memento-ocr
+```
+
+The JSON has one entry per page, with ordered `heading`, `text`, and `figure`
+blocks. An `.md` output path writes the rendered Markdown instead.
 
 ### Provenance contract
 

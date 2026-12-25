@@ -62,6 +62,9 @@ preserve_raw = false
 delete_removed = true
 tags = ["documents", "imported"]
 max_file_bytes = 104857600
+# Read screenshots inside PDFs with local OCR and cite their sources.
+pdf_visuals = false
+ocr_languages = ["pt-BR", "en-US"]
 
 [[database_import.sources]]
 name = "example-sqlite"

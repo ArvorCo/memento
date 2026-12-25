@@ -128,7 +128,7 @@ pub enum ModelsSubcommand {
     },
 }
 
-pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
+pub async fn run_models(cmd: ModelsSubcommand) -> Result<()> {
     let data_dir = client::data_dir();
     let cache_dir = libmemento::code_memory::models::cache_dir_for_data_dir(&data_dir);
     match cmd {
@@ -308,6 +308,24 @@ pub fn run_models(cmd: ModelsSubcommand) -> Result<()> {
                 emit_plan,
                 render_event,
             )?;
+            // Item 2 (0.4.8): If mementod is already running, immediately kick off background
+            // dense-vector backfill for any repositories indexed before models were downloaded.
+            if !dry_run && client::endpoint_exists() {
+                if let Ok(Ok(raw)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    client::post("/code/backfill", "{}"),
+                )
+                .await
+                {
+                    if !as_json {
+                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                            if let Some(w) = val.get("warning").and_then(Value::as_str) {
+                                eprintln!("Aviso: {w}");
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -371,14 +389,15 @@ pub enum CodeSubcommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Search code symbols, signatures, line ranges, callers, and related tests
+    /// Search code symbols, signatures, line ranges, callers, related tests, and project text/document files
     Search {
         /// Symbol name, identifier, or natural-language query
         query: String,
         /// Filter by repository name
         #[arg(long)]
         repo: Option<String>,
-        /// Filter by kind (fn, method, struct, trait, enum, class, interface, test)
+        /// Filter by kind (fn, method, struct, trait, enum, class, interface, test), or `text` for
+        /// project text & document files (.txt, .md, .csv, .tsv, .json, .pdf, .docx, .pptx, .xlsx, ...) only
         #[arg(long)]
         kind: Option<String>,
         /// Include test functions in results
@@ -818,6 +837,48 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
     }
 }
 
+/// Suffix of the indexing report about plain-text files, or nothing when there are none.
+fn text_summary(val: &Value) -> String {
+    let count = |key: &str| val["texts"][key].as_u64().unwrap_or(0);
+    if count("files") + count("deleted") + count("too_large") == 0 {
+        return String::new();
+    }
+    let mut out = format!(
+        "; {} texts ({} updated, {} deleted)",
+        count("files"),
+        count("updated"),
+        count("deleted")
+    );
+    if count("too_large") > 0 {
+        let limit_mb = libmemento::vault_search::MAX_TEXT_BYTES / 1_000_000;
+        out.push_str(&format!(
+            ", {} above {limit_mb} MB skipped",
+            count("too_large")
+        ));
+    }
+    out
+}
+
+fn print_texts(texts: &[Value]) {
+    if texts.is_empty() {
+        return;
+    }
+    println!("Texts ({}):", texts.len());
+    for (idx, text) in texts.iter().enumerate() {
+        println!(
+            "  {}. [{}:{}] {}:L{}-L{} score={:.2}",
+            idx + 1,
+            text["repo"].as_str().unwrap_or(""),
+            text["lang"].as_str().unwrap_or(""),
+            text["file_path"].as_str().unwrap_or(""),
+            text["line_start"].as_u64().unwrap_or(0),
+            text["line_end"].as_u64().unwrap_or(0),
+            text["score"].as_f64().unwrap_or(0.0),
+        );
+        println!("     | {}", text["snippet"].as_str().unwrap_or(""));
+    }
+}
+
 pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
     match cmd {
         CodeSubcommand::Index {
@@ -856,7 +917,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     } else {
                         let val: Value = serde_json::from_str(&raw)?;
                         println!(
-                            "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                            "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols{}",
                             val["root"].as_str().unwrap_or(""),
                             val["repos_indexed"].as_u64().unwrap_or(0),
                             val["repos_scanned"].as_u64().unwrap_or(0),
@@ -865,6 +926,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                             val["files_unchanged"].as_u64().unwrap_or(0),
                             val["files_deleted"].as_u64().unwrap_or(0),
                             val["total_symbols"].as_u64().unwrap_or(0),
+                            text_summary(&val),
                         );
                     }
                 }
@@ -878,11 +940,12 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     } else {
                         let val: Value = serde_json::from_str(&raw)?;
                         println!(
-                            "Indexed repo `{}` ({}): {} files -> {} symbols",
+                            "Indexed repo `{}` ({}): {} files -> {} symbols{}",
                             val["repo"].as_str().unwrap_or(""),
                             val["root"].as_str().unwrap_or(""),
                             val["files_scanned"].as_u64().unwrap_or(0),
                             val["total_symbols"].as_u64().unwrap_or(0),
+                            text_summary(&val),
                         );
                     }
                 }
@@ -915,7 +978,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 }
                 let val: Value = serde_json::from_str(&raw)?;
                 println!(
-                    "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                    "Indexed workspace {}: {}/{} projects -> {} files ({} updated, {} unchanged, {} deleted) -> {} symbols{}",
                     val["root"].as_str().unwrap_or(""),
                     val["repos_indexed"].as_u64().unwrap_or(0),
                     val["repos_scanned"].as_u64().unwrap_or(0),
@@ -924,6 +987,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     val["files_unchanged"].as_u64().unwrap_or(0),
                     val["files_deleted"].as_u64().unwrap_or(0),
                     val["total_symbols"].as_u64().unwrap_or(0),
+                    text_summary(&val),
                 );
                 if let Some(repos) = val.get("repos").and_then(Value::as_array) {
                     for r in repos {
@@ -954,7 +1018,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             }
             let val: Value = serde_json::from_str(&raw)?;
             println!(
-                "Indexed repo `{}` ({}): scanned {} files ({} updated, {} unchanged, {} deleted) -> {} symbols",
+                "Indexed repo `{}` ({}): scanned {} files ({} updated, {} unchanged, {} deleted) -> {} symbols{}",
                 val["repo"].as_str().unwrap_or(""),
                 val["root"].as_str().unwrap_or(""),
                 val["files_scanned"].as_u64().unwrap_or(0),
@@ -962,6 +1026,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 val["files_unchanged"].as_u64().unwrap_or(0),
                 val["files_deleted"].as_u64().unwrap_or(0),
                 val["total_symbols"].as_u64().unwrap_or(0),
+                text_summary(&val),
             );
             Ok(())
         }
@@ -1008,12 +1073,20 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 }
             }
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            let texts = val["texts"].as_array().cloned().unwrap_or_default();
+            // Texts come first when the code did not answer the query well.
+            let texts_first = hits.is_empty() || val["low_confidence"].as_bool().unwrap_or(false);
+            if texts_first {
+                print_texts(&texts);
+            }
             if hits.is_empty() {
-                let notice = val
-                    .get("notice")
-                    .and_then(Value::as_str)
-                    .unwrap_or("nada confiável encontrado");
-                println!("{notice} ({took:.2} ms)");
+                if texts.is_empty() {
+                    let notice = val
+                        .get("notice")
+                        .and_then(Value::as_str)
+                        .unwrap_or("nada confiável encontrado");
+                    println!("{notice} ({took:.2} ms)");
+                }
                 return Ok(());
             }
             println!("Code Symbols ({}, {:.2} ms):", hits.len(), took);
@@ -1095,6 +1168,9 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 if !file_others.is_empty() {
                     println!("     other candidates: {}", file_others.join(", "));
                 }
+            }
+            if !texts_first {
+                print_texts(&texts);
             }
             Ok(())
         }
@@ -1263,6 +1339,11 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
+            if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    eprintln!("Aviso: {w}");
+                }
+            }
             if let Some(notice) = val["notice"].as_str() {
                 println!("> Aviso: {notice}");
             }
@@ -1327,6 +1408,11 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             }
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
+            if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    eprintln!("Aviso: {w}");
+                }
+            }
             let sessions = val["sessions"].as_array().cloned().unwrap_or_default();
             println!("Recent Sessions ({}, {:.2} ms):", sessions.len(), took);
             for (idx, s) in sessions.iter().enumerate() {

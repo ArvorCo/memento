@@ -375,7 +375,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Models { command } => commands::ops::run_models(command),
+        Commands::Models { command } => commands::ops::run_models(command).await,
         Commands::Capabilities { json } => {
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -451,7 +451,9 @@ async fn main() -> Result<()> {
                     "obsidianFrontmatterTitleAndMultilineTags": true,
                     "markdownRelativeLinks": true,
                     "consentModelDownloads": true,
-                    "bm25OnlyNoDownloadMode": true
+                    "bm25OnlyNoDownloadMode": true,
+                    "autoVectorBackfill": true,
+                    "nonBlockingSessionRefresh": true
                 }
             });
             if json {

@@ -202,6 +202,7 @@ decision superseding.
 - `memento ops list [--kind ...] [--repo ...] [--query "..."] [--limit 20] [--json]`
 - `memento code index <path> [--repo NAME] [--json]`
 - `memento code search "<query>" [--repo NAME] [--kind ...] [--limit 10] [--json]`
+  (`--kind text` searches the `.txt` files of the projects; without `--kind` they are listed in `texts`)
 - `memento code graph <symbol> [--repo NAME] [--json]`
 
 ### 7.3 `memento-mcp` Tools

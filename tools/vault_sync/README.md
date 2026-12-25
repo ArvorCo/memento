@@ -8,6 +8,7 @@ It provides:
 - content-hash incremental Markdown tree sync
 - document discovery and conversion with provenance
 - layered PDF extraction and local OCR fallback
+- layout-aware reading of screenshots inside PDFs, with source, date, and time
 - read-only database query imports
 - Codex, Claude, Droid, and ChatGPT session importers
 - iCloud, Apple Notes, and WhatsApp connectors

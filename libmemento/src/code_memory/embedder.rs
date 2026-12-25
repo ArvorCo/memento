@@ -526,11 +526,39 @@ impl SemanticEmbedder for FastEmbedBackend {
     }
 
     fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
-        // Length-sorted micro-batches (8 padded passages ~= 40-80 ms on Metal GPU) releasing the
-        // model lock and yielding to waiting live queries between EVERY batch so searches across
-        // already-indexed repos stay well under 500 ms during initial repo indexing & refreshes!
+        // Length-sorted, padded-char-budgeted micro-batches (~40-100 ms each on Metal GPU)
+        // releasing the model lock and yielding to waiting live queries between EVERY batch
+        // so both `code search` and `preflight` stay well under 500 ms during initial indexing!
         self.embed_passages_batched(passages, 8, 4, true)
     }
+}
+
+/// Partition an ascending-sorted sequence of passage byte lengths into micro-batches where
+/// `batch.len() <= max_items` and `batch.len() * max_len_in_batch <= max_padded_chars`
+/// (always advancing by at least 1 item so huge single passages still progress).
+/// Keeps worst-case padded GPU forward time strictly bounded for fast live-query preemption.
+pub(crate) fn plan_micro_batches(
+    sorted_lens: &[usize],
+    max_items: usize,
+    max_padded_chars: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let cap = max_items.max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < sorted_lens.len() {
+        let mut end = start + 1;
+        while end < sorted_lens.len() && (end - start) < cap {
+            let next_count = end - start + 1;
+            let padded_cost = next_count.saturating_mul(sorted_lens[end]);
+            if max_padded_chars > 0 && padded_cost > max_padded_chars {
+                break;
+            }
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
 }
 
 impl FastEmbedBackend {
@@ -557,9 +585,20 @@ impl FastEmbedBackend {
             ConfiguredModel::Qwen3Embedding06B => qwen_batch.max(1),
             _ => onnx_batch.max(1),
         };
+        let max_padded_chars = if yield_to_queries {
+            match self.configured {
+                ConfiguredModel::Qwen3Embedding06B => 1_550,
+                _ => 1_200,
+            }
+        } else {
+            0
+        };
+        let sorted_lens: Vec<usize> = order.iter().map(|&i| inputs[i].len()).collect();
+        let batch_ranges = plan_micro_batches(&sorted_lens, batch_size, max_padded_chars);
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
 
-        for chunk in order.chunks(batch_size) {
+        for range in batch_ranges {
+            let chunk = &order[range];
             if yield_to_queries {
                 // Background refresh always yields to live queries BEFORE grabbing the model lock!
                 self.priority_gate.wait_if_query_waiting();
@@ -573,12 +612,10 @@ impl FastEmbedBackend {
                 let model = self.ensure_loaded(&mut guard)?;
                 match model {
                     #[cfg(feature = "onnx")]
-                    LoadedEmbedder::Onnx(m) => m.embed(batch, Some(batch_size))?,
+                    LoadedEmbedder::Onnx(m) => m.embed(batch, Some(chunk.len()))?,
                     LoadedEmbedder::Qwen3(m) => {
-                        // Passages are already sorted by byte length so adjacent items have nearly
-                        // identical token counts; `embed_padded` runs the entire micro-batch in ONE
-                        // GPU forward instead of splitting unique lengths into batch=1 launches
-                        // (5-10x faster indexing, ~40-80ms per micro-batch for fast query preemption).
+                        // Passages are already sorted by byte length and bounded by padded char
+                        // budget so every micro-batch runs in one short GPU forward (~40-100ms).
                         if batch.len() > 1 {
                             m.embed_padded(&batch)
                                 .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?
@@ -1223,5 +1260,47 @@ mod bench_tests {
         }
 
         bg.join().unwrap();
+    }
+
+    #[test]
+    fn tdd_048_item3_background_micro_batches_bound_padded_token_budget() {
+        // Mix of 12 short passages (140 chars), 8 medium (380 chars), 6 long (760 chars), 1 huge (960 chars)
+        let mut lens = Vec::new();
+        lens.extend(std::iter::repeat_n(140usize, 12));
+        lens.extend(std::iter::repeat_n(380usize, 8));
+        lens.extend(std::iter::repeat_n(760usize, 6));
+        lens.push(960usize);
+
+        let ranges = plan_micro_batches(&lens, 8, 1_550);
+        // Every index covered exactly once in order
+        let mut cursor = 0usize;
+        for r in &ranges {
+            assert_eq!(r.start, cursor);
+            assert!(!r.is_empty());
+            assert!(r.len() <= 8);
+            if r.len() > 1 {
+                let padded_cost = r.len() * lens[r.end - 1];
+                assert!(
+                    padded_cost <= 1_550,
+                    "batch {:?} exceeded padded budget: {} > 1550",
+                    r,
+                    padded_cost
+                );
+            }
+            cursor = r.end;
+        }
+        assert_eq!(cursor, lens.len());
+        // First short batch still packs 8 items efficiently
+        assert_eq!(ranges[0].len(), 8);
+        // 760-char passages run at most 2 per batch (not 8 = 6,080 chars!)
+        for r in &ranges {
+            if lens[r.end - 1] >= 760 {
+                assert!(
+                    r.len() <= 2,
+                    "long 760+ char passages must run <=2 per micro-batch for <500ms preflight preemption, got {}",
+                    r.len()
+                );
+            }
+        }
     }
 }

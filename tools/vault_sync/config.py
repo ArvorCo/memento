@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import fnmatch
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from tools.vault_sync.document_converter import ConversionOptions
+from tools.vault_sync.ocr import DEFAULT_OCR_LANGUAGES
 
 try:
     import tomllib
@@ -89,6 +92,7 @@ class DocumentImportConfig:
     delete_removed: bool
     tags: list[str]
     max_file_bytes: int
+    conversion: ConversionOptions = field(default_factory=ConversionOptions)
 
 
 @dataclass
@@ -192,9 +196,7 @@ def load_config(config_path: str | Path | None = None) -> SyncConfig:
                 name=entry["name"],
                 source=expand_path(entry["source"]),
                 destination=_vault_relative(entry["destination"], "markdown destination"),
-                include_extensions=[
-                    _normalize_extension(value) for value in entry.get("include_extensions", [".md"])
-                ],
+                include_extensions=[_normalize_extension(value) for value in entry.get("include_extensions", [".md"])],
                 exclude_dirs=set(entry.get("exclude_dirs", [])),
                 protected_globs=list(entry.get("protected_globs", [])),
                 manifest=_manifest_path(state_dir, entry.get("manifest", f"markdown-{entry['name']}.json")),
@@ -280,6 +282,11 @@ def load_config(config_path: str | Path | None = None) -> SyncConfig:
                 delete_removed=bool(entry.get("delete_removed", True)),
                 tags=list(entry.get("tags", ["documents", "imported"])),
                 max_file_bytes=int(entry.get("max_file_bytes", 100 * 1024 * 1024)),
+                conversion=ConversionOptions(
+                    pdf_visuals=bool(entry.get("pdf_visuals", False)),
+                    ocr_languages=tuple(str(value) for value in entry.get("ocr_languages", DEFAULT_OCR_LANGUAGES)),
+                    ocr_cache_dir=state_dir / "ocr-cache",
+                ),
             )
         )
 
@@ -300,9 +307,7 @@ def load_config(config_path: str | Path | None = None) -> SyncConfig:
                 title_column=(str(entry["title_column"]) if entry.get("title_column") else None),
                 content_columns=[str(value) for value in entry.get("content_columns", [])],
                 metadata_columns=[str(value) for value in entry.get("metadata_columns", [])],
-                updated_at_column=(
-                    str(entry["updated_at_column"]) if entry.get("updated_at_column") else None
-                ),
+                updated_at_column=(str(entry["updated_at_column"]) if entry.get("updated_at_column") else None),
                 tags=list(entry.get("tags", ["database", "imported"])),
                 delete_removed=bool(entry.get("delete_removed", True)),
             )
@@ -338,9 +343,7 @@ def load_config(config_path: str | Path | None = None) -> SyncConfig:
 
     apple_notes_data = data.get("apple_notes")
     apple_notes = None
-    if apple_notes_data and (
-        bool(apple_notes_data.get("enabled", False)) or "destination" in apple_notes_data
-    ):
+    if apple_notes_data and (bool(apple_notes_data.get("enabled", False)) or "destination" in apple_notes_data):
         apple_notes = AppleNotesConfig(
             enabled=bool(apple_notes_data.get("enabled", False)),
             destination=_vault_relative(apple_notes_data["destination"], "Apple Notes destination"),

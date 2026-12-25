@@ -391,8 +391,14 @@ memento preflight "fix hybrid ranking" --repo memento --budget 1500
 # Index a local repository (Rust, TypeScript/TSX, JavaScript, Python) via Tree-sitter AST
 memento code index /path/to/repo --repo myrepo
 
+# Index every project under a workspace root; later runs only read what changed
+memento code index ~/work --workspace
+
 # Search symbols by identifier, signature, or natural language (returns exact Lstart-Lend + callers + tests)
 memento code search "search_hybrid_question" --repo myrepo --limit 5
+
+# Search only the plain-text files (.txt) of the projects, in any language
+memento code search "sequía y cosecha de café" --repo myrepo --kind text
 
 # Inspect definitions, callers, callees, and related tests in < 1 ms
 memento code graph "search_hybrid_question" --repo myrepo
@@ -412,6 +418,17 @@ memento ops list --repo myrepo
 memento ops search "tantivy" --repo myrepo
 memento ops stats
 ```
+
+Plain-text files (`.txt`) are indexed as prose, not as code. A search without
+`--kind` lists up to three matching texts below the symbols, or above them when no
+symbol answers the query well; `--kind text` searches the texts alone. Files are
+split into passages of whole lines, and each passage is stemmed in the language
+detected in it, so one file may mix languages. A query is tried in its own language
+and in Portuguese, Spanish, English, French, Italian, and German; accents and
+inflection do not matter. Text files above 2 MB, usually datasets and logs, are
+counted in the report but not indexed, credential-like values are masked, and
+binary files and files with private names are skipped. Texts are brought up to date
+by `memento code index`, so schedule it for projects that receive new files.
 
 # Agent & bot session traces (read-only direct indexing — never copies transcripts into your vault)
 memento sessions index

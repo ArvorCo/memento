@@ -240,6 +240,19 @@ fn detect_short_accented_hint(text: &str) -> Option<Language> {
     None
 }
 
+/// Language of most of a passage. A few foreign characters, such as a quoted name in Chinese, do
+/// not turn a Portuguese text into a CJK one.
+pub fn detect_dominant_language(text: &str) -> DetectedLang {
+    let cjk = text.chars().filter(|&ch| is_cjk_char(ch)).count();
+    if cjk == 0 {
+        return detect_language(text);
+    }
+    if cjk * 4 >= text.chars().filter(|ch| ch.is_alphabetic()).count() {
+        return DetectedLang::Cjk;
+    }
+    detect_language(&text.replace(is_cjk_char, " "))
+}
+
 pub fn contains_cjk(text: &str) -> bool {
     text.chars().any(is_cjk_char)
 }
