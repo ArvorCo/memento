@@ -54,7 +54,12 @@ impl ToolCache {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(CACHE_FILENAME);
         let disk = if path.is_file() {
-            serde_json::from_slice(&fs::read(&path)?).unwrap_or_default()
+            let mut stored: CacheDiskState =
+                serde_json::from_slice(&fs::read(&path)?).unwrap_or_default();
+            for entry in stored.entries.values_mut() {
+                entry.summary = redact_secrets(&entry.summary).0;
+            }
+            stored
         } else {
             CacheDiskState::default()
         };

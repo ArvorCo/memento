@@ -130,7 +130,7 @@ pub(super) fn bundle_content(
         .map(|idx| chunks[*idx].resolve_content(documents).to_string())
         .collect::<Vec<_>>()
         .join("\n\n");
-    clean_retrieval_text(&content)
+    redact_secrets(&clean_retrieval_text(&content)).0
 }
 
 fn clean_retrieval_text(content: &str) -> String {

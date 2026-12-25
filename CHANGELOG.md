@@ -5,6 +5,25 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-25
+
+### Security
+
+- credentials in notes no longer reach a search: they are masked before a note enters the
+  index, and in the answers and documents that the daemon returns. The next
+  `memento search index` reads every note again and replaces the index at once; the notes
+  themselves are not changed
+- passwords are also masked in Markdown tables and in sentences ("the password is ...",
+  "a senha do wifi é ..."). The document index of the projects is built again on the next
+  `memento code index`
+- commands, fixes, and cached tool output stored under older rules are masked when loaded
+
+### Fixed
+
+- a vault index made by an older version kept its old layout forever, without the fields that
+  match inflected words and accents. It is now made anew in the current layout, while
+  searches keep using the old one
+
 ## [0.4.9] - 2026-12-25
 
 ### Security

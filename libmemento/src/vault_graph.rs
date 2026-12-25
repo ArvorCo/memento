@@ -159,13 +159,13 @@ fn scrub_text(input: &str) -> String {
     #[cfg(feature = "vault-search")]
     {
         // Fast byte prefilter: every pattern in `redact_secrets` is >= 10 bytes and contains
-        // at least one of `-`, `_`, `:`, `=`, `@`, ` `, or uppercase `A` (`AKIA`/`AIza`),
+        // at least one of `-`, `_`, `:`, `=`, `@`, ` `, `|`, or uppercase `A` (`AKIA`/`AIza`),
         // `G` (`SG.`), or `J` (`eyJ`).
         if input.len() < 10
             || !input.bytes().any(|b| {
                 matches!(
                     b,
-                    b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'A' | b'G' | b'J'
+                    b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'|' | b'A' | b'G' | b'J'
                 )
             })
         {
@@ -555,7 +555,7 @@ pub fn search_vault_root(
         let coverage = matched_terms as f64 / q_terms.len() as f64;
         let total = raw_score * (0.6 + 0.4 * coverage);
         let norm_score = (total / (total + 6.0)).clamp(0.01, 1.0);
-        let snippet = scrub_text(&extract_best_snippet(&raw_text, &q_terms));
+        let snippet = extract_best_snippet(&scrub_text(&raw_text), &q_terms);
         scored.push((
             total,
             VaultSearchHit {
