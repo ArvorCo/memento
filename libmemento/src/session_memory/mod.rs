@@ -18,6 +18,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use tantivy::collector::TopDocs;
 use tantivy::index::IndexSettings;
+use tantivy::postings::Postings;
 use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, FuzzyTermQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TantivyDocument, Term, TextFieldIndexing, TextOptions, Value,
@@ -27,7 +28,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
 };
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
+use tantivy::{DocSet, Index, IndexReader, IndexWriter, ReloadPolicy};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 pub use parsers::{SessionDiscoverConfig, SessionRecord};
@@ -1658,8 +1659,8 @@ impl SessionStore {
         let total_idf: f64 = token_idfs.iter().sum::<f64>().max(1e-6);
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
-        // (hit, matched_tokens, title_matched_tokens, idf_cov, raw_bm25)
-        let mut scored: Vec<(SessionHit, usize, usize, f64, f64)> = Vec::new();
+        // (hit, matched_tokens, title_matched_tokens, idf_cov, raw_bm25, header_matched_tokens)
+        let mut scored: Vec<(SessionHit, usize, usize, f64, f64, usize)> = Vec::new();
         for (raw, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
@@ -1697,17 +1698,22 @@ impl SessionStore {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .collect();
-            let mut matched_tokens = 0usize;
+            let body_inv = searcher
+                .segment_reader(addr.segment_ord)
+                .inverted_index(fields.body_text)
+                .ok();
+            let mut header_matched_tokens = 0usize;
+            let mut body_only_matched_tokens = 0usize;
             let mut title_matched_tokens = 0usize;
             let mut matched_idf = 0.0f64;
             for (idx, tok) in tokens.iter().enumerate() {
-                let hit_tok = hay_words.iter().any(|w| {
+                let in_header = hay_words.iter().any(|w| {
                     *w == tok.as_str()
                         || (tok.len() >= 5 && w.starts_with(tok.as_str()))
                         || (w.len() >= 5 && tok.starts_with(*w))
                 });
-                if hit_tok {
-                    matched_tokens += 1;
+                if in_header {
+                    header_matched_tokens += 1;
                     matched_idf += token_idfs[idx];
                     let in_title = title_words.iter().any(|w| {
                         *w == tok.as_str()
@@ -1717,8 +1723,27 @@ impl SessionStore {
                     if in_title {
                         title_matched_tokens += 1;
                     }
+                } else if let Some(ref inv) = body_inv {
+                    let term = Term::from_field_text(fields.body_text, tok);
+                    if let Ok(Some(mut postings)) =
+                        inv.read_postings(&term, IndexRecordOption::WithFreqs)
+                    {
+                        let first = postings.doc();
+                        if first == addr.doc_id
+                            || (first < addr.doc_id && postings.seek(addr.doc_id) == addr.doc_id)
+                        {
+                            body_only_matched_tokens += 1;
+                            // Deep transcript-only mentions get discounted IDF credit compared to
+                            // title/summary matches so incidental words in 250 KB conversations
+                            // cannot outrank title anchors or clear low_confidence on unrelated queries.
+                            let tf = postings.term_freq();
+                            let weight = if tf >= 3 { 0.65 } else { 0.40 };
+                            matched_idf += token_idfs[idx] * weight;
+                        }
+                    }
                 }
             }
+            let matched_tokens = header_matched_tokens + body_only_matched_tokens;
             let idf_cov = if tokens.is_empty() {
                 1.0
             } else {
@@ -1736,16 +1761,24 @@ impl SessionStore {
             } else {
                 0.0
             };
+            let title_bonus = if title_matched_tokens >= 1 && has_query {
+                0.12
+            } else {
+                0.0
+            };
             let mut score = if !has_query {
                 0.5
             } else if tokens.len() >= 2 {
                 // Blend BM25 with IDF-weighted query-term coverage so matching only a single
                 // common word while rarer terms are absent drops cleanly into low confidence.
-                (0.42 * bm25 + 0.58 * idf_cov + entire_bonus).clamp(0.0, 1.0)
+                (0.42 * bm25 + 0.58 * idf_cov + entire_bonus + title_bonus).clamp(0.0, 1.0)
             } else {
-                (0.75 * bm25 + 0.25 * idf_cov + entire_bonus).clamp(0.0, 1.0)
+                (0.75 * bm25 + 0.25 * idf_cov + entire_bonus + title_bonus).clamp(0.0, 1.0)
             };
-            if tokens.len() >= 2 && matched_tokens <= 1 && idf_cov < 0.62 {
+            if tokens.len() >= 2
+                && ((matched_tokens <= 1 && idf_cov < 0.62)
+                    || (header_matched_tokens == 0 && idf_cov < 0.62))
+            {
                 score = (score * 0.68).min(0.49);
             }
 
@@ -1775,6 +1808,7 @@ impl SessionStore {
                 title_matched_tokens,
                 idf_cov,
                 raw as f64,
+                header_matched_tokens,
             ));
         }
 
@@ -1782,8 +1816,9 @@ impl SessionStore {
             scored.sort_by(|a, b| {
                 b.0.score
                     .total_cmp(&a.0.score)
-                    .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.5.cmp(&a.5))
+                    .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| b.0.timestamp.cmp(&a.0.timestamp))
             });
         } else {
@@ -1814,8 +1849,8 @@ impl SessionStore {
                 && ((scored.len() == 1
                     && (!multi_term || top_title_matched >= 1 || top_matched >= 2))
                     || (scored.len() >= 2
-                        && top_score - second_score >= 0.16
-                        && top_score >= second_score * 1.65)
+                        && top_score - second_score >= 0.15
+                        && top_score >= second_score * 1.50)
                     || (second_raw > 0.0
                         && top_raw >= second_raw * 1.85
                         && top_title_matched >= 1
@@ -1823,7 +1858,7 @@ impl SessionStore {
 
             let strong: Vec<SessionHit> = scored
                 .iter()
-                .filter(|(hit, matched, _tmatched, idf_cov, _raw)| {
+                .filter(|(hit, matched, tmatched, idf_cov, _raw, hmatched)| {
                     if hit.score < min_abs || hit.score < min_rel {
                         return false;
                     }
@@ -1833,24 +1868,30 @@ impl SessionStore {
                     if multi_term && *matched < 2 && *idf_cov < 0.62 {
                         return false;
                     }
+                    if multi_term && *hmatched == 0 && *idf_cov < 0.65 {
+                        return false;
+                    }
+                    if multi_term && *tmatched == 0 && *hmatched < 2 && *idf_cov < 0.65 {
+                        return false;
+                    }
                     if tokens.len() >= 3 && *matched <= 1 && hit.score < 0.75 {
                         return false;
                     }
                     true
                 })
-                .map(|(h, _, _, _, _)| h.clone())
+                .map(|(h, _, _, _, _, _)| h.clone())
                 .collect();
 
-            if !strong.is_empty() && (!multi_term || top_matched >= 2 || top_idf_cov >= 0.62) {
+            if !strong.is_empty() {
                 strong
             } else if strong_separation {
                 // Top-1 clearly dominates the runner-up on a specific title/rare-term anchor:
                 // return the dominant match(es) confidently without flagging low_confidence!
                 scored
                     .into_iter()
-                    .filter(|(h, matched, _, _, _)| *matched >= 1 && h.score >= top_score * 0.65)
+                    .filter(|(h, matched, _, _, _, _)| *matched >= 1 && h.score >= top_score * 0.65)
                     .take(limit)
-                    .map(|(h, _, _, _, _)| h)
+                    .map(|(h, _, _, _, _, _)| h)
                     .collect()
             } else {
                 low_confidence = true;
@@ -1860,13 +1901,13 @@ impl SessionStore {
                 );
                 scored
                     .into_iter()
-                    .filter(|(_, matched, _, _, raw)| *matched > 0 || *raw >= 4.0)
+                    .filter(|(_, matched, _, _, raw, _)| *matched > 0 || *raw >= 4.0)
                     .take(3)
-                    .map(|(h, _, _, _, _)| h)
+                    .map(|(h, _, _, _, _, _)| h)
                     .collect()
             }
         } else {
-            scored.into_iter().map(|(h, _, _, _, _)| h).collect()
+            scored.into_iter().map(|(h, _, _, _, _, _)| h).collect()
         };
 
         let mut deduped = if req.agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -3910,6 +3951,117 @@ mod tests {
         assert!(
             r_ml.low_confidence,
             "Item 4 control: generic single-word overlap (`máquina`) must remain low_confidence=true, got {:?}",
+            r_ml
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_048_item4_long_transcript_beyond_summary_counts_in_coverage() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let claude_dir = fake_home.path().join(".claude/projects/-tmp-aginus");
+        fs::create_dir_all(&claude_dir)?;
+
+        // Put matching terms in turn 3 (beyond the ~320-char stored `summary`, inside Tantivy `body_text`).
+        let filler =
+            "Initial architecture bootstrap notes and workspace planning details. ".repeat(6);
+        let mac_long = format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-24T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"UX nativa SwiftUI Apple\"}}}}\n\
+             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T10:00:10Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"{filler}\"}}}}\n\
+             {{\"type\":\"user\",\"timestamp\":\"2026-12-24T10:01:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Construimos a interface nativa do mac com SwiftUI. O aprendizado de maquina ficou para depois.\"}}}}\n"
+        );
+        fs::write(claude_dir.join("sess-mac-long.jsonl"), mac_long)?;
+
+        let rust_long = format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-24T11:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Reengenharia completa em Rust\"}}}}\n\
+             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T11:00:10Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"{filler}\"}}}}\n\
+             {{\"type\":\"user\",\"timestamp\":\"2026-12-24T11:01:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"We will migrate the entire project codebase into Rust crates.\"}}}}\n"
+        );
+        fs::write(claude_dir.join("sess-rust-long.jsonl"), rust_long)?;
+
+        let android_short = "{\"type\":\"user\",\"timestamp\":\"2026-12-24T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"App Android e release R2\"}}\n\
+             {\"type\":\"assistant\",\"timestamp\":\"2026-12-24T12:00:10Z\",\"message\":{\"role\":\"assistant\",\"content\":\"Empacotando APK para Play Store.\"}}\n";
+        fs::write(claude_dir.join("sess-android.jsonl"), android_short)?;
+
+        // Add runner-up sessions so separation alone cannot mask missed body_text terms.
+        let other1 = format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-24T09:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Criar guia da interface web\"}}}}\n\
+             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T09:00:10Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"{filler}\"}}}}\n\
+             {{\"type\":\"user\",\"timestamp\":\"2026-12-24T09:01:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Atualizando interface web.\"}}}}\n"
+        );
+        fs::write(claude_dir.join("sess-other-ui.jsonl"), other1)?;
+        let other2 = format!(
+            "{{\"type\":\"user\",\"timestamp\":\"2026-12-24T09:30:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Núcleo Rust e TUI 2.0\"}}}}\n\
+             {{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T09:30:10Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"{filler}\"}}}}\n\
+             {{\"type\":\"user\",\"timestamp\":\"2026-12-24T09:31:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"TUI em Rust.\"}}}}\n"
+        );
+        fs::write(claude_dir.join("sess-other-rust.jsonl"), other2)?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        let r_mac = store.search_rich(
+            &SessionSearchRequest {
+                query: "interface nativa do mac".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_mac.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-mac-long")
+        );
+        assert!(
+            !r_mac.low_confidence,
+            "Item 4: terms in full Tantivy body_text beyond 260-char summary must clear low_confidence, got {:?}",
+            r_mac
+        );
+
+        let r_rust = store.search_rich(
+            &SessionSearchRequest {
+                query: "rewrite the project in rust".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_rust.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-rust-long")
+        );
+        assert!(
+            !r_rust.low_confidence,
+            "Item 4: project + rust in full Tantivy body_text beyond 260-char summary must clear low_confidence, got {:?}",
+            r_rust
+        );
+
+        let r_android = store.search_rich(
+            &SessionSearchRequest {
+                query: "aplicativo para celular android".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(
+            r_android.hits.first().map(|h| h.session_id.as_str()),
+            Some("sess-android")
+        );
+        assert!(!r_android.low_confidence);
+
+        let r_ml = store.search_rich(
+            &SessionSearchRequest {
+                query: "aprendizado de máquina".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            r_ml.low_confidence,
+            "Item 4: stray 1x deep body mention with zero title/summary anchor must stay low_confidence=true, got {:?}",
             r_ml
         );
         Ok(())
