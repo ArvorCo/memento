@@ -179,10 +179,7 @@ pub fn extract_document_text(path: &Path, bytes: &[u8]) -> Option<String> {
 /// Decode UTF-8, UTF-16 with a byte-order mark, or Windows-1252. Binary content yields `None`.
 pub fn decode_text(bytes: &[u8]) -> Option<String> {
     let utf16 = |pairs: &[u8], read: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = pairs
-            .chunks_exact(2)
-            .map(|pair| read([pair[0], pair[1]]))
-            .collect();
+        let units: Vec<u16> = pairs.as_chunks::<2>().0.iter().copied().map(read).collect();
         String::from_utf16_lossy(&units)
     };
     match bytes {
@@ -1291,11 +1288,11 @@ fn extract_legacy_office(path: &Path, bytes: &[u8]) -> Option<String> {
     // Cross-platform fallback: harvest printable UTF-16LE and ASCII/Latin runs (>= 6 chars)
     let mut out = String::new();
     let mut run = String::new();
-    for pair in bytes.chunks_exact(2) {
+    for &pair in bytes.as_chunks::<2>().0 {
         if out.len() >= MAX_EXTRACTED_CHARS {
             break;
         }
-        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        let u = u16::from_le_bytes(pair);
         let ch = char::from_u32(u as u32);
         if let Some(c) = ch {
             if c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | ':' | ';' | '-' | '!' | '?') {
