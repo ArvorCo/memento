@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from tools.benchmarks.longmemeval_dense import (
@@ -63,7 +64,7 @@ class LongMemEvalDenseTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             cache_path = Path(directory) / "vectors.sqlite3"
-            with sqlite3.connect(cache_path) as cache:
+            with closing(sqlite3.connect(cache_path)) as cache, cache:
                 cache.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 cache.execute(
                     "CREATE TABLE embeddings ("
@@ -83,7 +84,7 @@ class LongMemEvalDenseTests(unittest.TestCase):
                 FakeNumpy(),
             )
 
-            with sqlite3.connect(cache_path) as cache:
+            with closing(sqlite3.connect(cache_path)) as cache, cache:
                 metadata = dict(cache.execute("SELECT key, value FROM metadata"))
                 count = cache.execute("SELECT count(*) FROM embeddings").fetchone()[0]
             self.assertEqual(metadata["model_revision"], "new")

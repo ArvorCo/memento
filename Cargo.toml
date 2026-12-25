@@ -11,13 +11,12 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 authors = ["Arvor <hello@arvor.co>"]
 repository = "https://github.com/ArvorCo/memento"
-homepage = "https://github.com/ArvorCo/memento"
 
 [profile.release]
 opt-level = 3

@@ -159,11 +159,15 @@ fn scrub_text(input: &str) -> String {
     #[cfg(feature = "vault-search")]
     {
         // Fast byte prefilter: every pattern in `redact_secrets` is >= 10 bytes and contains
-        // at least one of `-`, `_`, `:`, `=`, `@`, ` `, or uppercase `A` (`AKIA`/`AIza`).
+        // at least one of `-`, `_`, `:`, `=`, `@`, ` `, or uppercase `A` (`AKIA`/`AIza`),
+        // `G` (`SG.`), or `J` (`eyJ`).
         if input.len() < 10
-            || !input
-                .bytes()
-                .any(|b| matches!(b, b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'A'))
+            || !input.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'A' | b'G' | b'J'
+                )
+            })
         {
             return input.to_owned();
         }

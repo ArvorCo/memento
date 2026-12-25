@@ -15,10 +15,11 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +28,8 @@ use crate::ops_memory::redact_secrets;
 const MAX_DISTILLED_CHARS: usize = 12_000;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 const MAX_TURNS_PER_SESSION: usize = 60;
+/// How long to wait for the program that owns a database to finish writing to it.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -2682,18 +2685,39 @@ fn sqlite_table_columns(db_path: &Path, table: &str) -> Vec<String> {
         .collect()
 }
 
+/// Rows of a read-only query, as JSON objects. `None` when nothing matches or when the database
+/// cannot be read, which is common: it belongs to another program and may have another schema.
 fn run_sqlite_json(db_path: &Path, sql: &str) -> Result<Option<Vec<Value>>> {
-    let out = Command::new("sqlite3")
-        .args(["-readonly", "-json", &db_path.display().to_string(), sql])
-        .output();
-    let Ok(out) = out else {
-        return Ok(None);
-    };
-    if !out.status.success() || out.stdout.is_empty() {
-        return Ok(None);
+    let rows = query_sqlite(db_path, sql).unwrap_or_default();
+    Ok((!rows.is_empty()).then_some(rows))
+}
+
+fn query_sqlite(db_path: &Path, sql: &str) -> rusqlite::Result<Vec<Value>> {
+    let db = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    let mut statement = db.prepare(sql)?;
+    let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+    let mut rows = statement.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut record = serde_json::Map::with_capacity(columns.len());
+        for (at, column) in columns.iter().enumerate() {
+            let value = match row.get_ref(at)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(number) => Value::from(number),
+                ValueRef::Real(number) => Value::from(number),
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    Value::from(String::from_utf8_lossy(bytes))
+                }
+            };
+            record.insert(column.clone(), value);
+        }
+        out.push(Value::Object(record));
     }
-    let parsed: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    Ok(Some(parsed))
+    Ok(out)
 }
 
 fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>) {
@@ -2985,6 +3009,36 @@ fn truncate_chars(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn sqlite_rows_keep_their_types_and_unreadable_databases_yield_nothing() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("state.db");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE t (n INTEGER, r REAL, s TEXT, b BLOB, x TEXT);
+             INSERT INTO t VALUES (7, 1.5, 'sessão \"um\"', X'6F6B', NULL);",
+        )?;
+        let rows = run_sqlite_json(&path, "SELECT n, r, s, b, x FROM t;")?;
+        assert_eq!(
+            rows,
+            Some(vec![serde_json::json!({
+                "n": 7, "r": 1.5, "s": "sessão \"um\"", "b": "ok", "x": null
+            })])
+        );
+        assert_eq!(sqlite_table_columns(&path, "t"), ["n", "r", "s", "b", "x"]);
+        assert_eq!(
+            run_sqlite_json(&path, "SELECT n FROM t WHERE n = 8;")?,
+            None
+        );
+        assert_eq!(run_sqlite_json(&path, "SELECT missing FROM t;")?, None);
+        assert_eq!(run_sqlite_json(&path, "DELETE FROM t;")?, None);
+        assert!(run_sqlite_json(&path, "SELECT n FROM t;")?.is_some());
+
+        let absent = dir.path().join("absent.db");
+        assert_eq!(run_sqlite_json(&absent, "SELECT 1;")?, None);
+        assert!(!absent.exists());
+        Ok(())
+    }
 
     #[test]
     fn parses_claude_and_codex_sessions_with_secret_redaction() -> Result<()> {

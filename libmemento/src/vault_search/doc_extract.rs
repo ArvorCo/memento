@@ -7,10 +7,14 @@
 
 use std::io::{Cursor, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zip::ZipArchive;
+
+use crate::ops_memory::redact::redact_field;
 
 /// Maximum raw file size for plain-text / structured-text formats (2 MB).
 pub const MAX_TEXT_BYTES: u64 = 2_000_000;
@@ -19,6 +23,13 @@ pub const MAX_TEXT_BYTES: u64 = 2_000_000;
 pub const MAX_BINARY_DOC_BYTES: u64 = 25_000_000;
 /// Cap extracted text per single file so giant spreadsheets/PDFs never bloat the passage index.
 const MAX_EXTRACTED_CHARS: usize = 512_000;
+/// Cap on what a helper program may print, far above `MAX_EXTRACTED_CHARS` in any encoding.
+const MAX_HELPER_OUTPUT: u64 = 64_000_000;
+/// Seconds one document may take to be converted to text (`MEMENTO_DOC_TIMEOUT_SECS`).
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 86_400;
+/// Character recognition reads page after page, so it may take this many times longer.
+const OCR_TIMEOUT_FACTOR: u32 = 5;
 
 /// Extensions indexed as plain/prose text directly (preserving exact file line numbers).
 const PROSE_EXTS: &[&str] = &[
@@ -203,6 +214,89 @@ pub fn decode_text(bytes: &[u8]) -> Option<String> {
     Some(text.trim_start_matches('\u{FEFF}').to_owned())
 }
 
+// ---------------------------------------------------------------------------
+// Time limits: one broken document must not hold the index
+// ---------------------------------------------------------------------------
+
+fn document_timeout() -> Duration {
+    let seconds = std::env::var("MEMENTO_DOC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|&seconds| seconds > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    Duration::from_secs(seconds.min(MAX_TIMEOUT_SECS))
+}
+
+/// Result of `work`, or `None` when it panics or is still running after `limit`. A thread cannot
+/// be stopped from outside, so late work goes on by itself and its result is dropped.
+fn finish_within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("document-text".to_owned())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .ok()?;
+    receiver.recv_timeout(limit).ok()
+}
+
+/// What `command` prints, or `None` when it fails or is still running after `limit`, in which case
+/// it is stopped together with the programs it started.
+fn output_within(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = child.stdout.take().and_then(|pipe| {
+        finish_within(limit, move || {
+            let mut output = Vec::new();
+            pipe.take(MAX_HELPER_OUTPUT)
+                .read_to_end(&mut output)
+                .ok()
+                .map(|_| output)
+        })
+    });
+    // A program that closed its output may still be working.
+    while output.is_some() && Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return output.flatten().filter(|_| status.success()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    eprintln!(
+        "memento: stopped {:?} after {} s; MEMENTO_DOC_TIMEOUT_SECS sets the limit",
+        command.get_program(),
+        limit.as_secs()
+    );
+    stop_with_children(&mut child);
+    None
+}
+
+fn stop_with_children(child: &mut Child) {
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn decode_text_lossy_latin(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
@@ -228,7 +322,8 @@ fn windows_1252(byte: u8) -> char {
 
 fn extract_delimited(text: &str, sep: char) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_EXTRACTED_CHARS));
-    for (idx, line) in text.lines().take(10_000).enumerate() {
+    let mut header: Vec<String> = Vec::new();
+    for line in text.lines().take(10_000) {
         if out.len() >= MAX_EXTRACTED_CHARS {
             break;
         }
@@ -238,14 +333,21 @@ fn extract_delimited(text: &str, sep: char) -> String {
             continue;
         }
         let row = cells
-            .into_iter()
-            .map(|c| c.trim().replace('\n', " "))
+            .iter()
+            .enumerate()
+            .map(|(at, cell)| {
+                let cell = cell.trim().replace('\n', " ");
+                match header.get(at) {
+                    Some(name) => redact_field(name, &cell).to_owned(),
+                    None => cell,
+                }
+            })
             .collect::<Vec<_>>()
             .join(" | ");
         out.push_str(&row);
         out.push('\n');
-        if idx == 0 {
-            // Visual markdown separator keeps header clear without shifting line count drastically
+        if header.is_empty() {
+            header = cells;
         }
     }
     out
@@ -359,7 +461,9 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
         }
         Value::Number(n) => {
             if !key_path.is_empty() {
-                out.push_str(&format!("{key_path}: {n}\n"));
+                let number = n.to_string();
+                let shown = redact_field(key_path, &number);
+                out.push_str(&format!("{key_path}: {shown}\n"));
             }
         }
         Value::String(s) => {
@@ -371,7 +475,8 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
                 out.push_str(trimmed);
                 out.push('\n');
             } else {
-                out.push_str(&format!("{key_path}: {trimmed}\n"));
+                let shown = redact_field(key_path, trimmed);
+                out.push_str(&format!("{key_path}: {shown}\n"));
             }
         }
         Value::Array(arr) => {
@@ -386,6 +491,7 @@ fn flatten_json_value(val: &Value, key_path: &str, depth: usize, out: &mut Strin
                     .filter_map(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !looks_like_base64_blob(s))
+                    .map(|s| redact_field(key_path, s))
                     .collect();
                 if !joined.is_empty() {
                     if key_path.is_empty() {
@@ -628,9 +734,11 @@ fn unescape_xml_entities(input: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn extract_pdf(path: &Path, bytes: &[u8]) -> Option<String> {
-    // 1) Pure-Rust extraction inside catch_unwind so malformed PDFs can never crash mementod
-    let rust_text = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes))
-        .ok()
+    // 1) Pure-Rust extraction on its own thread, so that a malformed PDF can neither crash
+    //    mementod nor hold the index
+    let limit = document_timeout();
+    let owned = bytes.to_vec();
+    let rust_text = finish_within(limit, move || pdf_extract::extract_text_from_mem(&owned))
         .and_then(Result::ok)
         .map(|t| clean_pdf_text(&t))
         .unwrap_or_default();
@@ -650,7 +758,7 @@ fn extract_pdf(path: &Path, bytes: &[u8]) -> Option<String> {
     // 2) Layout-aware OCR & screenshot extraction via `memento-vault-sync extract-pdf` when
     //    the PDF is image-heavy/scanned (sparse text layer) or MEMENTO_PDF_VISUALS=1.
     if (has_images && (rust_alnum < 120 || force_visual)) || rust_alnum < 40 {
-        if let Some(visual_md) = extract_pdf_via_vault_sync(path) {
+        if let Some(visual_md) = extract_pdf_via_vault_sync(path, limit * OCR_TIMEOUT_FACTOR) {
             if visual_md.chars().filter(|c| c.is_alphanumeric()).count() > rust_alnum {
                 return Some(visual_md);
             }
@@ -662,17 +770,15 @@ fn extract_pdf(path: &Path, bytes: &[u8]) -> Option<String> {
     }
 
     // 3) Fallback to `pdftotext` (handles CID/ToUnicode/complex fonts better than pdf-extract)
-    if let Ok(output) = Command::new("pdftotext")
+    let mut pdftotext = Command::new("pdftotext");
+    pdftotext
         .args(["-layout", "-enc", "UTF-8"])
         .arg(path)
-        .arg("-")
-        .output()
-    {
-        if output.status.success() {
-            let text = clean_pdf_text(&String::from_utf8_lossy(&output.stdout));
-            if text.chars().filter(|c| c.is_alphanumeric()).count() >= 40 {
-                return Some(text);
-            }
+        .arg("-");
+    if let Some(output) = output_within(&mut pdftotext, limit) {
+        let text = clean_pdf_text(&String::from_utf8_lossy(&output));
+        if text.chars().filter(|c| c.is_alphanumeric()).count() >= 40 {
+            return Some(text);
         }
     }
 
@@ -685,7 +791,7 @@ fn extract_pdf(path: &Path, bytes: &[u8]) -> Option<String> {
 
 /// Best-effort invocation of `memento-vault-sync extract-pdf` (Apple Vision / Tesseract OCR
 /// + layout-aware screenshot & link extraction) with a content-addressed OCR cache.
-fn extract_pdf_via_vault_sync(path: &Path) -> Option<String> {
+fn extract_pdf_via_vault_sync(path: &Path, limit: Duration) -> Option<String> {
     if !path.is_file() || std::env::var("MEMENTO_PDF_OCR_DISABLE").as_deref() == Ok("1") {
         return None;
     }
@@ -718,17 +824,8 @@ fn extract_pdf_via_vault_sync(path: &Path) -> Option<String> {
     if let Some(ref d) = data_dir {
         cmd.arg("--ocr-cache").arg(d.join("ocr-cache"));
     }
-    let status = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-    let result = if status.success() {
-        std::fs::read_to_string(&tmp_out).ok()
-    } else {
-        None
-    };
+    let result =
+        output_within(&mut cmd, limit).and_then(|_| std::fs::read_to_string(&tmp_out).ok());
     let _ = std::fs::remove_file(&tmp_out);
     result.filter(|s| s.chars().any(char::is_alphanumeric))
 }
@@ -1270,16 +1367,12 @@ fn extract_legacy_office(path: &Path, bytes: &[u8]) -> Option<String> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("doc"))
         {
-            if let Ok(output) = Command::new("textutil")
-                .args(["-convert", "txt", "-stdout"])
-                .arg(path)
-                .output()
-            {
-                if output.status.success() {
-                    let text = normalize_lines(&String::from_utf8_lossy(&output.stdout));
-                    if text.chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
-                        return Some(text);
-                    }
+            let mut textutil = Command::new("textutil");
+            textutil.args(["-convert", "txt", "-stdout"]).arg(path);
+            if let Some(output) = output_within(&mut textutil, document_timeout()) {
+                let text = normalize_lines(&String::from_utf8_lossy(&output));
+                if text.chars().filter(|c| c.is_alphanumeric()).count() >= 12 {
+                    return Some(text);
                 }
             }
         }
@@ -1450,6 +1543,76 @@ mod tests {
         let rt = extract_document_text(Path::new("nota.rtf"), rtf).unwrap();
         assert!(rt.contains("Relatório de"));
         assert!(rt.contains("ação"));
+    }
+
+    #[test]
+    fn masks_secret_columns_and_whole_secret_json_values() {
+        let csv = b"servico,usuario,senha\nloja,ana,abacaxi2026\nblog,bia,\"dois abacaxis 27\"\n";
+        let table = extract_document_text(Path::new("acessos.csv"), csv).unwrap();
+        assert!(table.contains("servico | usuario | senha"));
+        assert!(table.contains("loja | ana | [REDACTED_SECRET]"), "{table}");
+        assert!(!table.contains("abacaxis"), "{table}");
+
+        let json = br#"{"servico":"loja","banco":{"dbPassword":"tres abacaxis 28"},"token":"girassol","pin":{"senha":4821},"senhas":[],"passwd":["kiwi","uva"]}"#;
+        let flat = extract_document_text(Path::new("app.json"), json).unwrap();
+        assert!(flat.contains("servico: loja"));
+        assert!(!flat.contains("abacaxis"), "{flat}");
+        assert!(flat.contains("token: girassol"), "{flat}");
+        assert!(!flat.contains("4821") && !flat.contains("kiwi"), "{flat}");
+    }
+
+    #[test]
+    fn work_that_panics_or_takes_too_long_yields_nothing() {
+        let short = Duration::from_millis(50);
+        assert_eq!(finish_within(Duration::from_secs(60), || 7), Some(7));
+        assert_eq!(
+            finish_within(short, move || std::thread::sleep(short * 40)),
+            None
+        );
+        let failed: Option<()> = finish_within(Duration::from_secs(60), || panic!("bad file"));
+        assert_eq!(failed, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_programs_are_stopped_with_everything_they_started() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!(
+            output_within(&mut shell("echo ok"), long),
+            Some(b"ok\n".to_vec())
+        );
+        assert_eq!(output_within(&mut shell("echo no; exit 3"), long), None);
+        assert_eq!(
+            output_within(&mut Command::new("no-such-program"), long),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (started, late) = (dir.path().join("started"), dir.path().join("late"));
+        // The grandchild holds the output open and would write `late` if it were left running.
+        let script = format!(
+            "(touch '{}'; sleep 8; touch '{}') & wait",
+            started.display(),
+            late.display()
+        );
+        let begun = Instant::now();
+        assert_eq!(
+            output_within(&mut shell(&script), Duration::from_secs(3)),
+            None
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(started.is_file());
+        std::thread::sleep(Duration::from_secs(9).saturating_sub(begun.elapsed()));
+        assert!(!late.exists(), "a program outlived its limit");
     }
 
     #[test]

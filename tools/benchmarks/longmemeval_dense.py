@@ -30,6 +30,7 @@ import statistics
 import sys
 import time
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -225,7 +226,8 @@ def passage_embeddings(
     passage_hashes = [hashlib.sha256(passage.encode()).hexdigest() for passage in passages]
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    with sqlite3.connect(cache_path) as cache:
+    # The connection's own context manager only commits; Windows cannot delete a file still open.
+    with closing(sqlite3.connect(cache_path)) as cache, cache:
         cache.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         cache.execute(
             "CREATE TABLE IF NOT EXISTS embeddings ("

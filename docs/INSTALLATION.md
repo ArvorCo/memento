@@ -230,11 +230,18 @@ extracted tree. Homebrew is preferred when you want a packaged
 ### Install a release formula directly
 
 When a release exists but the tap has not updated, download its generated
-formula and install it locally:
+formula and install it through a local tap, because Homebrew no longer accepts
+loose formula files:
 
 ```bash
-brew install ./memento.rb
+brew tap-new --no-git memento/local
+cp memento.rb "$(brew --repository memento/local)/Formula/"
+brew trust --formula memento/local/memento
+brew install memento/local/memento
 ```
+
+Homebrew keeps one formula per name, so uninstall a `memento` that came from
+another tap first.
 
 Inspect downloaded formulas and verify the attached checksums before installing.
 

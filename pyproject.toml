@@ -6,9 +6,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "openpyxl>=3.1,<4",
-  "pillow>=11,<13",
+  "pillow>=13,<14",
   "pyobjc-framework-vision>=11,<14; sys_platform == 'darwin'",
-  "pypdf>=6.0,<7",
+  "pypdf>=7.2,<8",
   "pypdfium2>=5.0,<6",
   "python-docx>=1.2,<2",
   "python-pptx>=1.0,<2",

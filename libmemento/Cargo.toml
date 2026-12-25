@@ -7,13 +7,12 @@ description = "CPU-first local memory engine with hybrid lexical, graph, and spe
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "../README.md"
 keywords = ["memory", "search", "retrieval", "local-first", "agents"]
 categories = ["text-processing", "data-structures"]
 
 [features]
-vault-search = ["dep:tantivy", "dep:unicode-normalization", "dep:whatlang"]
+vault-search = ["dep:rusqlite", "dep:tantivy", "dep:unicode-normalization", "dep:whatlang"]
 code-memory = [
     "vault-search",
     "dep:fastembed",
@@ -65,6 +64,7 @@ pdf-extract = "0.12"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 regex = "1"
 globset = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4-compression", "columnar-zstd-compression", "zstd-compression", "stemmer"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 whatlang = { version = "0.18", optional = true }
@@ -80,6 +80,9 @@ tree-sitter-rust = { version = "0.24", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }
 tree-sitter-typescript = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.25", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"
