@@ -5,6 +5,8 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-25
+
 ### Security
 
 - credentials are now masked whatever surrounds their name (`STRIPE_SECRET_KEY`,
