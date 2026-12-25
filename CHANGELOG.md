@@ -17,6 +17,8 @@ All notable changes to Memento are documented here. The project follows
   values that the previous rules let through
 - updated `rmcp`, `serde_json`, `url`, `zstd`, `tokio`, and `rustix` to versions without
   known advisories
+- the document tools now require Pillow 13 and pypdf 7.2 or later: earlier versions had
+  critical flaws in how they read images and PDFs
 
 ### Fixed
 
