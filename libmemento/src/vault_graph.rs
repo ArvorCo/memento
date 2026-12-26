@@ -18,7 +18,7 @@ pub const SCHEMA_VERSION: u32 = 2;
 pub const SCHEMA_ID: &str =
     "https://arvor.co/schemas/aginus/orchestrator/v2/vault-graph.schema.json";
 const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
-const CACHE_MAGIC: &[u8; 8] = b"MMVG0003";
+const CACHE_MAGIC: &[u8; 8] = b"MMVG0004";
 
 #[derive(Debug, Clone)]
 pub struct VaultGraphOptions {
@@ -137,13 +137,27 @@ struct CachedNote {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct VaultDiskCache {
+    /// Version of `ops_memory::REDACTION_RULE_VERSION` used to scrub cached note metadata.
+    redaction_rule_version: u32,
     /// Sorted strictly by `relative_path` for O(N) zero-clone merge-join on load.
     entries: Vec<CachedNote>,
 }
 
 #[derive(Serialize)]
 struct VaultDiskCacheRef<'a> {
+    redaction_rule_version: u32,
     entries: &'a [CachedNote],
+}
+
+fn current_redaction_rule_version() -> u32 {
+    #[cfg(feature = "vault-search")]
+    {
+        crate::ops_memory::REDACTION_RULE_VERSION
+    }
+    #[cfg(not(feature = "vault-search"))]
+    {
+        0
+    }
 }
 
 struct WalkedFile {
@@ -807,7 +821,11 @@ fn load_disk_cache(path: &Path) -> Option<VaultDiskCache> {
     if bytes.len() < CACHE_MAGIC.len() || &bytes[..CACHE_MAGIC.len()] != CACHE_MAGIC {
         return None;
     }
-    bincode::deserialize(&bytes[CACHE_MAGIC.len()..]).ok()
+    let cache: VaultDiskCache = bincode::deserialize(&bytes[CACHE_MAGIC.len()..]).ok()?;
+    if cache.redaction_rule_version != current_redaction_rule_version() {
+        return None;
+    }
+    Some(cache)
 }
 
 fn save_disk_cache(path: &Path, entries: &[CachedNote]) {
@@ -815,7 +833,10 @@ fn save_disk_cache(path: &Path, entries: &[CachedNote]) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(payload) = bincode::serialize(&VaultDiskCacheRef { entries }) else {
+    let Ok(payload) = bincode::serialize(&VaultDiskCacheRef {
+        redaction_rule_version: current_redaction_rule_version(),
+        entries,
+    }) else {
         return;
     };
     let mut buf = Vec::with_capacity(CACHE_MAGIC.len() + payload.len());
@@ -3032,6 +3053,61 @@ mod tests {
         assert!(targets.contains("sub/c"));
         assert!(targets.contains("raiz"));
         assert!(targets.iter().any(|t| t.starts_with("nota-com-espaco")));
+        Ok(())
+    }
+
+    #[cfg(feature = "vault-search")]
+    #[test]
+    fn tdd_0416_item1a_stale_disk_cache_invalidated_on_redaction_rule_upgrade() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let cache_dir = dir.path().join("cache");
+        fs::create_dir_all(&vault)?;
+        fs::create_dir_all(&cache_dir)?;
+
+        let note_path = vault.join("cache_note.md");
+        fs::write(
+            &note_path,
+            "# Config redis://:ZxStaleGraph99@cache\n\nDetalhes do cache.\n",
+        )?;
+
+        let opts = VaultGraphOptions {
+            max_nodes: None,
+            include_hygiene: false,
+            use_cache: true,
+            cache_dir: Some(cache_dir.clone()),
+        };
+
+        // First build populates the cache cleanly.
+        let std_root = canonical_or_existing(&vault)?;
+        let cache_file = cache_file_path(&std_root, Some(&cache_dir)).unwrap();
+        let _ = build_vault_graph_with_options(&vault, &opts)?;
+        assert!(cache_file.is_file(), "cache file must be created");
+
+        // Simulate an older Memento (0.4.14) disk cache whose cached title still holds an
+        // unredacted secret with the exact same mtime/size/inode!
+        let mut stale = load_disk_cache(&cache_file).expect("load existing cache");
+        stale.entries[0].title = "Config redis://:ZxStaleGraph99@cache".to_owned();
+        let raw_payload = bincode::serialize(&stale)?;
+        let mut legacy_bytes = Vec::with_capacity(CACHE_MAGIC.len() + raw_payload.len());
+        legacy_bytes.extend_from_slice(b"MMVG0003");
+        legacy_bytes.extend_from_slice(&raw_payload);
+        fs::write(&cache_file, legacy_bytes)?;
+
+        // Opening with cache enabled MUST invalidate the stale pre-versioned cache and
+        // return the freshly redacted title without needing --no-cache or editing the note.
+        let snap = build_vault_graph_with_options(&vault, &opts)?;
+        assert_eq!(snap.nodes.len(), 1);
+        assert!(
+            !snap.nodes[0].title.contains("ZxStaleGraph99"),
+            "Item 1a: stale vault_graph disk cache leaked old secret in title: {:?}",
+            snap.nodes[0].title
+        );
+        assert!(
+            snap.nodes[0].title.contains("[REDACTED_SECRET]"),
+            "Item 1a: refreshed title must contain [REDACTED_SECRET]: {:?}",
+            snap.nodes[0].title
+        );
         Ok(())
     }
 }

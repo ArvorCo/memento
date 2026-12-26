@@ -56,6 +56,9 @@ struct PersistedSessionMeta {
     /// SQLite source key -> per-row lightweight stamps (`record_id -> updated_at|archived|working`)
     #[serde(default)]
     db_row_stamps: HashMap<String, HashMap<String, String>>,
+    /// Version of `ops_memory::REDACTION_RULE_VERSION` used when indexing session summaries/transcripts.
+    #[serde(default)]
+    redaction_rule_version: u32,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -353,11 +356,40 @@ impl SessionStore {
         home: PathBuf,
         min_interval: Duration,
     ) -> (i64, bool) {
-        let ts = self.last_indexed_at();
+        let (ts, outdated, tracked_sources) = self
+            .inner
+            .lock()
+            .map(|g| {
+                (
+                    g.meta.last_indexed_at,
+                    g.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION,
+                    g.meta.fingerprints.len(),
+                )
+            })
+            .unwrap_or((0, false, 0));
+        // Item 1c (0.4.16): When `REDACTION_RULE_VERSION` changed on a small/sandbox store
+        // (<= 25 sources, finishes in <20 ms), refresh synchronously so the very first
+        // `sessions list`/`search`/`preflight` immediately returns updated summaries without
+        // blocking large multi-GB machines (>25 sources refresh asynchronously below).
+        if outdated
+            && tracked_sources > 0
+            && tracked_sources <= 25
+            && self
+                .refresh_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _ = self.index_all_in_home(&cfg, &home);
+            if let Ok(mut g) = self.last_auto_refresh.lock() {
+                *g = Some(Instant::now());
+            }
+            self.refresh_in_flight.store(false, Ordering::Release);
+            return (self.last_indexed_at(), false);
+        }
         if self.refresh_in_flight.load(Ordering::Acquire) {
             return (ts, true);
         }
-        if min_interval > Duration::ZERO && ts > 0 {
+        if !outdated && min_interval > Duration::ZERO && ts > 0 {
             if let Ok(last) = self.last_auto_refresh.lock() {
                 if let Some(prev) = *last {
                     if prev.elapsed() < min_interval {
@@ -469,12 +501,22 @@ impl SessionStore {
     ) -> Result<SessionIndexStats> {
         let known_repos = collect_known_repos(&cfg.project_roots);
 
-        let (prev_fp, prev_watermarks, prev_row_stamps, index_clone, fields) = {
+        let (
+            redaction_outdated,
+            mut prev_fp,
+            mut prev_watermarks,
+            mut prev_row_stamps,
+            index_clone,
+            fields,
+        ) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+            let outdated =
+                guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
             (
+                outdated,
                 guard.meta.fingerprints.clone(),
                 guard.meta.db_watermarks.clone(),
                 guard.meta.db_row_stamps.clone(),
@@ -482,6 +524,11 @@ impl SessionStore {
                 guard.fields,
             )
         };
+        if redaction_outdated {
+            prev_fp.clear();
+            prev_watermarks.clear();
+            prev_row_stamps.clear();
+        }
 
         // Track keys that should always be purged (private `wa_*` OpenClaw agents or
         // Antigravity artifacts unless opted in). Missing-source pruning runs after discovery.
@@ -1057,7 +1104,7 @@ impl SessionStore {
         }
 
         let sources_updated = jobs.len();
-        if sources_updated == 0 && purge_keys.is_empty() {
+        if sources_updated == 0 && purge_keys.is_empty() && !redaction_outdated {
             let mut guard = self
                 .inner
                 .lock()
@@ -1431,6 +1478,7 @@ impl SessionStore {
             }
         }
         recompute_agent_counts_from_sources(&mut guard.meta);
+        guard.meta.redaction_rule_version = crate::ops_memory::REDACTION_RULE_VERSION;
         guard.meta.last_indexed_at = chrono::Utc::now().timestamp();
         persist_meta(&self.dir, &guard.meta)?;
 
@@ -4461,6 +4509,105 @@ mod tests {
         assert!(
             summary.contains("todas") && summary.contains("suite validada"),
             "Item 1: summary must keep both table text and reply intact: {summary:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0416_item1c_stale_session_meta_reparses_summary_on_redaction_rule_upgrade() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("sessions");
+        let fake_home = dir.path().join("home");
+        let claude_dir = fake_home.join(".claude/projects/-Users-dev-demo");
+        fs::create_dir_all(&claude_dir)?;
+        let f = claude_dir.join("sess-upgrade.jsonl");
+        fs::write(
+            &f,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "sess-upgrade",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T02:00:00Z",
+                    "message": {"role": "user", "content": "Tabela:\n| suite | pass | fail |\n|---|---|---|\n| interface | todas | nenhuma |"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "sess-upgrade",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T02:00:05Z",
+                    "message": {"role": "assistant", "content": "suite validada"}
+                }),
+            ),
+        )?;
+
+        let cfg = SessionDiscoverConfig {
+            sources: vec!["claude".to_owned()],
+            ..Default::default()
+        };
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&cfg, &fake_home)?;
+
+        // Simulate a 0.4.14 session store: keep the exact same file fingerprint, overwrite the
+        // stored summary with the old ` | A: ` + over-masked `[REDACTED_SECRET]`, and omit
+        // `redaction_rule_version` from `session_meta.json`.
+        {
+            let guard = store.inner.lock().unwrap();
+            let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+            let searcher = guard.reader.searcher();
+            let docs = searcher.search(&AllQuery, &TopDocs::with_limit(10).order_by_score())?;
+            assert_eq!(docs.len(), 1);
+            let old_doc: TantivyDocument = searcher.doc(docs[0].1)?;
+            let payload_str = old_doc
+                .get_first(guard.fields.payload)
+                .and_then(|v| v.as_str())
+                .unwrap();
+            let mut rec: SessionRecord = serde_json::from_str(payload_str)?;
+            rec.summary = "U: Tabela: | suite | pass | fail | | interface | [REDACTED_SECRET] | nenhuma | | A: suite validada".to_owned();
+            writer.delete_all_documents()?;
+            let mut new_doc = TantivyDocument::new();
+            new_doc.add_text(guard.fields.id, &rec.id);
+            new_doc.add_text(guard.fields.source_key, format!("claude::{}", f.display()));
+            new_doc.add_text(guard.fields.agent_ci, rec.agent.to_lowercase());
+            new_doc.add_text(guard.fields.repo_ci, rec.repo.to_lowercase());
+            new_doc.add_i64(guard.fields.timestamp, rec.timestamp);
+            new_doc.add_text(guard.fields.payload, serde_json::to_string(&rec)?);
+            new_doc.add_text(guard.fields.title_text, &rec.title);
+            new_doc.add_text(guard.fields.body_text, &rec.summary);
+            writer.add_document(new_doc)?;
+            writer.commit()?;
+            guard.reader.reload()?;
+            let meta_path = data_dir.join(META_FILENAME);
+            let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+            meta_val
+                .as_object_mut()
+                .unwrap()
+                .remove("redaction_rule_version");
+            fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+        }
+
+        // Reopen with the new version and run `index_all_in_home`: even though the JSONL mtime/size
+        // did NOT change, the outdated `redaction_rule_version` MUST force re-parsing so the old
+        // ` | A: ` and false `[REDACTED_SECRET]` disappear!
+        let reopened = SessionStore::open_or_create(&data_dir)?;
+        let stats = reopened.index_all_in_home(&cfg, &fake_home)?;
+        assert!(
+            stats.sources_updated >= 1,
+            "Item 1c: outdated redaction_rule_version must re-parse unchanged sources, got {stats:?}"
+        );
+        let hits = reopened.list_recent(&SessionListRequest {
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(hits.len(), 1);
+        assert!(
+            !hits[0].summary.contains(" | A:")
+                && !hits[0].summary.contains("[REDACTED_SECRET]")
+                && hits[0].summary.contains("todas"),
+            "Item 1c: upgraded session summary must replace stale ` | A:` and false mask, got {:?}",
+            hits[0].summary
         );
         Ok(())
     }

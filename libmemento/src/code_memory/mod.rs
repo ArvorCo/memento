@@ -187,6 +187,9 @@ pub struct RepoMeta {
     /// Version of `parser::is_test_path_any` used to tag `is_test` on this repo's records/vectors.
     #[serde(default)]
     pub test_rule_version: u32,
+    /// Version of `ops_memory::REDACTION_RULE_VERSION` used to scrub indexed symbol text.
+    #[serde(default)]
+    pub redaction_rule_version: u32,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -795,15 +798,23 @@ impl CodeStore {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
-        // Item 3a (0.4.12): When `TEST_RULE_VERSION` changes, migrate `is_test` flags in-place
-        // on both Tantivy records and `vectors.bin` without re-embedding a single vector.
+        // Item 3a (0.4.12) & Item 1 (0.4.16): When `TEST_RULE_VERSION` or `REDACTION_RULE_VERSION`
+        // changes, migrate `is_test` flags and scrub stored text fields in-place on Tantivy
+        // without re-embedding a single vector in `vectors.bin`.
+        let current_redact_ver = crate::ops_memory::REDACTION_RULE_VERSION;
         let stale_test_repos: HashSet<String> = persisted
             .repos
             .iter()
             .filter(|(_, m)| m.test_rule_version != TEST_RULE_VERSION)
             .map(|(k, _)| k.clone())
             .collect();
-        if !stale_test_repos.is_empty() {
+        let stale_redact_repos: HashSet<String> = persisted
+            .repos
+            .iter()
+            .filter(|(_, m)| m.redaction_rule_version != current_redact_ver)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !stale_test_repos.is_empty() || !stale_redact_repos.is_empty() {
             let mut vectors_changed = false;
             for repo_ci in &stale_test_repos {
                 if vectors.sync_test_flags(repo_ci, |rel, kind| {
@@ -813,6 +824,7 @@ impl CodeStore {
                 }
             }
             let mut to_rewrite: Vec<CodeSymbolRecord> = Vec::new();
+            let mut file_cache: HashMap<(String, String), (Vec<String>, bool)> = HashMap::new();
             let searcher = reader.searcher();
             for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
                 for doc_id in 0..seg_reader.max_doc() {
@@ -822,20 +834,96 @@ impl CodeStore {
                     let addr = tantivy::DocAddress::new(seg_ord as u32, doc_id);
                     if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
                         if let Some(mut rec) = doc_to_record(&doc, fields) {
-                            if stale_test_repos.contains(&rec.repo.to_lowercase()) {
+                            let repo_ci = rec.repo.to_lowercase();
+                            let mut dirty = false;
+                            if stale_test_repos.contains(&repo_ci) {
                                 let next_is_test =
                                     rec.kind == "test" || parser::is_test_path_any(&rec.file_path);
                                 if rec.is_test != next_is_test {
                                     rec.is_test = next_is_test;
-                                    to_rewrite.push(rec);
+                                    dirty = true;
                                 }
+                            }
+                            if stale_redact_repos.contains(&repo_ci) {
+                                let file_had_redaction = persisted
+                                    .repos
+                                    .get(&repo_ci)
+                                    .map(|meta| {
+                                        let key = (repo_ci.clone(), rec.file_path.clone());
+                                        file_cache
+                                            .entry(key)
+                                            .or_insert_with(|| {
+                                                fs::read(Path::new(&meta.root).join(&rec.file_path))
+                                                    .ok()
+                                                    .map(|b| {
+                                                        let raw = String::from_utf8_lossy(&b);
+                                                        let (clean, did) =
+                                                            crate::ops_memory::redact_secrets(&raw);
+                                                        let lines = clean
+                                                            .lines()
+                                                            .map(str::to_owned)
+                                                            .collect();
+                                                        (lines, did)
+                                                    })
+                                                    .unwrap_or_else(|| (Vec::new(), false))
+                                            })
+                                            .1
+                                    })
+                                    .unwrap_or(false);
+                                let (sig, s1) = crate::ops_memory::redact_secrets(&rec.signature);
+                                let (doc_s, s2) = crate::ops_memory::redact_secrets(&rec.doc);
+                                let (str_toks, s3) =
+                                    crate::ops_memory::redact_secrets(&rec.string_tokens);
+                                let had_prior_mask = rec.signature.contains("[REDACTED_SECRET]")
+                                    || rec.doc.contains("[REDACTED_SECRET]")
+                                    || rec.string_tokens.contains("[REDACTED_SECRET]");
+                                if s1 || s2 || s3 || file_had_redaction || had_prior_mask {
+                                    rec.signature = sig;
+                                    rec.doc = doc_s;
+                                    rec.string_tokens = str_toks;
+                                    if file_had_redaction || had_prior_mask {
+                                        if let Some((lines, _)) = file_cache
+                                            .get(&(repo_ci.clone(), rec.file_path.clone()))
+                                        {
+                                            let start =
+                                                rec.line_start.saturating_sub(1).min(lines.len());
+                                            let end = rec.line_end.min(lines.len()).max(start);
+                                            let clean_slice = lines[start..end].join("\n");
+                                            if let Some(first_line) = lines.get(start) {
+                                                if rec.signature.contains("[REDACTED_SECRET]")
+                                                    || crate::ops_memory::redact_secrets(first_line)
+                                                        .1
+                                                {
+                                                    rec.signature = first_line
+                                                        .trim()
+                                                        .chars()
+                                                        .take(180)
+                                                        .collect();
+                                                }
+                                            }
+                                            let code_only =
+                                                embedder::strip_ui_string_literals(&clean_slice);
+                                            rec.body_tokens =
+                                                extract_unique_body_tokens(&code_only, 3_000);
+                                            let raw_strings = embedder::extract_string_literals(
+                                                &clean_slice,
+                                                2_000,
+                                            );
+                                            rec.string_tokens =
+                                                extract_unique_body_tokens(&raw_strings, 1_200);
+                                        }
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                            if dirty {
+                                to_rewrite.push(rec);
                             }
                         }
                     }
                 }
             }
             if !to_rewrite.is_empty() {
-                let mut file_cache: HashMap<(String, String), Vec<String>> = HashMap::new();
                 let mut writer = index.writer_with_num_threads(1, 30 * 1024 * 1024)?;
                 for rec in &to_rewrite {
                     let repo_ci = rec.repo.to_lowercase();
@@ -845,16 +933,16 @@ impl CodeStore {
                         .get(&repo_ci)
                         .and_then(|meta| {
                             let key = (repo_ci.clone(), rec.file_path.clone());
-                            let lines = file_cache.entry(key).or_insert_with(|| {
+                            let (lines, _) = file_cache.entry(key).or_insert_with(|| {
                                 fs::read(Path::new(&meta.root).join(&rec.file_path))
                                     .ok()
                                     .map(|b| {
-                                        String::from_utf8_lossy(&b)
-                                            .lines()
-                                            .map(str::to_owned)
-                                            .collect()
+                                        let raw = String::from_utf8_lossy(&b);
+                                        let (clean, did) = crate::ops_memory::redact_secrets(&raw);
+                                        let lines = clean.lines().map(str::to_owned).collect();
+                                        (lines, did)
                                     })
-                                    .unwrap_or_default()
+                                    .unwrap_or_else(|| (Vec::new(), false))
                             });
                             if lines.is_empty() {
                                 return None;
@@ -874,9 +962,10 @@ impl CodeStore {
             if vectors_changed {
                 let _ = vectors.save(dir);
             }
-            for repo_ci in &stale_test_repos {
+            for repo_ci in stale_test_repos.union(&stale_redact_repos) {
                 if let Some(meta) = persisted.repos.get_mut(repo_ci) {
                     meta.test_rule_version = TEST_RULE_VERSION;
+                    meta.redaction_rule_version = current_redact_ver;
                 }
             }
             let _ = persist_meta(dir, &persisted.repos);
@@ -1524,6 +1613,7 @@ impl CodeStore {
                             indexed_at: now_ts,
                             nothing_to_embed,
                             test_rule_version: TEST_RULE_VERSION,
+                            redaction_rule_version: crate::ops_memory::REDACTION_RULE_VERSION,
                         }),
                     ));
                 } else {

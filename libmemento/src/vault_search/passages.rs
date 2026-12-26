@@ -20,7 +20,7 @@ use tantivy::{IndexWriter, TantivyDocument};
 use super::doc_extract::{self, DocFormat};
 use super::{create_index, notes, query, Filters, Note, RefreshOptions, VaultIndex};
 use crate::lang_stem;
-use crate::ops_memory::redact::redact_secrets;
+use crate::ops_memory::redact::{redact_secrets, REDACTION_RULE_VERSION};
 
 /// Bump when passages must be rebuilt because their content or fields changed.
 const FORMAT_VERSION: u32 = 5;
@@ -88,6 +88,8 @@ pub struct TextHit {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TextMeta {
     version: u32,
+    #[serde(default)]
+    redaction_rule_version: u32,
     repos: BTreeMap<String, RepoTexts>,
 }
 
@@ -316,7 +318,10 @@ impl TextIndex {
         let stored = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TextMeta>(&bytes).ok())
-            .filter(|meta| meta.version == FORMAT_VERSION);
+            .filter(|meta| {
+                meta.version == FORMAT_VERSION
+                    && meta.redaction_rule_version == REDACTION_RULE_VERSION
+            });
         if let Some(meta) = stored {
             return Ok(meta);
         }
@@ -326,6 +331,7 @@ impl TextIndex {
         }
         Ok(TextMeta {
             version: FORMAT_VERSION,
+            redaction_rule_version: REDACTION_RULE_VERSION,
             repos: BTreeMap::new(),
         })
     }

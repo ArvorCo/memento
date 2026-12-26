@@ -32,7 +32,7 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use uuid::Uuid;
 
 pub use cache::{ToolCache, ToolCacheEntry, ToolCacheStats};
-pub use redact::redact_secrets;
+pub use redact::{redact_secrets, REDACTION_RULE_VERSION};
 
 const TOKENIZER_NAME: &str = "ops_folded";
 const RECORDS_FILENAME: &str = "ops_records.json";

@@ -36,7 +36,7 @@ use tantivy::{
 };
 
 use crate::lang_stem::DetectedLang;
-use crate::ops_memory::redact_secrets;
+use crate::ops_memory::{redact_secrets, REDACTION_RULE_VERSION};
 
 pub use notes::RefreshOptions;
 pub use passages::{TextHit, TextIndex, TextStats, MAX_TEXT_BYTES};
@@ -47,7 +47,7 @@ const STEM_TOKENIZER_NAME: &str = "vault_stemmed_ws";
 const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
-/// Raise it when the masking rules change, so that every note is read again.
+/// Raise it when the index schema/layout changes, so that every note is read again.
 const NOTES_VERSION: u32 = 5;
 
 #[derive(Debug, Default, Serialize)]
@@ -63,6 +63,10 @@ struct VaultMeta {
     root: String,
     #[serde(default)]
     version: u32,
+    #[serde(default)]
+    redaction_rule_version: u32,
+    #[serde(default)]
+    smart: bool,
     fingerprints: HashMap<String, String>,
 }
 
@@ -580,12 +584,15 @@ impl VaultIndex {
                 let fresh = VaultMeta {
                     root: root_text,
                     version: NOTES_VERSION,
+                    redaction_rule_version: REDACTION_RULE_VERSION,
+                    smart: options.exclude_private || options.exclude_generated,
                     fingerprints: HashMap::new(),
                 };
                 (index, fields, fresh)
             };
 
-        let outdated = meta.version != NOTES_VERSION;
+        let outdated =
+            meta.version != NOTES_VERSION || meta.redaction_rule_version != REDACTION_RULE_VERSION;
         if outdated && index.schema() != build_schema(false).0 {
             if let Some(counts) = Self::replace_older_layout(&index, database, &root, options)? {
                 return Ok(counts);
@@ -785,6 +792,8 @@ impl VaultIndex {
         }
 
         meta.version = NOTES_VERSION;
+        meta.redaction_rule_version = REDACTION_RULE_VERSION;
+        meta.smart = options.exclude_private || options.exclude_generated;
         meta.fingerprints = next_fingerprints;
         let tmp_root = database.join(".vault_root.txt.tmp");
         fs::write(&tmp_root, &meta.root)?;
@@ -836,6 +845,7 @@ impl VaultIndex {
         Ok(Some(counts))
     }
 
+    /// Open a vault index in read-only mode without refreshing it on disk.
     pub fn open(database: &Path) -> Result<Self> {
         let index = Index::open_in_dir(database).with_context(|| {
             format!(
@@ -855,6 +865,43 @@ impl VaultIndex {
             reader,
             fields,
         })
+    }
+
+    /// Open a vault index, automatically refreshing it in-place first when its persisted
+    /// `NOTES_VERSION` or `REDACTION_RULE_VERSION` is older than the current binary so
+    /// searches and preflight never serve stale unredacted text after an upgrade.
+    pub fn open_up_to_date(database: &Path) -> Result<Self> {
+        let meta_path = database.join(META_FILENAME);
+        let outdated_root = fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VaultMeta>(&bytes).ok())
+            .filter(|meta| {
+                (meta.version != NOTES_VERSION
+                    || meta.redaction_rule_version != REDACTION_RULE_VERSION)
+                    && Path::new(&meta.root).is_dir()
+            });
+        if let Some(meta) = outdated_root {
+            let opts = if meta.smart {
+                RefreshOptions::smart_vault()
+            } else {
+                RefreshOptions::default()
+            };
+            let _ = Self::refresh_with_options(database, Path::new(&meta.root), &opts);
+        }
+        Self::open(database)
+    }
+
+    /// Returns `true` when the persisted `vault_meta.json` belongs to an older notes layout
+    /// or `REDACTION_RULE_VERSION`.
+    pub fn is_outdated(&self) -> bool {
+        let meta_path = self.dir.join(META_FILENAME);
+        let Ok(bytes) = fs::read(&meta_path) else {
+            return false;
+        };
+        let Ok(meta) = serde_json::from_slice::<VaultMeta>(&bytes) else {
+            return false;
+        };
+        meta.version != NOTES_VERSION || meta.redaction_rule_version != REDACTION_RULE_VERSION
     }
 
     /// Reload index reader to pick up newly committed segments without reopening mmap handles.
@@ -1264,14 +1311,14 @@ impl VaultIndex {
                 let snip = tg.snippet_from_doc(&doc);
                 if !snip.highlighted().is_empty() {
                     count += snip.highlighted().len();
-                    note.title_match = Some(format_snippet_markers(&snip));
+                    note.title_match = Some(redact_secrets(&format_snippet_markers(&snip)).0);
                 }
             }
             if let Some(bg) = body_gen.as_ref() {
                 let snip = bg.snippet_from_doc(&doc);
                 if !snip.highlighted().is_empty() {
                     count += snip.highlighted().len();
-                    note.body_match = Some(format_snippet_markers(&snip));
+                    note.body_match = Some(redact_secrets(&format_snippet_markers(&snip)).0);
                 }
             }
             // If matched only in path or tags, still report at least 1 match.
@@ -2146,14 +2193,14 @@ impl VaultIndex {
 
         Ok(Note {
             path: first_str(self.fields.path_exact),
-            title: first_str(self.fields.title),
+            title: redact_secrets(&first_str(self.fields.title)).0,
             dir: first_str(self.fields.dir_exact),
             subdir: first_str(self.fields.subdir_exact),
             tags: all_str(self.fields.tags_exact),
             links: all_str(self.fields.links),
             mtime: first_i64(self.fields.mtime),
             size: first_i64(self.fields.size),
-            excerpt: first_str(self.fields.excerpt),
+            excerpt: redact_secrets(&first_str(self.fields.excerpt)).0,
             title_match: None,
             body_match: None,
             match_count: None,
@@ -2682,6 +2729,84 @@ mod tests {
                 "notes/t7_scattered_stemmed.md",
             ],
             "expected strict 7-tier Fibonacci relevance order, got {ranked:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0416_item1b_vault_index_open_auto_refreshes_outdated_redaction_version() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        fs::create_dir_all(&root)?;
+        fs::write(
+            root.join("redis_note.md"),
+            "# Cache redis://:ZxStaleSearch88@cache\n\nConexao principal do cache.\n",
+        )?;
+
+        let db = dir.path().join("vault.tantivy");
+        VaultIndex::refresh(&db, &root)?;
+
+        // Simulate an older 0.4.14 vault index where `vault_meta.json` has an older version
+        // and the stored Tantivy doc still contains the unredacted secret in title/body.
+        let meta_path = db.join(META_FILENAME);
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        meta_val["version"] = serde_json::json!(4);
+        meta_val
+            .as_object_mut()
+            .unwrap()
+            .remove("redaction_rule_version");
+        fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        {
+            let index = Index::open_in_dir(&db)?;
+            register_tokenizers(&index);
+            let fields = fields_from_schema(&index.schema())?;
+            let mut writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 20_000_000)?;
+            writer.delete_all_documents()?;
+            let mut doc = TantivyDocument::new();
+            doc.add_text(fields.path_exact, "redis_note.md");
+            doc.add_text(fields.path_ci, "redis_note.md");
+            doc.add_text(fields.path_text, "redis_note.md");
+            doc.add_text(fields.title, "Cache redis://:ZxStaleSearch88@cache");
+            doc.add_text(fields.dir_exact, "");
+            doc.add_text(fields.subdir_exact, "");
+            doc.add_text(fields.excerpt, "Cache redis://:ZxStaleSearch88@cache");
+            doc.add_text(
+                fields.body,
+                "Cache redis://:ZxStaleSearch88@cache Conexao principal",
+            );
+            doc.add_i64(fields.mtime, 1);
+            doc.add_i64(fields.size, 64);
+            writer.add_document(doc)?;
+            writer.commit()?;
+        }
+
+        // Opening the index with `open_up_to_date` (used by `memento search` and `mementod`)
+        // WITHOUT manually running `search index` must automatically refresh the outdated
+        // redaction version AND never return the leaked secret!
+        let opened = VaultIndex::open_up_to_date(&db)?;
+        let mut hits = opened.search("Conexao principal", &Filters::default(), None, None)?;
+        opened.excerpts(&mut hits)?;
+        assert!(!hits.is_empty(), "expected note hit after auto-refresh");
+        for n in &hits {
+            assert!(
+                !n.title.contains("ZxStaleSearch88")
+                    && !n.excerpt.contains("ZxStaleSearch88")
+                    && !n.body_match.as_deref().unwrap_or("").contains("ZxStaleSearch88")
+                    && !n.title_match.as_deref().unwrap_or("").contains("ZxStaleSearch88"),
+                "Item 1b: outdated vault index leaked secret: title={:?} excerpt={:?} body_match={:?}",
+                n.title,
+                n.excerpt,
+                n.body_match
+            );
+        }
+        // Searching for the old raw secret string must ALSO find 0 matches because the index
+        // was refreshed on open!
+        let leak_hits = opened.search("ZxStaleSearch88", &Filters::default(), None, None)?;
+        assert!(
+            leak_hits.is_empty(),
+            "Item 1b: raw secret must be purged from index on version upgrade, got {} hits",
+            leak_hits.len()
         );
         Ok(())
     }

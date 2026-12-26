@@ -5,6 +5,40 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-26
+
+### Fixed
+
+- added a shared monotonic `REDACTION_RULE_VERSION` across vault graph disk caches (bumping
+  magic to `MMVG0004`), vault search indexes (`vault_meta.json`), project text passage indexes
+  (`text_meta.json`), session metadata (`sessions_meta.json`), and code repository metadata
+  (`repo_meta.json`) so upgrading Memento automatically refreshes stale cached text, note
+  titles, and session summaries without recomputing dense embeddings or requiring `--no-cache`
+  or manual re-indexing
+- preserved UI guidance phrases like `passphrase: leave empty`, `passphrase: leave blank`, and
+  `frase secreta: deixe em branco` from false secret redaction while continuing to redact real
+  multi-word passphrases
+- expanded the short-query technical glossary (`excluir modelo baixado`, `validar formulário`,
+  `cola de trabajos`, plus post-noun adjective reordering) and shielded `downloads` plus
+  Romance software nouns (`fila`/`cola` -> `queue`, `pruebas` -> `tests`) before MarianMT so
+  longer queries like `onde a fila de downloads é limitada` translate accurately
+  (`Where is the queue of downloads limited?`)
+
+### Security
+
+- expanded secret redaction to 9 additional credential formats (with 3+ innocent phrase
+  controls per format): `LDAP_BIND_PW=...` (and contextual `*pw` variables), driver-qualified
+  database URLs (`mysql+pymysql://...`, `postgresql+asyncpg://...`), `keytool`/`jarsigner`
+  password flags (`-storepass`, `-keypass`, etc.), `sqlcmd`/`bcp` `-P`, `rclone obscure`,
+  Doppler tokens (`dp.st....`), Windows `net use` passwords (before and after `/user:`),
+  space-separated `senha <secret>` (`wifi: rede Casa, senha ...`), and physical/entry numeric
+  codes (`o código do alarme é 123456`, `código do portão`)
+- added redaction for edge-case Python credential literals: multi-argument secret constructors
+  (`Credential("app", "literal")`, preserving the 1st label argument), typed secret dictionary
+  values (`dict[str, Credential] = {"a": "literal"}`, preserving keys and non-secret dicts),
+  and Python f-string/byte-string constructor literals (`SecretStr(f"literal")`,
+  `SecretStr(b"literal")`, while preserving pure interpolations like `SecretStr(f"{env_secret}")`)
+
 ## [0.4.15] - 2026-12-26
 
 ### Fixed

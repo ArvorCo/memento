@@ -37,7 +37,7 @@ impl Hybrid {
     /// Open a Tantivy vault index directory (keeps one warm mmap'd IndexReader in RAM).
     pub fn new(index_dir: PathBuf) -> Result<Self> {
         let index_dir = index_dir.canonicalize()?;
-        let index = VaultIndex::open(&index_dir)?;
+        let index = VaultIndex::open_up_to_date(&index_dir)?;
         let root = index.root()?;
         let stamp = read_stamp(&index_dir);
         Ok(Self {
@@ -57,14 +57,21 @@ impl Hybrid {
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("hybrid vault lock poisoned"))?;
-        if guard.stamp != latest {
-            // Reload MVCC segments in place (zero reopening of mmap index!).
-            if guard.index.reload().is_ok() {
+        if guard.stamp != latest || guard.index.is_outdated() {
+            // Reopen triggers automatic in-place refresh when REDACTION_RULE_VERSION changed.
+            if guard.index.is_outdated() {
+                if let Ok(reopened) = VaultIndex::open_up_to_date(&self.index_dir) {
+                    let root = reopened.root()?;
+                    guard.index = Arc::new(reopened);
+                    guard.root = root;
+                    guard.stamp = read_stamp(&self.index_dir);
+                }
+            } else if guard.index.reload().is_ok() {
                 if let Ok(root) = guard.index.root() {
                     guard.root = root;
                 }
                 guard.stamp = latest;
-            } else if let Ok(reopened) = VaultIndex::open(&self.index_dir) {
+            } else if let Ok(reopened) = VaultIndex::open_up_to_date(&self.index_dir) {
                 let root = reopened.root()?;
                 guard.index = Arc::new(reopened);
                 guard.root = root;
@@ -98,18 +105,21 @@ impl Hybrid {
             index.excerpts(&mut rows)?;
             Ok(rows
                 .into_iter()
-                .map(|row| QueryResult {
-                    content: row
+                .map(|row| {
+                    let raw: String = row
                         .body_match
                         .as_deref()
                         .unwrap_or(&row.excerpt)
                         .chars()
                         .filter(|ch| *ch != '\u{e}' && *ch != '\u{f}')
                         .take(4_000)
-                        .collect(),
-                    score: row.score.unwrap_or_default(),
-                    source_path: format!("{PREFIX}{}", row.path),
-                    chunk_index: 0,
+                        .collect();
+                    QueryResult {
+                        content: redact_secrets(&raw).0,
+                        score: row.score.unwrap_or_default(),
+                        source_path: format!("{PREFIX}{}", row.path),
+                        chunk_index: 0,
+                    }
                 })
                 .collect())
         });

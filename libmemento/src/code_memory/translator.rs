@@ -1498,9 +1498,15 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "job"
             | "jobs"
             | "config"
+            | "configs"
             | "download"
+            | "downloads"
+            | "upload"
+            | "uploads"
             | "terminal"
+            | "terminals"
             | "link"
+            | "links"
     )
 }
 
@@ -1631,9 +1637,53 @@ fn short_glossary_lookup(folded: &str) -> Option<(&'static str, bool)> {
         "historico" | "historial" => ("history", false),
         "cabecalho" | "encabezado" => ("header", false),
         "cabecalhos" | "encabezados" => ("headers", false),
+        "modelo" | "modele" => ("model", false),
+        "modelos" | "modeles" => ("models", false),
+        "formulario" | "formulaire" => ("form", false),
+        "formularios" | "formulaires" => ("forms", false),
+        "trabalho" | "trabajo" => ("job", false),
+        "trabalhos" | "trabajos" => ("jobs", false),
+        "baixado" | "baixada" | "baixados" | "baixadas" | "descargado" | "descargada"
+        | "descargados" | "descargadas" => ("downloaded", false),
+        "limitado" | "limitada" | "limitados" | "limitadas" => ("limited", false),
+        "pendente" | "pendentes" | "pendiente" | "pendientes" => ("pending", false),
+        "ativo" | "ativa" | "ativos" | "ativas" | "activo" | "activa" => ("active", false),
+        "arquivado" | "arquivada" | "arquivados" | "arquivadas" | "archivado" | "archivada" => {
+            ("archived", false)
+        }
+        "padrao" | "predeterminado" => ("default", false),
+        "remoto" | "remota" => ("remote", false),
+        "publico" | "publica" => ("public", false),
+        "privado" | "privada" => ("private", false),
+        "invalido" | "invalida" => ("invalid", false),
+        "valido" | "valida" => ("valid", false),
+        "expirado" | "expirada" => ("expired", false),
+        "duplicado" | "duplicada" => ("duplicate", false),
+        "vazio" | "vazia" | "vacio" | "vacia" => ("empty", false),
         _ => return None,
     };
     Some(entry)
+}
+
+fn is_post_noun_adjective(en: &str) -> bool {
+    matches!(
+        en,
+        "downloaded"
+            | "limited"
+            | "pending"
+            | "active"
+            | "archived"
+            | "default"
+            | "local"
+            | "remote"
+            | "public"
+            | "private"
+            | "invalid"
+            | "valid"
+            | "expired"
+            | "duplicate"
+            | "empty"
+    )
 }
 
 fn singularize_noun_modifier(word: &str) -> &str {
@@ -1754,13 +1804,32 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
         return Some(format!("{adj} {head}"));
     }
 
-    Some(
-        content
-            .into_iter()
-            .map(|(w, _)| w)
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    // Reorder Romance `noun + adjective` (`excluir modelo baixado` -> `delete downloaded model`)
+    let mut words: Vec<String> = content.into_iter().map(|(w, _)| w).collect();
+    if words.len() >= 2 {
+        let mut i = 1;
+        while i < words.len() {
+            if is_post_noun_adjective(&words[i]) && !is_post_noun_adjective(&words[i - 1]) {
+                words.swap(i - 1, i);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    Some(words.join(" "))
+}
+
+/// Unambiguous Romance software nouns that MarianMT routinely mistranslates in longer sentences
+/// (e.g. `fila` -> `line`, `pruebas` -> `evidence`), mapped to shielded English technical nouns
+/// before NMT encoding.
+fn romance_mt_noun_override(core: &str) -> Option<&'static str> {
+    match fold_romance_word(core).as_str() {
+        "fila" | "cola" => Some("queue"),
+        "filas" | "colas" => Some("queues"),
+        "pruebas" => Some("tests"),
+        _ => None,
+    }
 }
 
 /// Shield code identifiers, filenames, acronyms, and universal English software loanwords
@@ -1793,9 +1862,12 @@ pub(crate) fn shield_tech_tokens(query: &str) -> (String, Vec<(String, String)>)
         let core = &rest[..core_end];
         let trailing = &rest[core_end..];
 
+        let mapped_override = romance_mt_noun_override(core);
         let should_shield = core.len() >= 2
             && core.chars().any(|c| c.is_ascii_alphabetic())
-            && (is_code_like_token(core) || is_preserved_english_tech_term(core));
+            && (mapped_override.is_some()
+                || is_code_like_token(core)
+                || is_preserved_english_tech_term(core));
 
         if should_shield {
             let mut ph_opt: Option<String> = None;
@@ -1809,7 +1881,8 @@ pub(crate) fn shield_tech_tokens(query: &str) -> (String, Vec<(String, String)>)
             }
             if let Some(ph) = ph_opt {
                 out_parts.push(format!("{leading}{ph}{trailing}"));
-                placeholders.push((ph, core.to_owned()));
+                let restored_tok = mapped_override.unwrap_or(core).to_owned();
+                placeholders.push((ph, restored_tok));
             } else {
                 out_parts.push(raw.to_owned());
             }
@@ -1930,6 +2003,7 @@ pub(crate) fn extract_preserved_identifiers(query: &str) -> Vec<String> {
     out
 }
 
+#[cfg(feature = "onnx")]
 fn contains_term_or_singular(lower_text: &str, term: &str) -> bool {
     let lt = term.to_ascii_lowercase();
     if lower_text.contains(&lt) {
@@ -2950,6 +3024,10 @@ mod tests {
             "limite de tokens",
             "total de tokens",
             "fila de jobs",
+            "onde a fila de downloads é limitada",
+            "excluir modelo baixado",
+            "validar formulário",
+            "cola de trabajos",
         ];
         // Generalization controls (similar Romance short phrases)
         let extra_pt_es = [
@@ -3060,6 +3138,44 @@ mod tests {
     }
 
     #[test]
+    fn tdd_0416_item4_glossary_variants_and_longer_sentence_shielding() {
+        // Short variants now covered deterministically by glossary
+        for (query, expected_terms) in [
+            (
+                "excluir modelo baixado",
+                &["delete", "model", "downloaded"][..],
+            ),
+            ("validar formulário", &["validate", "form"][..]),
+            ("cola de trabajos", &["job", "queue"][..]),
+        ] {
+            assert!(needs_translation(query), "{query:?} must translate");
+            let translated = translate_short_technical_query(query)
+                .unwrap_or_else(|| panic!("expected glossary translation for {query:?}"));
+            let lower = translated.to_ascii_lowercase();
+            for term in expected_terms {
+                assert!(
+                    lower.contains(term),
+                    "Item 4: {query:?} -> {translated:?} missing {term:?}"
+                );
+            }
+        }
+
+        // In longer sentences, tech loanwords like `downloads` and software idioms like
+        // `fila de downloads` must be shielded/normalized before MarianMT so they never turn
+        // into "khaki line".
+        let formatted = format_query_for_mt("onde a fila de downloads é limitada");
+        let (shielded, phs) = shield_tech_tokens(&formatted);
+        assert!(
+            phs.iter().any(|(_, orig)| orig.eq_ignore_ascii_case("downloads")),
+            "expected 'downloads' to be shielded before MarianMT: shielded={shielded:?} phs={phs:?}"
+        );
+        assert!(
+            phs.iter().any(|(_, orig)| orig.eq_ignore_ascii_case("queue")),
+            "expected Romance software noun 'fila' to map to shielded 'queue' before MarianMT: shielded={shielded:?} phs={phs:?}"
+        );
+    }
+
+    #[test]
     #[ignore = "live local MarianMT translator quality + latency benchmark"]
     fn live_marian_translator_pt_to_en() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
@@ -3109,6 +3225,10 @@ mod tests {
             "limite de tokens",
             "total de tokens",
             "fila de jobs",
+            "onde a fila de downloads é limitada",
+            "excluir modelo baixado",
+            "validar formulário",
+            "cola de trabajos",
         ];
         // Warmup
         let _ = tr.translate_to_english("olá mundo")?;

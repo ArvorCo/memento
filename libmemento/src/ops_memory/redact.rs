@@ -6,6 +6,12 @@ use std::sync::OnceLock;
 
 const REDACTED: &str = "[REDACTED_SECRET]";
 
+/// Monotonic version of the secret-redaction and session-summary normalization rules.
+/// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
+/// and session metadata so upgrading Memento automatically refreshes stale cached text
+/// without recomputing dense embeddings.
+pub const REDACTION_RULE_VERSION: u32 = 6;
+
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -14,12 +20,12 @@ fn secret_patterns() -> &'static [Regex] {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
             // Known API key prefixes (OpenAI, Anthropic, HuggingFace, GitHub, AWS, Google, Slack)
             r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{25,}|xox[baprs]-[0-9A-Za-z-]{16,})\b",
-            // Stripe, Supabase, GitLab, npm, SendGrid, and Telegram keys, and JSON Web Tokens
-            r"\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{16,}|sb_secret_[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{32,34}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
+            // Stripe, Supabase, GitLab, npm, SendGrid, Doppler, Telegram keys, and JSON Web Tokens
+            r"\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{16,}|sb_secret_[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|dp\.(?:st|pt|ct|sa|scim|audit)\.(?:[a-z0-9_-]+\.)?[A-Za-z0-9_-]{16,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{32,34}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
             // Bearer / Basic / Token / ApiKey authorization headers
             r"(?i)\b(?:Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{16,}",
-            // URLs with embedded user:password@ (including password-only `redis://:pass@host`)
-            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|https?|ftps?|sftp|ssh|smtps?|imaps?|pop3s?|ldaps?|socks[45]h?|wss?|nats|mssql|cockroachdb)://[^:\s/@]*:[^@\s]{3,}@",
+            // URLs with embedded user:password@ (including driver-qualified `mysql+pymysql://` and password-only `redis://:pass@host`)
+            r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb|rediss?|amqps?|https?|ftps?|sftp|ssh|smtps?|imaps?|pop3s?|ldaps?|socks[45]h?|wss?|nats|mssql|cockroachdb|oracle|clickhouse|snowflake|trino)(?:\+[a-z0-9._-]+)?://[^:\s/@]*:[^@\s]{3,}@",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("valid secret redaction regex"))
@@ -217,6 +223,7 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         "consul",
         "etcd",
         "ldap",
+        "bind",
         "smb",
         "samba",
         "cifs",
@@ -344,6 +351,22 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         "2fa",
         "cofre",
         "banco",
+        "alarme",
+        "alarm",
+        "porta",
+        "portao",
+        "portaria",
+        "fechadura",
+        "cadeado",
+        "interfone",
+        "entrada",
+        "garagem",
+        "gate",
+        "door",
+        "lock",
+        "padlock",
+        "safe",
+        "desbloqueio",
         "access",
         "secret",
         "security",
@@ -451,8 +474,11 @@ fn classify_secret_key(name: &str) -> Option<bool> {
             || (w.ends_with("pass")
                 && w.len() > 4
                 && PASS_CONTEXT.contains(&w.trim_end_matches("pass")))
+            || (w.ends_with("pw")
+                && w.len() > 2
+                && PASS_CONTEXT.contains(&w.trim_end_matches("pw")))
     }) || (words.len() == 1 && words[0] == "pass")
-        || (words.iter().any(|w| w == "pass")
+        || (words.iter().any(|w| matches!(w.as_str(), "pass" | "pw"))
             && words.iter().any(|w| PASS_CONTEXT.contains(&w.as_str())))
         || (words.len() >= 2
             && words.last().is_some_and(|w| w == "auth")
@@ -648,7 +674,7 @@ fn named_secret() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
+            r#"(?i)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|gate|door|lock|padlock|safe|desbloqueio)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
         )
         .expect("valid named secret regex")
     })
@@ -1441,13 +1467,14 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     }
     // Catch typed declarations and PascalCase constructor/container literals initialized with a
     // literal secret (`credential: Credential = "RealSecret99"`, `credential: "Credential" = "literal"`,
-    // `credential: Credential = Credential("literal")`, `secret: SecretStr = SecretStr("literal")`,
-    // `credential: list[Credential] = ["literal"]`, `let token: Option<String> = Some("FakeTok9988")`),
-    // while keeping lowercase getters (`os.getenv("API_TOKEN")`, `env::var("BOT_TOKEN")`) intact.
+    // `credential: Credential = Credential("literal")`, `secret: SecretStr = SecretStr(f"literal")`,
+    // `secret: SecretStr = SecretStr(b"literal")`, `credential: list[Credential] = ["literal"]`,
+    // `let token: Option<String> = Some("FakeTok9988")`), while keeping lowercase getters
+    // (`os.getenv("API_TOKEN")`, `env::var("BOT_TOKEN")`) and pure f-string interpolations intact.
     static TYPED_ASSIGN: OnceLock<Regex> = OnceLock::new();
     let typed_assign = TYPED_ASSIGN.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(\{][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
+            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>(?:[fFbBrRuU]{1,2})?"(?:[^"\\\n]|\\.){4,}"|(?:[fFbBrRuU]{1,2})?'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
         )
         .expect("valid typed assign secret regex")
     });
@@ -1467,7 +1494,10 @@ fn redact_named_secrets(input: &str) -> Option<String> {
             None => return found[0].to_owned(),
         };
         let raw_val = &found["value"];
-        let value = raw_val.trim_matches(['"', '\'', '`']);
+        let (str_prefix, value) = strip_py_string_literal(raw_val);
+        if is_pure_fstring_interpolation(&str_prefix, value) {
+            return found[0].to_owned();
+        }
         if is_bare_pass_key(key) && type_or_ctor_class.is_none() && is_non_secret_pass_value(value)
         {
             return found[0].to_owned();
@@ -1501,7 +1531,256 @@ fn redact_named_secrets(input: &str) -> Option<String> {
             found[0].to_owned()
         }
     });
-    redacted.then(|| step2.into_owned())
+
+    // Catch standalone or multi-argument secret constructor calls such as
+    // `Credential("app", "literal")`, `SecretStr(f"literal")`, `SecretStr(b"literal")`,
+    // preserving a non-secret 1st label argument when multiple positional args are passed
+    // and leaving `SecretStr(f"{env_secret}")` / `Credential(app_name, load_secret())` intact.
+    static SECRET_CTOR_CALL: OnceLock<Regex> = OnceLock::new();
+    let secret_ctor_call = SECRET_CTOR_CALL.get_or_init(|| {
+        Regex::new(
+            r#"(?P<ctor>\b(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\((?P<args>[^()\n]{4,240})\)"#,
+        )
+        .expect("valid secret ctor call regex")
+    });
+    let step3 = secret_ctor_call.replace_all(&step2, |found: &Captures<'_>| {
+        let ctor = &found["ctor"];
+        let base_ctor = ctor
+            .strip_suffix("::new")
+            .or_else(|| ctor.strip_suffix("::from"))
+            .or_else(|| ctor.strip_suffix("::Borrowed"))
+            .or_else(|| ctor.strip_suffix("::Owned"))
+            .unwrap_or(ctor);
+        let leaf_ctor = base_ctor.rsplit(['.', ':']).next().unwrap_or(base_ctor);
+        if classify_secret_key(leaf_ctor).is_none() {
+            return found[0].to_owned();
+        }
+        let args_str = &found["args"];
+        let parts = split_top_level_args(args_str);
+        if parts.is_empty() {
+            return found[0].to_owned();
+        }
+        let multi_arg = parts.len() >= 2;
+        let mut changed = false;
+        let mut out_parts = Vec::with_capacity(parts.len());
+        for (idx, part) in parts.iter().enumerate() {
+            let lead = part.len() - part.trim_start().len();
+            let trail = part.len() - part.trim_end().len();
+            let trimmed = part.trim();
+            if is_py_or_code_string_literal(trimmed) {
+                let (str_prefix, inner) = strip_py_string_literal(trimmed);
+                let is_first_label = multi_arg && idx == 0 && !looks_like_secret_token(inner);
+                if !is_first_label
+                    && inner.len() >= 4
+                    && !is_reference(inner)
+                    && !is_non_secret_word(inner)
+                    && !is_pure_fstring_interpolation(&str_prefix, inner)
+                {
+                    changed = true;
+                    out_parts.push(format!(
+                        "{}{REDACTED}{}",
+                        &part[..lead],
+                        &part[part.len() - trail..]
+                    ));
+                    continue;
+                }
+            }
+            out_parts.push((*part).to_owned());
+        }
+        if changed {
+            redacted = true;
+            format!("{ctor}({})", out_parts.join(","))
+        } else {
+            found[0].to_owned()
+        }
+    });
+
+    // Catch typed secret dictionary / mapping literals such as
+    // `creds: dict[str, Credential] = {"a": "literal"}`, preserving dictionary keys
+    // and leaving non-secret maps like `cfg: dict[str, str] = {"a": "literal"}` intact.
+    static TYPED_SECRET_DICT: OnceLock<Regex> = OnceLock::new();
+    let typed_secret_dict = TYPED_SECRET_DICT.get_or_init(|| {
+        Regex::new(
+            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*:[ \t]*(?P<type_ann>(?:dict|Dict|Mapping|MutableMapping|defaultdict|OrderedDict|HashMap|BTreeMap|Record|Map)[ \t]*[\[<][^\]>\n]{2,80}[\]>])[ \t]*=[ \t]*\{)(?P<body>[^}\n]{3,400})(?P<close>\})"#,
+        )
+        .expect("valid typed secret dict regex")
+    });
+    static DICT_KV_LIT: OnceLock<Regex> = OnceLock::new();
+    let dict_kv_lit = DICT_KV_LIT.get_or_init(|| {
+        Regex::new(
+            r#"(?P<kv>(?:"[^"\n]*"|'[^'\n]*'|[A-Za-z0-9_.-]+)[ \t]*:[ \t]*)(?P<val>(?:[fFbBrRuU]{1,2})?"(?:[^"\\\n]|\\.){4,}"|(?:[fFbBrRuU]{1,2})?'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
+        )
+        .expect("valid dict kv literal regex")
+    });
+    let step4 = typed_secret_dict.replace_all(&step3, |found: &Captures<'_>| {
+        let type_ann = &found["type_ann"];
+        if classify_secret_key(type_ann).is_none() {
+            return found[0].to_owned();
+        }
+        let mut dict_changed = false;
+        let new_body = dict_kv_lit.replace_all(&found["body"], |kv_found: &Captures<'_>| {
+            let (str_prefix, inner) = strip_py_string_literal(&kv_found["val"]);
+            if inner.len() >= 4
+                && !is_reference(inner)
+                && !is_non_secret_word(inner)
+                && !is_pure_fstring_interpolation(&str_prefix, inner)
+            {
+                dict_changed = true;
+                format!("{}{REDACTED}", &kv_found["kv"])
+            } else {
+                kv_found[0].to_owned()
+            }
+        });
+        if dict_changed {
+            redacted = true;
+            format!("{}{new_body}{}", &found["prefix"], &found["close"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    redacted.then(|| step4.into_owned())
+}
+
+/// Strip an optional Python string prefix (`f`, `b`, `r`, `u`, `rf`, `fr`, `rb`, `br`)
+/// and surrounding quotes, returning `(lowercase_prefix, inner_str)`.
+fn strip_py_string_literal(raw: &str) -> (String, &str) {
+    let quote_idx = raw.find(['"', '\'', '`']).unwrap_or(0);
+    let str_prefix = raw[..quote_idx].to_ascii_lowercase();
+    let inner = raw[quote_idx..].trim_matches(['"', '\'', '`']);
+    (str_prefix, inner)
+}
+
+/// True when `trimmed` is a single-quoted, double-quoted, or backtick string literal
+/// (optionally prefixed with Python string flags like `f"..."` or `b"..."`).
+fn is_py_or_code_string_literal(trimmed: &str) -> bool {
+    let quote_idx = match trimmed.find(['"', '\'', '`']) {
+        Some(idx) => idx,
+        None => return false,
+    };
+    let prefix = &trimmed[..quote_idx];
+    if prefix.len() > 2
+        || !prefix
+            .bytes()
+            .all(|b| matches!(b, b'f' | b'F' | b'b' | b'B' | b'r' | b'R' | b'u' | b'U'))
+    {
+        return false;
+    }
+    let quoted = &trimmed[quote_idx..];
+    quoted.len() >= 2
+        && ((quoted.starts_with('"') && quoted.ends_with('"'))
+            || (quoted.starts_with('\'') && quoted.ends_with('\''))
+            || (prefix.is_empty() && quoted.starts_with('`') && quoted.ends_with('`')))
+}
+
+/// True when an f-string consists solely of `{expr}` interpolations with no literal characters
+/// outside braces (e.g. `f"{env_secret}"`), so dynamic secret loads are not over-masked.
+fn is_pure_fstring_interpolation(str_prefix: &str, inner: &str) -> bool {
+    if !str_prefix.contains('f') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut literal_chars = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            c if depth == 0 && !c.is_whitespace() => literal_chars += 1,
+            _ => {}
+        }
+    }
+    literal_chars == 0
+}
+
+/// Split an argument list by top-level commas outside quotes.
+fn split_top_level_args(args: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in args.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => in_quote = Some(ch),
+            ',' => {
+                parts.push(&args[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    parts
+}
+
+/// True for UI/CLI guidance phrases like `"leave empty"`, `"leave blank"`, `"deixe em branco"`,
+/// `"press enter to skip"`, `"not required"` — provided the text contains no digits or secret symbols.
+fn is_passphrase_ui_instruction(value: &str) -> bool {
+    if value.contains(|c: char| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '+' | '=' | '~'
+            )
+    }) {
+        return false;
+    }
+    let words: Vec<String> = value
+        .split_whitespace()
+        .map(|w| fold_ascii_word(w.trim_matches(|c: char| !c.is_alphanumeric())))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    (matches!(
+        words[0].as_str(),
+        "leave" | "keep" | "deixe" | "deixar" | "mantenha" | "manter" | "deje" | "dejar"
+    ) && words[1..].iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "empty"
+                | "blank"
+                | "vazio"
+                | "vazia"
+                | "branco"
+                | "vacio"
+                | "vacia"
+                | "blanco"
+                | "unset"
+                | "none"
+                | "null"
+        )
+    })) || (matches!(
+        words[0].as_str(),
+        "press" | "hit" | "pressione" | "aperte" | "presione"
+    ) && words[1..]
+        .iter()
+        .any(|w| matches!(w.as_str(), "enter" | "return" | "skip" | "continue")))
+        || (matches!(words[0].as_str(), "no" | "not" | "sem" | "nao" | "sin")
+            && words[1..].iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "passphrase"
+                        | "password"
+                        | "senha"
+                        | "frase"
+                        | "required"
+                        | "needed"
+                        | "set"
+                        | "configured"
+                        | "necessaria"
+                        | "obrigatoria"
+                )
+            }))
 }
 
 /// Mask multi-word secret phrases (`frase secreta: ...`, `passphrase: ...`, `secret phrase: ...`,
@@ -1527,7 +1806,7 @@ fn redact_secret_phrases(input: &str) -> Option<String> {
             return found[0].to_owned();
         }
         let first_word = value.split_whitespace().next().unwrap_or("");
-        if !was_quoted && is_non_secret_word(first_word) {
+        if !was_quoted && (is_non_secret_word(first_word) || is_passphrase_ui_instruction(value)) {
             return found[0].to_owned();
         }
         let prefix_trimmed = prefix.trim_end();
@@ -1596,7 +1875,7 @@ fn redact_told_passwords(input: &str) -> Option<String> {
     static PHRASE_SEP: OnceLock<Regex> = OnceLock::new();
     let phrase_sep = PHRASE_SEP.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:wifi|cofre|banco|ssh|gpg|pgp)|(?:ssh|gpg|pgp)[ \t_-]?key)|(?P<barepass>pass)|(?P<pin>pin(?:[ \t]+(?:(?:de|do|da|dos|das|del|of|for)[ \t]+)?(?:cofre|acesso|acceso|banco|vault|safe|cart[aã]o|card|conta|app|seguran[cç]a|mestre|master|desbloqueio|unlock|sim|puk))?)|(?P<code>c[oó]digo[ \t]+(?:(?:de|do|da|del)[ \t]+)?(?:acesso|acceso|secreto|seguran[cç]a|seguridad|recupera[cç][aã]o|cofre|2fa|mfa|otp|totp)|(?:access|secret|security|recovery|backup|2fa|mfa|otp|totp)[ \t_-]?code)|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|acceso|segredo|mestra|maestra|master)|(?:api|access|secret|private)[ \t_-]?key|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[ \t]+(?:(?:(?:foi|fue)[ \t]+)?(?:trocad[ao]|alterad[ao]|mudad[ao]|atualizad[ao]|definid[ao]|redefinid[ao]|configurad[ao]|cambiad[ao])[ \t]+(?:para|por|pra|a)|(?:(?:was|got|has[ \t]+been)[ \t]+)?(?:changed|updated|reset|set|switched|rotated)[ \t]+to|(?:was[ \t]+)?replaced[ \t]+with|should[ \t]+be|must[ \t]+be|will[ \t]+be|needs[ \t]+to[ \t]+be|has[ \t]+to[ \t]+be|(?:is|was)[ \t]+set[ \t]+to|is[ \t]+still|remains|stays|deve[ \t]+ser|vai[ \t]+ser|precisa[ \t]+ser|tem[ \t]+que[ \t]+ser|passa[ \t]+a[ \t]+ser|passou[ \t]+a[ \t]+ser|continua[ \t]+sendo|continua|segue[ \t]+sendo|permanece|debe[ \t]+ser|va[ \t]+a[ \t]+ser|sigue[ \t]+siendo|agora[ \t]+é|is[ \t]+now|ficou|virou|ser[aá]|became|é|eh|is|es|era|was)[ \t]+|[ \t]*(?:->|→|=>|[:=])[ \t]*|,[ \t]+))(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[0-9]{4,12}\b|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
+            r#"(?i)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:wifi|cofre|banco|ssh|gpg|pgp)|(?:ssh|gpg|pgp)[ \t_-]?key)|(?P<barepass>pass)|(?P<pin>pin(?:[ \t]+(?:(?:de|do|da|dos|das|del|of|for)[ \t]+)?(?:cofre|acesso|acceso|banco|vault|safe|cart[aã]o|card|conta|app|seguran[cç]a|mestre|master|desbloqueio|unlock|sim|puk))?)|(?P<code>c[oó]digo[ \t]+(?:(?:de|do|da|del)[ \t]+)?(?:acesso|acceso|secreto|seguran[cç]a|seguridad|recupera[cç][aã]o|cofre|2fa|mfa|otp|totp|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|desbloqueio)|(?:access|secret|security|recovery|backup|2fa|mfa|otp|totp|alarm|door|gate|lock|padlock|safe|unlock)[ \t_-]?code)|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|acceso|segredo|mestra|maestra|master)|(?:api|access|secret|private)[ \t_-]?key|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[ \t]+(?:(?:(?:foi|fue)[ \t]+)?(?:trocad[ao]|alterad[ao]|mudad[ao]|atualizad[ao]|definid[ao]|redefinid[ao]|configurad[ao]|cambiad[ao])[ \t]+(?:para|por|pra|a)|(?:(?:was|got|has[ \t]+been)[ \t]+)?(?:changed|updated|reset|set|switched|rotated)[ \t]+to|(?:was[ \t]+)?replaced[ \t]+with|should[ \t]+be|must[ \t]+be|will[ \t]+be|needs[ \t]+to[ \t]+be|has[ \t]+to[ \t]+be|(?:is|was)[ \t]+set[ \t]+to|is[ \t]+still|remains|stays|deve[ \t]+ser|vai[ \t]+ser|precisa[ \t]+ser|tem[ \t]+que[ \t]+ser|passa[ \t]+a[ \t]+ser|passou[ \t]+a[ \t]+ser|continua[ \t]+sendo|continua|segue[ \t]+sendo|permanece|debe[ \t]+ser|va[ \t]+a[ \t]+ser|sigue[ \t]+siendo|agora[ \t]+é|is[ \t]+now|ficou|virou|ser[aá]|became|é|eh|is|es|era|was)[ \t]+|[ \t]*(?:->|→|=>|[:=])[ \t]*|,[ \t]+))(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[0-9]{4,12}\b|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
         )
         .expect("valid told secret regex")
     });
@@ -1627,6 +1906,13 @@ fn redact_told_passwords(input: &str) -> Option<String> {
             r#"(?i)(?P<prefix>\b(?:password|passphrase|senha|contrase[nñ]a|credencial|credential|chave[ \t]+(?:(?:de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|wifi|cofre|banco|segredo|ssh|gpg|pgp)|(?:api|access|secret|private|ssh)[ \t_-]?key|token|pin[ \t]+(?:(?:de|do|da)[ \t]+)?(?:cofre|acesso|banco|vault|safe)|c[oó]digo[ \t]+(?:(?:de|do|da)[ \t]+)?(?:acesso|secreto)|frase[ \t]+secreta)(?:[ \t]+(?:de|do|da|dos|das|of|for)[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,2}[ \t]+)(?P<raw>`[^`\n]{4,}`)"#,
         )
         .expect("valid bare backtick secret regex")
+    });
+    static BARE_PW_SPACE: OnceLock<Regex> = OnceLock::new();
+    let bare_pw_space = BARE_PW_SPACE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\b(?:senha|password|passwd|contrase[nñ]a)[ \t]+)(?P<raw>[^\s'"`,;}{)(\]\[|]{6,})"#,
+        )
+        .expect("valid bare pw space regex")
     });
 
     let mut redacted = false;
@@ -1870,7 +2156,30 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         }
     });
 
-    redacted.then(|| step4.into_owned())
+    let step5 = bare_pw_space.replace_all(&step4, |found: &Captures<'_>| {
+        let whole = found.get(0).map_or(0..0, |all| all.range());
+        let raw = &found["raw"];
+        let value = raw
+            .trim_matches(['"', '\'', '`', '*'])
+            .trim_end_matches(['.', ',', ';']);
+        if looks_like_code_call_or_path(value, &step4[whole.end..], true)
+            || is_non_secret_auth_scheme(value)
+        {
+            return found[0].to_owned();
+        }
+        if looks_like_secret_token(value) {
+            redacted = true;
+            let trailing_punct = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .strip_prefix(value)
+                .unwrap_or("");
+            format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+
+    redacted.then(|| step5.into_owned())
 }
 
 /// Mask credentials passed via common CLI flags (`mysql -p...`, `sshpass -p ...`,
@@ -1982,6 +2291,46 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         )
         .expect("valid openssl -k regex")
     });
+    static KEYTOOL_CMD: OnceLock<Regex> = OnceLock::new();
+    let keytool_cmd = KEYTOOL_CMD.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:keytool|jarsigner)\b[^\n|;&]{0,300}")
+            .expect("valid keytool cmd regex")
+    });
+    static KEYTOOL_FLAG: OnceLock<Regex> = OnceLock::new();
+    let keytool_flag = KEYTOOL_FLAG.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\s-(?:storepass|keypass|srcstorepass|srckeypass|deststorepass|destkeypass|new)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid keytool flag regex")
+    });
+    static SQLCMD_P: OnceLock<Regex> = OnceLock::new();
+    let sqlcmd_p = SQLCMD_P.get_or_init(|| {
+        Regex::new(
+            r#"(?P<prefix>(?i:\b(?:sqlcmd|bcp|osql|tsql)\b)[^\n|;&]{0,200}\s-P(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid sqlcmd -P regex")
+    });
+    static RCLONE_OBSCURE: OnceLock<Regex> = OnceLock::new();
+    let rclone_obscure = RCLONE_OBSCURE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\brclone\s+(?:-[A-Za-z0-9-]+(?:=\S+)?\s+){0,4}obscure\s+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid rclone obscure regex")
+    });
+    static NET_USE_BEFORE_USER: OnceLock<Regex> = OnceLock::new();
+    let net_use_before_user = NET_USE_BEFORE_USER.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid net use before user regex")
+    });
+    static NET_USE_AFTER_USER: OnceLock<Regex> = OnceLock::new();
+    let net_use_after_user = NET_USE_AFTER_USER.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+/user:(?:"[^"\n]+"|\S+)\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid net use after user regex")
+    });
     static CLI_LONG_FLAG: OnceLock<Regex> = OnceLock::new();
     let cli_long_flag = CLI_LONG_FLAG.get_or_init(|| {
         Regex::new(
@@ -2062,12 +2411,69 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         http_auth,
         redis_a,
         openssl_k,
+        sqlcmd_p,
         cli_long_flag,
         herestring_secret,
     ] {
         let next = re.replace_all(&cur, |found: &Captures<'_>| {
             let val = found["val"].trim_matches(['\'', '"']);
             if !is_reference(val) && !is_non_secret_word(val) {
+                redacted = true;
+                format!("{}{REDACTED}", &found["prefix"])
+            } else {
+                found[0].to_owned()
+            }
+        });
+        if let std::borrow::Cow::Owned(s) = next {
+            cur = s;
+        }
+    }
+
+    let keytool_next = keytool_cmd.replace_all(&cur, |cmd_found: &Captures<'_>| {
+        let mut cmd_changed = false;
+        let scrubbed = keytool_flag.replace_all(&cmd_found[0], |found: &Captures<'_>| {
+            let val = found["val"].trim_matches(['\'', '"']);
+            if !is_reference(val) && !is_non_secret_word(val) {
+                cmd_changed = true;
+                format!("{}{REDACTED}", &found["prefix"])
+            } else {
+                found[0].to_owned()
+            }
+        });
+        if cmd_changed {
+            redacted = true;
+            scrubbed.into_owned()
+        } else {
+            cmd_found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = keytool_next {
+        cur = s;
+    }
+
+    let rclone_next = rclone_obscure.replace_all(&cur, |found: &Captures<'_>| {
+        let val = found["val"].trim_matches(['\'', '"']);
+        let lower = val.to_ascii_lowercase();
+        let is_doc_word = matches!(
+            lower.as_str(),
+            "format" | "command" | "flag" | "help" | "mode" | "option" | "password" | "passwords"
+        );
+        if !val.starts_with('-') && !is_doc_word && !is_reference(val) && !is_non_secret_word(val) {
+            redacted = true;
+            format!("{}{REDACTED}", &found["prefix"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = rclone_next {
+        cur = s;
+    }
+
+    for re in [net_use_before_user, net_use_after_user] {
+        let next = re.replace_all(&cur, |found: &Captures<'_>| {
+            let val = found["val"].trim_matches(['\'', '"']);
+            if !val.starts_with('/') && val != "*" && !is_reference(val) && !is_non_secret_word(val)
+            {
                 redacted = true;
                 format!("{}{REDACTED}", &found["prefix"])
             } else {
@@ -3342,6 +3748,155 @@ mod tests {
             assert!(
                 !did && clean == safe,
                 "Item 3 false mask on innocent text: {safe:?} -> {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0416_items2_3_4_new_secrets_python_edge_literals_and_passphrase_ui() {
+        // Item 2: 9 new secret formats
+        let secrets = [
+            ("LDAP_BIND_PW=ZxLdapBind01", "ZxLdapBind01"),
+            (
+                "mysql+pymysql://app:ZxPymysql02@db.internal:3306/prod",
+                "ZxPymysql02",
+            ),
+            (
+                "postgresql+asyncpg://svc:ZxAsyncpg02@db.local/app",
+                "ZxAsyncpg02",
+            ),
+            (
+                "keytool -list -keystore app.jks -storepass ZxKeytool03",
+                "ZxKeytool03",
+            ),
+            (
+                "sqlcmd -S db.local -U sa -P ZxSqlcmd04 -Q \"SELECT 1\"",
+                "ZxSqlcmd04",
+            ),
+            ("rclone obscure ZxRclone05", "ZxRclone05"),
+            (
+                "export DOPPLER_TOKEN=dp.st.prd.ZxDopplerToken06AbCdEfGh",
+                "ZxDopplerToken06AbCdEfGh",
+            ),
+            (
+                "token dp.st.ZxDopplerShort06AbCdEfGh12",
+                "ZxDopplerShort06AbCdEfGh12",
+            ),
+            (r"net use Z: \\srv\x ZxNetUse07 /user:app", "ZxNetUse07"),
+            (
+                r"net use \\srv\share /user:corp\app ZxNetUse07b",
+                "ZxNetUse07b",
+            ),
+            ("wifi: rede Casa, senha ZxWifiCasa08", "ZxWifiCasa08"),
+            ("o código do alarme é 123456", "123456"),
+            ("o codigo do portao é 4829", "4829"),
+        ];
+
+        for (text, secret) in secrets {
+            let (clean, did) = redact_secrets(text);
+            assert!(
+                did && !clean.contains(secret),
+                "Item 2 leaked: {text:?} -> {clean:?}"
+            );
+            assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean:?}");
+        }
+
+        // Item 3: 4 edge-case Python literals
+        for (code, secret, keep) in [
+            (
+                r#"Credential("app", "ZxSecondArg01")"#,
+                "ZxSecondArg01",
+                r#"Credential("app", "#,
+            ),
+            (
+                r#"Credential("app", "literal")"#,
+                "literal",
+                r#"Credential("app", "#,
+            ),
+            (
+                r#"creds: dict[str, Credential] = {"a": "ZxDictLit02"}"#,
+                "ZxDictLit02",
+                r#"{"a": "#,
+            ),
+            (
+                r#"creds: dict[str, Credential] = {"a": "literal"}"#,
+                "literal",
+                r#"{"a": "#,
+            ),
+            (
+                r#"secret: SecretStr = SecretStr(f"ZxFstrLit03")"#,
+                "ZxFstrLit03",
+                "SecretStr(",
+            ),
+            (r#"SecretStr(f"literal")"#, "literal", "SecretStr("),
+            (
+                r#"secret: SecretStr = SecretStr(b"ZxBytesLit04")"#,
+                "ZxBytesLit04",
+                "SecretStr(",
+            ),
+            (r#"SecretStr(b"literal")"#, "literal", "SecretStr("),
+        ] {
+            let (clean, did) = redact_secrets(code);
+            assert!(
+                did && !clean.contains(secret) && clean.contains(keep),
+                "Item 3 Python edge literal failed: {code:?} -> {clean:?}"
+            );
+            assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean:?}");
+        }
+
+        // Item 4 + 3 innocent controls per new secret format (ZERO false positives!)
+        let innocent = [
+            // Item 4 passphrase UI instruction
+            "passphrase: leave empty",
+            "passphrase: leave blank",
+            "frase secreta: deixe em branco",
+            // LDAP_BIND_PW
+            "LDAP_BIND_DN=cn=admin,dc=example,dc=com",
+            "LDAP_BASE_DN=dc=example,dc=com",
+            "pw_length=16",
+            // mysql+pymysql://
+            "mysql+pymysql://localhost:3306/appdb",
+            "postgresql+asyncpg://db.internal/prod",
+            "pymysql driver supports async connections",
+            // keytool
+            "keytool -list -keystore truststore.jks",
+            "keytool -storepass \"$STORE_PASS\" -list",
+            "keytool -genkeypair -alias app -keyalg RSA",
+            // sqlcmd
+            "sqlcmd -S localhost -E -Q \"SELECT 1\"",
+            "sqlcmd -U sa -P \"$SQL_PASS\" -S db",
+            "sqlcmd -S db.local -d master -i init.sql",
+            // rclone obscure
+            "rclone copy local/ remote:bucket",
+            "rclone obscure \"$RCLONE_PASS\"",
+            "rclone supports obscure format for config files",
+            // dp.st.
+            "dp.st is a short alias in docs",
+            "dp.st.example",
+            "doppler secrets download --no-file",
+            // net use
+            r"net use Z: \\srv\x * /user:app",
+            r"net use Z: \\srv\x /delete",
+            r"net use Z: \\srv\x /persistent:yes",
+            // wifi / senha <word>
+            "wifi: rede Casa, senha incorreta",
+            "use o gerenciador de senha padrão do sistema",
+            "password manager stores encrypted entries",
+            // código do alarme
+            "o código do alarme é exibido no manual",
+            "o código do alarme é 42",
+            "o código do projeto é 123456",
+            // Python safe controls
+            r#"cfg: dict[str, str] = {"a": "literal"}"#,
+            r#"SecretStr(f"{env_secret}")"#,
+            r#"Credential(app_name, load_secret())"#,
+        ];
+
+        for safe in innocent {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "Item 2/3/4 false mask on innocent text: {safe:?} -> {clean:?}"
             );
         }
     }

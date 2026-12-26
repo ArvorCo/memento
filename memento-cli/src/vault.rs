@@ -497,7 +497,7 @@ async fn run_inner(args: Args) -> Result<()> {
             .is_some_and(|value| !value.eq_ignore_ascii_case(subdir));
         filters.subdir = Some(subdir);
     }
-    let index = VaultIndex::open(&database)?;
+    let index = VaultIndex::open_up_to_date(&database)?;
     let _snapshot = index.snapshot()?;
     let root = index.root()?;
     let vault = root
