@@ -4398,4 +4398,70 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn tdd_0415_item1_session_summary_does_not_bleed_table_columns_into_reply() -> Result<()> {
+        let dir = tempdir()?;
+        let claude_dir = dir.path().join("-Users-dev-arvor-demo");
+        fs::create_dir_all(&claude_dir)?;
+        let f = claude_dir.join("sess-table-reply.jsonl");
+        let user_msg = "Resultado dos testes:\n| suite | pass | fail |\n|---|---|---|\n| interface | todas | nenhuma |";
+        let assistant_msg = "suite validada com sucesso";
+        fs::write(
+            &f,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "sess-table-reply",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T01:00:00Z",
+                    "message": {"role": "user", "content": user_msg}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "sess-table-reply",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T01:00:05Z",
+                    "message": {"role": "assistant", "content": assistant_msg}
+                }),
+            ),
+        )?;
+
+        let mut known = HashMap::new();
+        known.insert("demo".to_owned(), "demo".to_owned());
+        let rec = parsers::parse_claude_jsonl(&f, &known)?.expect("parsed session");
+        let mut hits = vec![SessionHit {
+            id: rec.id.clone(),
+            session_id: rec.session_id.clone(),
+            agent: rec.agent.clone(),
+            repo: rec.repo.clone(),
+            title: rec.title.clone(),
+            summary: rec.summary.clone(),
+            timestamp: rec.timestamp,
+            timestamp_iso: rec.timestamp_iso.clone(),
+            score: 1.0,
+            turn_count: rec.turn_count,
+            files_touched: rec.files_touched.clone(),
+            checkpoint_id: rec.checkpoint_id.clone(),
+            branch: rec.branch.clone(),
+            source_path: rec.source_path.clone(),
+            archived: false,
+            working: false,
+            is_subagent: false,
+            parent_session_id: None,
+            linked_session_ids: Vec::new(),
+        }];
+        mask_secrets(&mut hits);
+        let summary = &hits[0].summary;
+        assert!(
+            !summary.contains("[REDACTED_SECRET]"),
+            "Item 1: harmless test table + assistant reply must not be redacted in summary: {summary:?}"
+        );
+        assert!(
+            summary.contains("todas") && summary.contains("suite validada"),
+            "Item 1: summary must keep both table text and reply intact: {summary:?}"
+        );
+        Ok(())
+    }
 }

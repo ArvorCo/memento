@@ -3007,7 +3007,9 @@ fn finalize_record(
         || r2
         || clean_title.contains("[REDACTED_SECRET]")
         || clean_body.contains("[REDACTED_SECRET]");
-    let summary = truncate_chars(&clean_body.replace('\n', " | "), 320);
+    // Use ` · ` (not ` | `) to join lines in `summary` so Markdown tables inside one turn
+    // never bleed into adjacent turns during downstream display or secondary redaction.
+    let summary = truncate_chars(&clean_body.replace('\n', " · "), 320);
     let dt = DateTime::<Utc>::from_timestamp(timestamp, 0).unwrap_or_else(Utc::now);
     let timestamp_iso = dt.to_rfc3339_opts(SecondsFormat::Secs, true);
 

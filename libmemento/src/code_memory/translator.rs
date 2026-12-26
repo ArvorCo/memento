@@ -126,6 +126,12 @@ pub fn needs_translation(query: &str) -> bool {
         return true;
     }
 
+    // Recognize standard SI scientific/measurement English phrases (`si units`, `si prefix`)
+    // without falsely marking Spanish conditional clauses (`si hay error`) as English.
+    if total_fn_hits == 0 && is_english_si_phrase(&prose_words) {
+        return false;
+    }
+
     // If every prose word is a common English word or English software/infra tech term
     // (and there are no non-English function words or morphological markers), keep it English
     // even when `whatlang` misfires on technical stacks like "kubernetes ingress nginx helm chart".
@@ -223,6 +229,37 @@ fn has_non_english_morph_marker(words: &[&str]) -> bool {
         }
     }
     false
+}
+
+fn is_english_si_phrase(words: &[&str]) -> bool {
+    let has_si = words.iter().any(|w| w.eq_ignore_ascii_case("si"));
+    has_si
+        && words.iter().any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "unit"
+                    | "units"
+                    | "prefix"
+                    | "prefixes"
+                    | "metric"
+                    | "metrics"
+                    | "system"
+                    | "base"
+                    | "derived"
+                    | "convert"
+                    | "conversion"
+                    | "format"
+            )
+        })
+        && words.iter().all(|w| {
+            w.eq_ignore_ascii_case("si")
+                || is_common_english_word(w)
+                || is_preserved_english_tech_term(w)
+                || matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "unit" | "units" | "prefix" | "prefixes" | "base" | "derived" | "conversion"
+                )
+        })
 }
 
 fn all_common_english_or_tech(words: &[&str]) -> bool {
@@ -797,6 +834,19 @@ fn is_common_english_word(w: &str) -> bool {
             | "cached"
             | "caching"
             | "retrying"
+            | "social"
+            | "login"
+            | "logout"
+            | "signin"
+            | "signup"
+            | "signout"
+            | "unit"
+            | "units"
+            | "metric"
+            | "buffers"
+            | "validate"
+            | "sessions"
+            | "tests"
     )
 }
 
@@ -1441,6 +1491,275 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "reranker"
             | "scheduler"
             | "orchestrator"
+            | "login"
+            | "logout"
+            | "buffer"
+            | "buffers"
+            | "job"
+            | "jobs"
+            | "config"
+            | "download"
+            | "terminal"
+            | "link"
+    )
+}
+
+fn fold_romance_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for ch in word.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            other => other.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+fn short_glossary_lookup(folded: &str) -> Option<(&'static str, bool)> {
+    // Returns `(english_word, is_verb)` for high-frequency PT/ES/FR software/UI terms
+    // that MarianMT routinely mistranslates in short 2-4 word queries.
+    let entry = match folded {
+        // Verbs
+        "abrir" | "ouvrir" | "aprire" => ("open", true),
+        "fechar" | "cerrar" | "fermer" | "chiudere" => ("close", true),
+        "mover" | "deplacer" | "spostare" => ("move", true),
+        "copiar" | "copier" | "copiare" => ("copy", true),
+        "apagar" | "excluir" | "deletar" | "remover" | "borrar" | "eliminar" | "supprimer"
+        | "effacer" => ("delete", true),
+        "cancelar" | "annuler" | "cancellare" => ("cancel", true),
+        "validar" | "valider" => ("validate", true),
+        "verificar" | "checar" | "verifier" => ("verify", true),
+        "executar" | "rodar" | "ejecutar" | "executer" => ("run", true),
+        "ler" | "leer" | "lire" | "leggere" => ("read", true),
+        "escrever" | "escribir" | "ecrire" | "scrivere" => ("write", true),
+        "salvar" | "guardar" | "sauvegarder" | "salvare" => ("save", true),
+        "buscar" | "procurar" | "chercher" | "cercare" => ("search", true),
+        "encontrar" | "achar" | "trouver" => ("find", true),
+        "limpar" | "limpiar" | "nettoyer" => ("clear", true),
+        "criar" | "crear" | "creer" => ("create", true),
+        "editar" | "editer" => ("edit", true),
+        "atualizar" | "actualizar" => ("update", true),
+        "baixar" | "descargar" | "telecharger" => ("download", true),
+        "carregar" | "cargar" => ("load", true),
+        "enviar" | "envoyer" => ("send", true),
+        "listar" | "lister" => ("list", true),
+        "filtrar" | "filtrer" => ("filter", true),
+        "ordenar" | "trier" => ("sort", true),
+        "calcular" | "calculer" => ("calculate", true),
+        "gerar" | "generar" | "generer" => ("generate", true),
+        "converter" | "convertir" => ("convert", true),
+        "iniciar" | "demarrer" => ("start", true),
+        "parar" | "detener" | "arreter" => ("stop", true),
+        "reiniciar" | "redemarrer" => ("restart", true),
+        "conectar" | "connecter" => ("connect", true),
+        "desconectar" | "deconnecter" => ("disconnect", true),
+        "configurar" | "configurer" => ("configure", true),
+        "instalar" | "installer" => ("install", true),
+        "traduzir" | "traducir" | "traduire" => ("translate", true),
+        "mascarar" | "masquer" => ("mask", true),
+        "ocultar" | "esconder" | "cacher" => ("hide", true),
+        "mostrar" | "exibir" | "afficher" => ("show", true),
+        "retomar" | "continuar" | "reprendre" => ("resume", true),
+        "trocar" | "mudar" | "alterar" | "cambiar" => ("change", true),
+        "renomear" | "renombrar" | "renommer" => ("rename", true),
+        "sincronizar" | "synchroniser" => ("sync", true),
+        "indexar" | "indexer" => ("index", true),
+        // Nouns
+        "arquivo" | "archivo" | "fichero" | "fichier" => ("file", false),
+        "arquivos" | "archivos" | "ficheros" | "fichiers" => ("files", false),
+        "pasta" | "carpeta" | "dossier" => ("folder", false),
+        "pastas" | "carpetas" | "dossiers" => ("folders", false),
+        "busca" | "busqueda" | "recherche" => ("search", false),
+        "tarefa" | "tarea" | "tache" => ("task", false),
+        "tarefas" | "tareas" | "taches" => ("tasks", false),
+        "ajuste" | "ajustes" | "configuracao" | "configuracoes" | "configuracion"
+        | "parametres" => ("settings", false),
+        "erro" | "erreur" => ("error", false),
+        "erros" | "errores" | "erreurs" => ("errors", false),
+        "rede" | "red" | "reseau" => ("network", false),
+        "disco" | "disque" => ("disk", false),
+        "data" | "fecha" => ("date", false),
+        "texto" | "texte" => ("text", false),
+        "servidor" | "serveur" => ("server", false),
+        "servidores" | "serveurs" => ("servers", false),
+        "limite" => ("limit", false),
+        "limites" => ("limits", false),
+        "fila" | "cola" => ("queue", false),
+        "filas" | "colas" => ("queues", false),
+        "tamanho" | "tamano" | "taille" => ("size", false),
+        "sessao" | "sesion" => ("session", false),
+        "sessoes" | "sesiones" => ("sessions", false),
+        "teste" | "prueba" => ("test", false),
+        "testes" | "pruebas" => ("tests", false),
+        "senha" | "contrasena" => ("password", false),
+        "senhas" | "contrasenas" => ("passwords", false),
+        "chave" | "clave" | "cle" => ("key", false),
+        "chaves" | "claves" | "cles" => ("keys", false),
+        "cofre" => ("vault", false),
+        "conta" | "cuenta" | "compte" => ("account", false),
+        "contas" | "cuentas" | "comptes" => ("accounts", false),
+        "nota" => ("note", false),
+        "notas" => ("notes", false),
+        "banco" => ("database", false),
+        "dados" | "datos" | "donnees" => ("data", false),
+        "tela" | "pantalla" | "ecran" => ("screen", false),
+        "janela" | "ventana" | "fenetre" => ("window", false),
+        "usuario" | "utilisateur" => ("user", false),
+        "usuarios" | "utilisateurs" => ("users", false),
+        "codigo" => ("code", false),
+        "caminho" | "ruta" | "chemin" => ("path", false),
+        "endereco" | "direccion" | "adresse" => ("address", false),
+        "convite" | "invitacion" => ("invitation", false),
+        "pedido" | "requisicao" => ("request", false),
+        "pedidos" | "requisicoes" => ("requests", false),
+        "resposta" | "respuesta" | "reponse" => ("response", false),
+        "respostas" | "respuestas" | "reponses" => ("responses", false),
+        "memoria" | "memoire" => ("memory", false),
+        "mensagem" | "mensaje" => ("message", false),
+        "mensagens" | "mensajes" => ("messages", false),
+        "formato" => ("format", false),
+        "permissao" | "permiso" => ("permission", false),
+        "permissoes" | "permisos" => ("permissions", false),
+        "conexao" | "conexion" | "connexion" => ("connection", false),
+        "historico" | "historial" => ("history", false),
+        "cabecalho" | "encabezado" => ("header", false),
+        "cabecalhos" | "encabezados" => ("headers", false),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+fn singularize_noun_modifier(word: &str) -> &str {
+    match word {
+        "tokens" => "token",
+        "jobs" => "job",
+        "files" => "file",
+        "folders" => "folder",
+        "sessions" => "session",
+        "notes" => "note",
+        "tasks" => "task",
+        "errors" => "error",
+        "keys" => "key",
+        "buffers" => "buffer",
+        "servers" => "server",
+        "users" => "user",
+        "requests" => "request",
+        "responses" => "response",
+        "messages" => "message",
+        "headers" => "header",
+        "queues" => "queue",
+        "tests" => "test",
+        _ => word,
+    }
+}
+
+/// Fast deterministic technical glossary for short (2-5 word) non-English software queries
+/// (`mover arquivo` -> `move file`, `limite de tokens` -> `token limit`, `fila de jobs` ->
+/// `job queue`, `erro de login` -> `login error`, `tamanho do buffer` -> `buffer size`,
+/// `ejecutar pruebas` -> `run tests`, `excluir sessão` -> `delete session`,
+/// `validar token` -> `validate token`). Returns `None` for full sentences or words outside
+/// the glossary so MarianMT handles rich natural prose.
+pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
+    let raw_words: Vec<&str> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if raw_words.len() < 2 || raw_words.len() > 5 {
+        return None;
+    }
+    let first_folded = fold_romance_word(raw_words[0]);
+    if matches!(
+        first_folded.as_str(),
+        "como"
+            | "qual"
+            | "quais"
+            | "onde"
+            | "quando"
+            | "porque"
+            | "por"
+            | "donde"
+            | "cuando"
+            | "cual"
+            | "cuales"
+            | "comment"
+            | "pourquoi"
+            | "quel"
+            | "quelle"
+            | "come"
+            | "dove"
+    ) {
+        return None;
+    }
+
+    let mut content: Vec<(String, bool)> = Vec::new();
+    let mut connector_between: Option<usize> = None;
+    let mut translated_count = 0usize;
+
+    for raw in &raw_words {
+        let folded = fold_romance_word(raw);
+        if matches!(
+            folded.as_str(),
+            "de" | "do" | "da" | "dos" | "das" | "del" | "al"
+        ) {
+            if content.len() == 1 && connector_between.is_none() {
+                connector_between = Some(1);
+                translated_count += 1;
+                continue;
+            }
+            return None;
+        }
+        if matches!(
+            folded.as_str(),
+            "a" | "o" | "os" | "as" | "el" | "la" | "los" | "las" | "um" | "uma" | "un" | "una"
+        ) {
+            continue;
+        }
+        if let Some((en, is_verb)) = short_glossary_lookup(&folded) {
+            if !raw.eq_ignore_ascii_case(en) {
+                translated_count += 1;
+            }
+            content.push((en.to_owned(), is_verb));
+        } else if is_code_like_token(raw)
+            || is_common_english_word(raw)
+            || is_preserved_english_tech_term(raw)
+        {
+            content.push((raw.to_ascii_lowercase(), false));
+        } else {
+            return None;
+        }
+    }
+
+    if translated_count == 0 || content.is_empty() {
+        return None;
+    }
+
+    // Romance `A de B` noun compound -> English `B A` (`limite de tokens` -> `token limit`,
+    // `fila de jobs` -> `job queue`, `erro de login` -> `login error`,
+    // `tamanho do buffer` -> `buffer size`), except quantifiers like `total de tokens` -> `total tokens`.
+    if connector_between == Some(1) && content.len() == 2 && !content[0].1 {
+        let head = &content[0].0;
+        let modifier = &content[1].0;
+        if matches!(head.as_str(), "total" | "max" | "min" | "list" | "count") {
+            return Some(format!("{head} {modifier}"));
+        }
+        let adj = singularize_noun_modifier(modifier);
+        return Some(format!("{adj} {head}"));
+    }
+
+    Some(
+        content
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect::<Vec<_>>()
+            .join(" "),
     )
 }
 
@@ -2256,6 +2575,20 @@ impl QueryTranslator for OnnxMarianTranslator {
                 }
             }
 
+            // Fast deterministic technical glossary for short 2-5 word PT/ES/FR software queries
+            // before invoking MarianMT, avoiding NMT hallucinations on terse phrases.
+            if let Some(glossary_en) = translate_short_technical_query(normalized) {
+                if !glossary_en.eq_ignore_ascii_case(normalized) {
+                    if let Ok(mut guard) = self.cache.lock() {
+                        if guard.len() >= MAX_CACHE_ENTRIES {
+                            guard.clear();
+                        }
+                        guard.insert(normalized.to_owned(), glossary_en.clone());
+                    }
+                    return Ok(Some(glossary_en));
+                }
+            }
+
             let formatted_for_mt = format_query_for_mt(normalized);
             let (shielded, placeholders) = shield_tech_tokens(&formatted_for_mt);
             let repo_id = self.select_repo(normalized).to_owned();
@@ -2674,6 +3007,56 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn tdd_0415_item4_short_technical_glossary_and_english_controls() {
+        // English queries that MUST NOT trigger translation
+        for en in [
+            "social login",
+            "si units",
+            "buffer size",
+            "login error",
+            "move file",
+            "token limit",
+            "job queue",
+            "run tests",
+            "delete session",
+            "validate token",
+        ] {
+            assert!(
+                !needs_translation(en),
+                "Item 4: English query {en:?} must NOT trigger translation"
+            );
+        }
+
+        // Short PT/ES queries must produce faithful technical English via glossary
+        for (query, expected_terms) in [
+            ("mover arquivo", &["move", "file"][..]),
+            ("limite de tokens", &["token", "limit"][..]),
+            ("fila de jobs", &["job", "queue"][..]),
+            ("erro de login", &["login", "error"][..]),
+            ("tamanho do buffer", &["buffer", "size"][..]),
+            ("ejecutar pruebas", &["run", "test"][..]),
+            ("excluir sessão", &["delete", "session"][..]),
+            ("validar token", &["validate", "token"][..]),
+            ("tamanho do cache", &["cache", "size"][..]),
+            ("limpar fila", &["clear", "queue"][..]),
+        ] {
+            assert!(
+                needs_translation(query),
+                "Item 4: {query:?} must trigger translation"
+            );
+            let translated = translate_short_technical_query(query)
+                .unwrap_or_else(|| panic!("Item 4: expected glossary translation for {query:?}"));
+            let lower = translated.to_ascii_lowercase();
+            for term in expected_terms {
+                assert!(
+                    lower.contains(term),
+                    "Item 4: {query:?} -> {translated:?} missing expected term {term:?}"
+                );
+            }
+        }
     }
 
     #[test]

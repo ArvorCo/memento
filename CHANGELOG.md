@@ -5,6 +5,42 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-26
+
+### Fixed
+
+- eliminated false secret redaction regressions on ordinary text and Markdown tables
+  (`second pass: remove dead code`, `first pass: tokenize input`,
+  `new password -> confirm password`, `frase secreta: opcional`,
+  `| suite | pass | fail |` with `todas`, and `| tabela | chave |` with `id_pedido`) by
+  requiring credential-like entropy on ambiguous bare `pass`, `chave`, and `->` targets,
+  guarding ordinal/stage modifiers before `pass`, and joining session `summary` lines with
+  ` · ` instead of ` | ` so Markdown tables never bleed into adjacent reply turns
+- preserved Python forward-reference (`credential: "Credential" = load()`) and dotted
+  module-qualified (`credential: models.Credential = models.load()`) type annotations while
+  redacting hardcoded string literals inside typed forward-ref assignments, PascalCase
+  constructors (`Credential("...")`, `SecretStr("...")`), and container literals
+  (`list[Credential] = ["..."]`) without falsely masking lowercase env/config getters
+- added a fast deterministic short-query technical glossary before MarianMT so short PT/ES/FR
+  queries (`mover arquivo`, `limite de tokens`, `fila de jobs`, `erro de login`,
+  `tamanho do buffer`, `ejecutar pruebas`, `excluir sessão`, `validar token`) translate
+  faithfully without NMT hallucinations, shielded `login` and `buffer` for longer queries, and
+  kept English phrases (`social login`, `si units`) untranslated
+
+### Security
+
+- expanded secret redaction to 20 additional credential formats (with 3+ innocent phrase
+  controls per format): password-only URLs (`redis://:...@host`), broker/automation secrets
+  (`MQTT_PASS=...`, `RABBITMQ_DEFAULT_PASS=...`, `ansible_become_pass: ...`), CLI login and
+  archive/key/vault flags (`az login ... -p ...`, `npm config set //registry.../:_authToken ...`,
+  `unzip -P ...`, `7z x -p...`, `ssh-keygen -N ...`, `smbclient -U user%...`, `vault login ...`),
+  `.netrc` entries (`machine ... login ... password ...`), sensitive `Cookie:`/`Set-Cookie:`
+  session/auth values, SQL `CREATE/ALTER USER ... IDENTIFIED BY '...'`, Spanish
+  `la clave del wifi es ...`, `my pass is ...`, multi-word `passphrase: ...`, persistence
+  verbs (`a senha continua ...`), comma-separated chat credentials (`anota aí a senha, ...`),
+  `código 2FA: ...`, and multi-line XML `<setting name="..."><value>...</value></setting>`
+  inside `#`/`//` comments; bumped `NOTES_VERSION` and passage `FORMAT_VERSION` to `5`
+
 ## [0.4.14] - 2026-12-26
 
 ### Fixed
