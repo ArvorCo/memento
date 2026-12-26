@@ -1447,25 +1447,35 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     static TYPED_ASSIGN: OnceLock<Regex> = OnceLock::new();
     let typed_assign = TYPED_ASSIGN.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{1,63})[ \t]*(?::[ \t]*(?:"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(\{][ \t]*)?(?:(?:(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
+            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(\{][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
         )
         .expect("valid typed assign secret regex")
     });
     let step2 = typed_assign.replace_all(&step1, |found: &Captures<'_>| {
         let key = &found["key"];
         let prefix = &found["prefix"];
+        let type_ann = found.name("type_ann").map(|m| m.as_str());
+        let ctor = found.name("ctor").map(|m| m.as_str());
         let bare_pin = is_bare_pin_key(key);
-        let password = match classify_secret_key(key) {
+        let key_class = classify_secret_key(key);
+        let type_or_ctor_class = type_ann
+            .and_then(classify_secret_key)
+            .or_else(|| ctor.and_then(classify_secret_key));
+        let password = match key_class.or(type_or_ctor_class) {
             Some(pw) => pw,
             None if bare_pin => true,
             None => return found[0].to_owned(),
         };
         let raw_val = &found["value"];
         let value = raw_val.trim_matches(['"', '\'', '`']);
-        if is_bare_pass_key(key) && is_non_secret_pass_value(value) {
+        if is_bare_pass_key(key) && type_or_ctor_class.is_none() && is_non_secret_pass_value(value)
+        {
             return found[0].to_owned();
         }
-        if is_auth_value_key(key) && is_non_secret_auth_scheme(value) {
+        if is_auth_value_key(key)
+            && type_or_ctor_class.is_none()
+            && is_non_secret_auth_scheme(value)
+        {
             return found[0].to_owned();
         }
         if is_reference(value) || is_non_secret_word(value) {
@@ -1474,10 +1484,10 @@ fn redact_named_secrets(input: &str) -> Option<String> {
         let numeric_pin = is_numeric_code_secret_key(key)
             && (4..=12).contains(&value.len())
             && value.bytes().all(|b| b.is_ascii_digit());
-        let has_type_or_ctor = prefix.contains(':') || prefix.contains('(') || prefix.contains('[');
-        let should_mask = if bare_pin {
+        let has_type_or_ctor = type_ann.is_some() || ctor.is_some() || prefix.contains('[');
+        let should_mask = if bare_pin && type_or_ctor_class.is_none() {
             numeric_pin || is_credential(value, false)
-        } else if is_bare_pass_key(key) {
+        } else if is_bare_pass_key(key) && type_or_ctor_class.is_none() {
             looks_like_secret_token(value)
         } else if has_type_or_ctor {
             value.len() >= 4
@@ -3138,6 +3148,26 @@ mod tests {
                 r#"credential: list[Credential] = ["literal"]"#,
                 "literal",
                 "credential: list[Credential] = [",
+            ),
+            (
+                r#"c: Credential = Credential("ZxShortVar95")"#,
+                "ZxShortVar95",
+                "c: Credential = Credential(",
+            ),
+            (
+                r#"s: SecretStr = SecretStr("ZxShortVar96")"#,
+                "ZxShortVar96",
+                "s: SecretStr = SecretStr(",
+            ),
+            (
+                r#"items: list[Credential] = ["ZxShortVar97"]"#,
+                "ZxShortVar97",
+                "items: list[Credential] = [",
+            ),
+            (
+                r#"x = SecretStr("ZxUntypedCtor98")"#,
+                "ZxUntypedCtor98",
+                "x = SecretStr(",
             ),
         ] {
             let (clean, did) = redact_secrets(code);
