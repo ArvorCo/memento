@@ -328,6 +328,18 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
+    /// True when the persisted `session_meta.json` was written under an older
+    /// `REDACTION_RULE_VERSION` and has indexed sources waiting to be upgraded.
+    pub fn is_redaction_outdated(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| {
+                !g.meta.fingerprints.is_empty()
+                    && g.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION
+            })
+            .unwrap_or(false)
+    }
+
     /// True if a background session refresh is currently running.
     pub fn is_refreshing(&self) -> bool {
         self.refresh_in_flight.load(Ordering::Acquire)
@@ -4617,6 +4629,129 @@ mod tests {
             "Item 1c: upgraded session summary must replace stale ` | A:` and false mask, got {:?}",
             hits[0].summary
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0419_item2a_stale_session_dual_command_summary_masked_on_first_read_before_bg_refresh(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("sessions");
+        let fake_home = dir.path().join("home");
+        let claude_dir = fake_home.join(".claude/projects/-Users-dev-demo");
+        fs::create_dir_all(&claude_dir)?;
+        let f = claude_dir.join("sess-dual.jsonl");
+        fs::write(
+            &f,
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "sess-dual",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T02:00:00Z",
+                    "message": {"role": "user", "content": "Rode sqlcmd -U sa -P ZxFirstSess11"}
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "sess-dual",
+                    "cwd": "/tmp/demo",
+                    "timestamp": "2026-12-26T02:00:05Z",
+                    "message": {"role": "assistant", "content": "Executei sqlcmd -U sa -P ZxSecondSess22"}
+                }),
+            ),
+        )?;
+
+        let cfg = SessionDiscoverConfig {
+            sources: vec!["claude".to_owned()],
+            ..Default::default()
+        };
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&cfg, &fake_home)?;
+
+        // Simulate a stale 0.4.15 store with >25 tracked sources (so background refresh runs
+        // asynchronously) whose stored summary still holds unredacted `U: sqlcmd ... · A: sqlcmd ...`.
+        {
+            let guard = store.inner.lock().unwrap();
+            let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+            let searcher = guard.reader.searcher();
+            let docs = searcher.search(&AllQuery, &TopDocs::with_limit(10).order_by_score())?;
+            let old_doc: TantivyDocument = searcher.doc(docs[0].1)?;
+            let orig_source_key = guard
+                .meta
+                .fingerprints
+                .keys()
+                .next()
+                .expect("indexed source key")
+                .clone();
+            let payload_str = old_doc
+                .get_first(guard.fields.payload)
+                .and_then(|v| v.as_str())
+                .unwrap();
+            let mut rec: SessionRecord = serde_json::from_str(payload_str)?;
+            rec.title = "Rode sqlcmd -U sa -P ZxFirstSess11".to_owned();
+            rec.summary =
+                "U: Rode sqlcmd -U sa -P ZxFirstSess11 · A: Executei sqlcmd -U sa -P ZxSecondSess22"
+                    .to_owned();
+            writer.delete_all_documents()?;
+            let mut new_doc = TantivyDocument::new();
+            new_doc.add_text(guard.fields.id, &rec.id);
+            new_doc.add_text(guard.fields.source_key, &orig_source_key);
+            new_doc.add_text(guard.fields.agent_ci, rec.agent.to_lowercase());
+            new_doc.add_text(guard.fields.repo_ci, rec.repo.to_lowercase());
+            new_doc.add_i64(guard.fields.timestamp, rec.timestamp);
+            new_doc.add_text(guard.fields.payload, serde_json::to_string(&rec)?);
+            new_doc.add_text(guard.fields.title_text, &rec.title);
+            new_doc.add_text(guard.fields.body_text, &rec.summary);
+            writer.add_document(new_doc)?;
+            writer.commit()?;
+            guard.reader.reload()?;
+            let meta_path = data_dir.join(META_FILENAME);
+            let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+            meta_val
+                .as_object_mut()
+                .unwrap()
+                .remove("redaction_rule_version");
+            fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+        }
+        drop(store);
+
+        // Immediately reading BEFORE background refresh completes MUST mask BOTH occurrences
+        // in title & summary on the VERY FIRST call!
+        let reopened = SessionStore::open_or_create(&data_dir)?;
+        let listed = reopened.list_recent(&SessionListRequest {
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(listed.len(), 1);
+        assert!(
+            !listed[0].title.contains("ZxFirstSess11")
+                && !listed[0].summary.contains("ZxFirstSess11")
+                && !listed[0].summary.contains("ZxSecondSess22"),
+            "Item 2a: first list_recent before bg refresh leaked secret: title={:?} summary={:?}",
+            listed[0].title,
+            listed[0].summary
+        );
+
+        let searched = reopened.search_rich(
+            &SessionSearchRequest {
+                query: "sqlcmd".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(!searched.hits.is_empty());
+        for h in &searched.hits {
+            assert!(
+                !h.title.contains("ZxFirstSess11")
+                    && !h.summary.contains("ZxFirstSess11")
+                    && !h.summary.contains("ZxSecondSess22"),
+                "Item 2a: first search_rich before bg refresh leaked secret: title={:?} summary={:?}",
+                h.title,
+                h.summary
+            );
+        }
         Ok(())
     }
 }

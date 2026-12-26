@@ -1291,6 +1291,7 @@ impl VaultIndex {
             return Ok(());
         }
         let searcher = self.reader.searcher();
+        let outdated = self.is_outdated();
         // Cache generators by query pointer since all notes on a page share one query.
         let mut cached_ptr: Option<*const dyn Query> = None;
         let mut title_gen: Option<SnippetGenerator> = None;
@@ -1316,17 +1317,39 @@ impl VaultIndex {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let mut count = 0usize;
             if let Some(tg) = title_gen.as_ref() {
-                let snip = tg.snippet_from_doc(&doc);
+                // Always redact full title BEFORE Tantivy slices fragments or injects \u{f}/\u{e}
+                // highlight markers, so stale pre-upgrade indexes can never leak secrets in
+                // `highlights.title` when a query matches inside a secret expression.
+                let raw_title = doc
+                    .get_first(self.fields.title)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let clean_title = redact_secrets(raw_title).0;
+                let snip = tg.snippet(&clean_title);
                 if !snip.highlighted().is_empty() {
                     count += snip.highlighted().len();
-                    note.title_match = Some(redact_secrets(&format_snippet_markers(&snip)).0);
+                    note.title_match = Some(format_snippet_markers(&snip));
                 }
             }
             if let Some(bg) = body_gen.as_ref() {
-                let snip = bg.snippet_from_doc(&doc);
+                let snip = if outdated {
+                    let raw_body = doc
+                        .get_first(self.fields.body)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let clean_body = redact_secrets(raw_body).0;
+                    bg.snippet(&clean_body)
+                } else {
+                    bg.snippet_from_doc(&doc)
+                };
                 if !snip.highlighted().is_empty() {
                     count += snip.highlighted().len();
-                    note.body_match = Some(redact_secrets(&format_snippet_markers(&snip)).0);
+                    let (clean_frag, did_redact) = redact_secrets(snip.fragment());
+                    note.body_match = Some(if did_redact {
+                        clean_frag
+                    } else {
+                        format_snippet_markers(&snip)
+                    });
                 }
             }
             // If matched only in path or tags, still report at least 1 match.
@@ -2816,6 +2839,78 @@ mod tests {
             "Item 1b: raw secret must be purged from index on version upgrade, got {} hits",
             leak_hits.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0419_item2b_stale_vault_title_and_highlights_redacted_on_read() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(&root)?;
+        fs::write(
+            root.join("cred_title.md"),
+            "# c = Credential(\"app\", \"ZxTitleLeak99\")\n\nDetalhes da credencial.\n",
+        )?;
+
+        // Build an index, then overwrite the Tantivy document to simulate a stale 0.4.15
+        // index being read while a background upgrade holds the writer lock on a 5k-note vault.
+        VaultIndex::refresh(&db, &root)?;
+        {
+            let idx = Index::open_in_dir(&db)?;
+            register_tokenizers(&idx);
+            let fields = fields_from_schema(&idx.schema())?;
+            let mut writer: tantivy::IndexWriter =
+                idx.writer_with_num_threads(1, 20 * 1024 * 1024)?;
+            writer.delete_all_documents()?;
+            let mut doc = TantivyDocument::new();
+            doc.add_text(fields.path_exact, "cred_title.md");
+            doc.add_text(fields.path_ci, "cred_title.md");
+            doc.add_text(fields.path_text, "cred_title.md");
+            doc.add_text(fields.title, r#"c = Credential("app", "ZxTitleLeak99")"#);
+            doc.add_text(fields.dir_exact, "");
+            doc.add_text(fields.subdir_exact, "");
+            doc.add_text(
+                fields.excerpt,
+                r#"c = Credential("app", "ZxTitleLeak99") Detalhes da credencial."#,
+            );
+            doc.add_text(
+                fields.body,
+                r#"c = Credential("app", "ZxTitleLeak99") Detalhes da credencial."#,
+            );
+            doc.add_i64(fields.mtime, 1);
+            doc.add_i64(fields.size, 64);
+            writer.add_document(doc)?;
+            writer.commit()?;
+            let meta_path = db.join(META_FILENAME);
+            let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+            meta_val
+                .as_object_mut()
+                .unwrap()
+                .remove("redaction_rule_version");
+            fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+        }
+
+        // Open read-only (simulating the 0.7s window before background refresh finishes) and
+        // query terms that highlight right inside the title (`Credential`, `app`, `ZxTitleLeak99`).
+        let opened = VaultIndex::open(&db)?;
+        for q in ["Credential", "app", "ZxTitleLeak99", "Detalhes"] {
+            let mut hits = opened.search(q, &Filters::default(), None, None)?;
+            opened.excerpts(&mut hits)?;
+            for n in &hits {
+                assert!(
+                    !n.title.contains("ZxTitleLeak99")
+                        && !n.excerpt.contains("ZxTitleLeak99")
+                        && !n.title_match.as_deref().unwrap_or("").contains("ZxTitleLeak99")
+                        && !n.body_match.as_deref().unwrap_or("").contains("ZxTitleLeak99"),
+                    "Item 2b: stale vault read leaked secret for query={q:?}: title={:?} title_match={:?} body_match={:?} excerpt={:?}",
+                    n.title,
+                    n.title_match,
+                    n.body_match,
+                    n.excerpt
+                );
+            }
+        }
         Ok(())
     }
 }

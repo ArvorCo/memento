@@ -42,14 +42,23 @@ impl OpsLayer {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let ops = OpsStore::open_or_create(&data_dir.join("ops"))?;
         let code = CodeStore::open_or_create(&data_dir.join("code"))?;
-        let sessions = SessionStore::open_or_create(&data_dir.join("sessions"))?;
+        let sessions = Arc::new(SessionStore::open_or_create(&data_dir.join("sessions"))?);
         // Item 2 (0.4.8): If models are present and any repo was indexed without dense vectors,
         // start background vector backfill right away without waiting for manual `code index`.
         let _ = code.trigger_vector_backfill(None);
+        // Item 2a (0.4.19): If sessions were indexed under an older REDACTION_RULE_VERSION,
+        // kick off the background upgrade immediately at daemon startup instead of waiting for
+        // the first `preflight` or `sessions list` call.
+        if sessions.is_redaction_outdated() {
+            let _ = sessions.trigger_background_refresh(
+                SessionDiscoverConfig::default(),
+                std::time::Duration::ZERO,
+            );
+        }
         Ok(Self {
             ops: Arc::new(ops),
             code: Arc::new(code),
-            sessions: Arc::new(sessions),
+            sessions,
         })
     }
 }

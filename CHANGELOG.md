@@ -5,6 +5,33 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.19] - 2026-12-26
+
+### Fixed
+
+- fixed greedy command/SQL regex spans across 15+ CLI and SQL redaction rules (`sqlcmd -P`,
+  `mysql -p`, `mongosh -p`, `docker login -p`, `redis-cli -a`, `curl -u`, `http --auth`,
+  `openssl -k`, `sshpass -p`, `ssh-keygen -N`, `zip -P`, `unzip -P`, `sudo -S <<<`,
+  `GRANT ... IDENTIFIED BY`, `7z -p`, `smbclient -U`, `echo ... | ...`) by switching inter-token
+  gaps to lazy quantifiers (`{0,N}?`), so repeated credentials on the same line separated by
+  ` e depois `, ` · `, ` && `, `, `, or `; ` are all redacted
+- prevented stale pre-upgrade leaks during the first moments after daemon startup: `OpsLayer::open`
+  now starts outdated session `REDACTION_RULE_VERSION` upgrades immediately on daemon boot,
+  on-read session masking covers repeated commands in `U: ... · A: ...` summaries, `VaultIndex::excerpts`
+  redacts full `title` and outdated `body` text *before* Tantivy slices fragments or injects
+  highlight markers (`\u{f}`/`\u{e}`), and `MementoManager::get_document` also redacts document
+  titles on read
+
+### Security
+
+- expanded secret redaction to 9 additional credential formats (with 3+ innocent phrase controls
+  and same-line repetition tests per format) and bumped `REDACTION_RULE_VERSION` to `7`:
+  `net user app ... /add`, `restic --password-command 'echo ...'` (and generic `--password-command`
+  with `echo`/`printf`), `htpasswd -b`/`-nb`, `mosquitto_pub`/`mosquitto_sub` `-P`/`--pw`,
+  `ldapsearch`/`ldap*` `-w`, `impacket-*` `[domain/]user:pass@host`, `gpg --passphrase ...`,
+  comma-bridged change clauses (`minha senha do banco mudou, agora é ...`), and extended key
+  modifiers (`anon key do supabase: ...`, `service role key do supabase: ...`)
+
 ## [0.4.18] - 2026-12-26
 
 ### Fixed

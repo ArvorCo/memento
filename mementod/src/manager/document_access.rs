@@ -30,7 +30,7 @@ impl MementoManager {
         let has_more = next < total_chars;
         Ok(Some(DocumentResponse {
             source_path: document.source_path.clone(),
-            title: document.title.clone(),
+            title: document.title.as_deref().map(|t| redact_secrets(t).0),
             content,
             offset_chars,
             returned_chars,
