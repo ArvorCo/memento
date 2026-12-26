@@ -5,6 +5,37 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-26
+
+### Fixed
+
+- restored and expanded short Portuguese/Spanish query translation detection so queries with
+  Romance connectors (`de`, `da`, `del`, contextual `do`/`no`, `em`, `na`, `ao`), Romance
+  infinitive verbs (`abrir`, `mover`, `cancelar`, `ler`, `copiar`, `-ar`/`-ir` verbs), or
+  unambiguous Romance UI/code nouns (`arquivo`, `erro`, `tarefa`, `ajustes`, `rede`, `texto`,
+  `servidor`, `disco`, `fila`, `limite`, `formato`) translate cleanly via the local Romance
+  model (`opus-mt-ROMANCE-en`), while keeping English queries (`cancel download`, `open file`,
+  `network error`, `parse config`, `parse doc comment`, and English tech stacks) untranslated
+- prevented false secret redaction on single-word PascalCase type annotations (such as Python
+  `credential: Credential = load()`, `credential: Optional[Credential] = load()`, and
+  `credential: list[Credential] = []`) while still masking real literal values assigned to
+  typed credential declarations (`credential: Credential = "RealLiteralSecret99"`)
+
+### Security
+
+- expanded secret redaction across sessions, code snippets, notes, CSV/Markdown tables,
+  vault graphs, and preflight to cover `aws configure set <secret>`, `ftp://`/`sftp://` and
+  additional protocol URLs with embedded credentials, `<service>_AUTH=...` (such as
+  `REDIS_AUTH=...`), piped stdin credentials (`echo ... | docker login --password-stdin`),
+  here-string credentials (`sudo -S <<< ...`), nested XML `<setting name="..."><value>...</value></setting>`,
+  bare attribute pairs (`setting name="ApiKey" value="..."`), bare `pass: ...` (without
+  masking test counts/percentages), space-separated `psw ...`, arrow separators
+  (`senha do banco -> ...`, `new password -> ...`), modal copula linkers
+  (`the api key should be ...`), 4–12 digit PINs (`o pin do cofre é 123456`, `PIN: 1234`),
+  `código de acesso: ...`, `chave ssh: ...`, multi-word `frase secreta: ...`, and Markdown/CSV
+  table columns named `chave` (while preserving `chave | valor` lookup tables); bumped
+  `NOTES_VERSION` and passage `FORMAT_VERSION` to `4` so existing indexes refresh cleanly
+
 ## [0.4.13] - 2026-12-25
 
 ### Security

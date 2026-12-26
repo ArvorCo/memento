@@ -158,10 +158,9 @@ struct WalkedFile {
 fn scrub_text(input: &str) -> String {
     #[cfg(feature = "vault-search")]
     {
-        // Fast byte prefilter: every pattern in `redact_secrets` is >= 10 bytes and contains
-        // at least one of `-`, `_`, `:`, `=`, `@`, ` `, `|`, or uppercase `A` (`AKIA`/`AIza`),
-        // `G` (`SG.`), or `J` (`eyJ`).
-        if input.len() < 10
+        // Fast byte prefilter: short secret patterns like `PIN: 1234` or `psw abc99` are >= 7 bytes
+        // and contain at least one delimiter or known key prefix byte.
+        if input.len() < 7
             || !input.bytes().any(|b| {
                 matches!(
                     b,

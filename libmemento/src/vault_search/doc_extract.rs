@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use zip::ZipArchive;
 
-use crate::ops_memory::redact::redact_field;
+use crate::ops_memory::redact::{redact_field, redact_table_field};
 
 /// Maximum raw file size for plain-text / structured-text formats (2 MB).
 pub const MAX_TEXT_BYTES: u64 = 2_000_000;
@@ -332,13 +332,14 @@ fn extract_delimited(text: &str, sep: char) -> String {
         if !non_empty {
             continue;
         }
+        let header_refs: Vec<&str> = header.iter().map(String::as_str).collect();
         let row = cells
             .iter()
             .enumerate()
             .map(|(at, cell)| {
                 let cell = cell.trim().replace('\n', " ");
                 match header.get(at) {
-                    Some(name) => redact_field(name, &cell).to_owned(),
+                    Some(name) => redact_table_field(name, at, &header_refs, &cell).to_owned(),
                     None => cell,
                 }
             })

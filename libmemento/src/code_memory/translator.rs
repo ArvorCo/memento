@@ -112,23 +112,24 @@ pub fn needs_translation(query: &str) -> bool {
         return false;
     }
 
-    // Two or more clear non-English function words (e.g. "como funciona ... antes")
-    // unambiguously mark non-English prose even without diacritics.
-    let fn_hits = count_non_english_function_words(&prose_words);
-    if fn_hits >= 2 {
+    // Any unambiguous non-English function word (e.g. "de", "da", "para", "como",
+    // contextual Portuguese "do"/"no") or 2+ weak function words mark non-English prose
+    // even without diacritics or when English software loanwords dominate the query.
+    let (strong_fn_hits, total_fn_hits) = count_non_english_function_words(&prose_words);
+    if strong_fn_hits >= 1 || total_fn_hits >= 2 {
         return true;
     }
 
-    // Clear unaccented Romance/Germanic orthographic or morphological markers
-    // (e.g. "excluir", "sessao", "senha", "usuario", "pareamento", "atualizar").
-    if has_non_english_morph_marker(&prose_words) {
+    // Clear unaccented Romance/Germanic orthographic, morphological, verb, or UI-noun markers
+    // (e.g. "excluir", "sessao", "senha", "abrir", "mover", "ler", "arquivo", "erro").
+    if has_non_english_morph_marker(&prose_words) || has_romance_verb_or_noun(&prose_words) {
         return true;
     }
 
     // If every prose word is a common English word or English software/infra tech term
     // (and there are no non-English function words or morphological markers), keep it English
     // even when `whatlang` misfires on technical stacks like "kubernetes ingress nginx helm chart".
-    if fn_hits == 0 && all_common_english_or_tech(&prose_words) {
+    if total_fn_hits == 0 && all_common_english_or_tech(&prose_words) {
         return false;
     }
 
@@ -136,7 +137,7 @@ pub fn needs_translation(query: &str) -> bool {
     // ZERO non-English morphological markers should not be mangled into another language by
     // trigram drift unless `whatlang` detects a Romance language with high reliability and
     // there is no strong English/computing vocabulary signal.
-    let ascii_only_keyword_stack = fn_hits == 0 && prose_words.len() >= 3;
+    let ascii_only_keyword_stack = total_fn_hits == 0 && prose_words.len() >= 3;
     let en_or_tech_hits = prose_words
         .iter()
         .filter(|w| is_common_english_word(w) || is_preserved_english_tech_term(w))
@@ -168,7 +169,7 @@ pub fn needs_translation(query: &str) -> bool {
                 });
                 return has_romance_verb;
             }
-            if info.is_reliable() || info.confidence() >= 0.25 || fn_hits >= 1 {
+            if info.is_reliable() || info.confidence() >= 0.25 || total_fn_hits >= 1 {
                 return true;
             }
             // On very short 2-3 word ASCII queries, `whatlang` scales confidence below 0.25
@@ -180,13 +181,13 @@ pub fn needs_translation(query: &str) -> bool {
             return false;
         }
         // Short unaccented Romance/Germanic questions can occasionally return low-confidence `Eng`.
-        if info.confidence() < 0.45 && fn_hits >= 1 {
+        if info.confidence() < 0.45 && total_fn_hits >= 1 {
             return true;
         }
         return false;
     }
 
-    fn_hits >= 1
+    total_fn_hits >= 1
 }
 
 fn has_non_english_morph_marker(words: &[&str]) -> bool {
@@ -734,13 +735,198 @@ fn is_common_english_word(w: &str) -> bool {
             | "namespaces"
             | "deployment"
             | "deployments"
+            | "download"
+            | "downloads"
+            | "upload"
+            | "terminal"
+            | "terminals"
+            | "link"
+            | "links"
+            | "job"
+            | "jobs"
+            | "disk"
+            | "disks"
+            | "date"
+            | "dates"
+            | "text"
+            | "editor"
+            | "editors"
+            | "issue"
+            | "issues"
+            | "doc"
+            | "docs"
+            | "comment"
+            | "comments"
+            | "red"
+            | "del"
+            | "files"
+            | "folders"
+            | "settings"
+            | "configs"
+            | "requests"
+            | "responses"
+            | "handlers"
+            | "timeouts"
+            | "toolbar"
+            | "angular"
+            | "scalar"
+            | "linear"
+            | "regular"
+            | "circular"
+            | "modular"
+            | "total"
+            | "keys"
+            | "work"
+            | "works"
+            | "working"
+            | "did"
+            | "can"
+            | "will"
+            | "should"
+            | "would"
+            | "could"
+            | "must"
+            | "may"
+            | "might"
+            | "have"
+            | "has"
+            | "had"
+            | "make"
+            | "need"
+            | "want"
+            | "cached"
+            | "caching"
+            | "retrying"
     )
 }
 
-fn count_non_english_function_words(words: &[&str]) -> usize {
-    let mut hits = 0usize;
-    for w in words {
+fn is_romance_do(words: &[&str], idx: usize) -> bool {
+    if idx == 0 || idx + 1 >= words.len() {
+        return false;
+    }
+    let prev = words[idx - 1].to_ascii_lowercase();
+    let next = words[idx + 1].to_ascii_lowercase();
+    const EN_PRE_DO: &[&str] = &[
+        "how", "what", "why", "when", "where", "which", "who", "i", "we", "you", "they", "to",
+        "not", "please", "just", "also", "then", "and", "or", "if", "that", "only", "still",
+        "always", "never", "can", "will", "should", "would", "could", "must", "may", "might",
+        "both", "all", "some", "many", "most", "few", "other", "others", "these", "those",
+        "people", "users", "agents", "workers", "clients", "servers", "threads", "tasks", "tests",
+        "scripts",
+    ];
+    const EN_POST_DO: &[&str] = &[
+        "not",
+        "it",
+        "this",
+        "that",
+        "them",
+        "us",
+        "me",
+        "you",
+        "we",
+        "they",
+        "i",
+        "anything",
+        "nothing",
+        "something",
+        "everything",
+        "more",
+        "less",
+        "so",
+        "well",
+        "here",
+        "there",
+        "now",
+        "when",
+        "if",
+        "work",
+        "run",
+        "use",
+        "have",
+        "get",
+        "set",
+        "make",
+        "need",
+        "want",
+        "retry",
+        "fail",
+        "match",
+        "return",
+        "send",
+        "read",
+        "write",
+        "check",
+        "with",
+        "without",
+        "for",
+        "about",
+        "while",
+    ];
+    if EN_PRE_DO.contains(&prev.as_str()) || EN_POST_DO.contains(&next.as_str()) {
+        return false;
+    }
+    let looks_en_plural = prev.len() >= 4
+        && prev.ends_with('s')
+        && !prev.ends_with("us")
+        && !prev.ends_with("ss")
+        && !prev.ends_with("is")
+        && !prev.ends_with("os");
+    if looks_en_plural && (is_common_english_word(&next) || is_preserved_english_tech_term(&next)) {
+        return false;
+    }
+    true
+}
+
+fn is_romance_no(words: &[&str], idx: usize) -> bool {
+    if idx == 0 || idx + 1 >= words.len() {
+        return false;
+    }
+    let prev = words[idx - 1].to_ascii_lowercase();
+    let next = words[idx + 1].to_ascii_lowercase();
+    const EN_PRE_NO: &[&str] = &[
+        "with", "has", "have", "had", "is", "are", "was", "were", "return", "returns", "found",
+        "find", "get", "got", "if", "when", "for", "or", "and", "but", "there", "show", "use",
+        "take", "give", "leave", "make", "allow", "accept", "report", "emit",
+    ];
+    if EN_PRE_NO.contains(&prev.as_str()) {
+        return false;
+    }
+    let prev_en = is_common_english_word(&prev) || is_preserved_english_tech_term(&prev);
+    let next_en = is_common_english_word(&next) || is_preserved_english_tech_term(&next);
+    !(prev_en && next_en)
+}
+
+/// Returns `(strong_hits, total_hits)` for non-English function words.
+/// `strong_hits` counts unambiguous non-English connectors/function words that never appear
+/// in English code prose (e.g. `de`, `da`, `del`, contextual `do`/`no`, `como`, `para`).
+fn count_non_english_function_words(words: &[&str]) -> (usize, usize) {
+    let all_two_letter_codes = words.len() >= 2 && words.iter().all(|w| w.len() == 2);
+    let mut strong = 0usize;
+    let mut total = 0usize;
+    for (idx, w) in words.iter().enumerate() {
         let lw = w.to_ascii_lowercase();
+        let in_middle = idx > 0 && idx + 1 < words.len();
+        if !all_two_letter_codes
+            && in_middle
+            && matches!(
+                lw.as_str(),
+                "de" | "da" | "del" | "ao" | "aos" | "em" | "na" | "nas"
+            )
+        {
+            strong += 1;
+            total += 1;
+            continue;
+        }
+        if lw == "do" && is_romance_do(words, idx) {
+            strong += 1;
+            total += 1;
+            continue;
+        }
+        if lw == "no" && is_romance_no(words, idx) {
+            strong += 1;
+            total += 1;
+            continue;
+        }
         if matches!(
             lw.as_str(),
             "como"
@@ -755,6 +941,8 @@ fn count_non_english_function_words(words: &[&str]) -> usize {
                 | "para"
                 | "pelo"
                 | "pela"
+                | "pelos"
+                | "pelas"
                 | "antes"
                 | "depois"
                 | "sem"
@@ -769,26 +957,19 @@ fn count_non_english_function_words(words: &[&str]) -> usize {
                 | "donde"
                 | "cuando"
                 | "cuales"
-                | "comment"
                 | "pourquoi"
                 | "warum"
                 | "welche"
                 | "nao"
                 | "uma"
-                | "dos"
                 | "das"
-                | "nos"
-                | "com"
                 | "que"
                 | "por"
                 | "los"
                 | "las"
                 | "una"
-                | "la"
-                | "le"
                 | "les"
                 | "une"
-                | "des"
                 | "sur"
                 | "avec"
                 | "pour"
@@ -797,11 +978,240 @@ fn count_non_english_function_words(words: &[&str]) -> usize {
                 | "und"
                 | "mit"
                 | "nicht"
+                | "chez"
+                | "aux"
+                | "della"
+                | "dello"
+                | "dalla"
         ) {
-            hits += 1;
+            strong += 1;
+            total += 1;
+            continue;
+        }
+        if lw == "comment"
+            && idx == 0
+            && words.len() >= 3
+            && !is_common_english_word(words[1])
+            && !is_preserved_english_tech_term(words[1])
+        {
+            total += 1;
+            continue;
+        }
+        if matches!(
+            lw.as_str(),
+            "dos" | "nos" | "com" | "la" | "le" | "des" | "el" | "al" | "du" | "au" | "nel" | "sul"
+        ) {
+            total += 1;
         }
     }
-    hits
+    (strong, total)
+}
+
+/// Detects unambiguous Romance infinitive verbs (`-ar`/`-ir` excluding English `-ar`/`-ir` nouns,
+/// and leading `-er` infinitives like `ler`, `mover`, `remover`, `fazer`) and unambiguous
+/// Romance software/UI nouns (`arquivo`, `erro`, `tarefa`, `ajustes`, `rede`, `texto`, `fila`, etc.).
+fn has_romance_verb_or_noun(words: &[&str]) -> bool {
+    const EN_AR_IR_EXCEPTIONS: &[&str] = &[
+        "clear",
+        "linear",
+        "scalar",
+        "regular",
+        "similar",
+        "circular",
+        "modular",
+        "granular",
+        "singular",
+        "angular",
+        "cellular",
+        "popular",
+        "familiar",
+        "peculiar",
+        "particular",
+        "nuclear",
+        "solar",
+        "polar",
+        "lunar",
+        "calendar",
+        "grammar",
+        "tabular",
+        "dollar",
+        "collar",
+        "pillar",
+        "scholar",
+        "sugar",
+        "radar",
+        "sonar",
+        "lidar",
+        "avatar",
+        "guitar",
+        "bazaar",
+        "mortar",
+        "nectar",
+        "cedar",
+        "altar",
+        "cigar",
+        "vinegar",
+        "pulsar",
+        "quasar",
+        "untar",
+        "foobar",
+        "repair",
+        "unpair",
+        "impair",
+        "chair",
+        "stair",
+        "flair",
+        "their",
+        "elixir",
+        "memoir",
+        "choir",
+        "nadir",
+        "despair",
+        "corsair",
+        "affair",
+        "planar",
+        "molar",
+        "velar",
+        "vicar",
+        "friar",
+        "briar",
+    ];
+    const LEADING_ROMANCE_VERBS: &[&str] = &[
+        "ler",
+        "ver",
+        "fazer",
+        "trazer",
+        "mover",
+        "remover",
+        "escrever",
+        "obter",
+        "manter",
+        "conter",
+        "receber",
+        "devolver",
+        "esconder",
+        "escolher",
+        "percorrer",
+        "preencher",
+        "proteger",
+        "entender",
+        "aprender",
+        "descer",
+        "leer",
+        "hacer",
+        "volver",
+        "poner",
+        "tener",
+        "lire",
+        "faire",
+        "ecrire",
+        "mettre",
+        "prendre",
+        "ouvrir",
+        "fermer",
+        "leggere",
+        "scrivere",
+        "registrar",
+    ];
+    const ROMANCE_NOUNS: &[&str] = &[
+        "erro",
+        "erros",
+        "arquivo",
+        "arquivos",
+        "busca",
+        "buscas",
+        "tarefa",
+        "tarefas",
+        "ajuste",
+        "ajustes",
+        "rede",
+        "redes",
+        "texto",
+        "textos",
+        "servidor",
+        "servidores",
+        "disco",
+        "discos",
+        "fila",
+        "filas",
+        "limite",
+        "limites",
+        "formato",
+        "formatos",
+        "senha",
+        "senhas",
+        "chave",
+        "chaves",
+        "cofre",
+        "conta",
+        "contas",
+        "notas",
+        "banco",
+        "dados",
+        "tela",
+        "telas",
+        "janela",
+        "janelas",
+        "sessao",
+        "usuario",
+        "usuarios",
+        "codigo",
+        "caminho",
+        "convite",
+        "chamada",
+        "pedido",
+        "pedidos",
+        "resposta",
+        "respostas",
+        "memoria",
+        "archivo",
+        "archivos",
+        "carpeta",
+        "carpetas",
+        "tarea",
+        "tareas",
+        "cuenta",
+        "cuentas",
+        "clave",
+        "claves",
+        "contrasena",
+        "busqueda",
+        "fichero",
+        "fichier",
+        "fichiers",
+        "dossier",
+        "reseau",
+        "disque",
+        "serveur",
+        "erreur",
+        "erreurs",
+        "compte",
+        "parametres",
+    ];
+    for (idx, w) in words.iter().enumerate() {
+        let lw = w.to_ascii_lowercase();
+        if !lw.bytes().all(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        if idx == 0 && LEADING_ROMANCE_VERBS.contains(&lw.as_str()) {
+            return true;
+        }
+        if ROMANCE_NOUNS.contains(&lw.as_str()) {
+            return true;
+        }
+        if lw.len() >= 5
+            && (lw.ends_with("ar") || lw.ends_with("ir"))
+            && !lw.ends_with("bar")
+            && !lw.ends_with("dir")
+            && lw != "registrar"
+            && !is_common_english_word(&lw)
+            && !is_preserved_english_tech_term(&lw)
+            && !EN_AR_IR_EXCEPTIONS.contains(&lw.as_str())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_code_like_token(tok: &str) -> bool {
@@ -1688,7 +2098,10 @@ impl OnnxMarianTranslator {
         if let Some(ref custom) = self.override_repo {
             return custom.as_str();
         }
-        if is_likely_romance(query) {
+        let latin_fallback_to_romance = !LoadedMarian::is_cached(DEFAULT_MUL_REPO, &self.cache_dir)
+            && LoadedMarian::is_cached(DEFAULT_ROMANCE_REPO, &self.cache_dir)
+            && query.chars().all(|c| !c.is_alphabetic() || c <= '\u{024F}');
+        if is_likely_romance(query) || latin_fallback_to_romance {
             DEFAULT_ROMANCE_REPO
         } else {
             DEFAULT_MUL_REPO
@@ -1753,35 +2166,51 @@ fn is_likely_romance(query: &str) -> bool {
     }) {
         return false;
     }
+    let words: Vec<&str> = query
+        .split_whitespace()
+        .map(|raw| {
+            raw.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != ':' && c != '.'
+            })
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_german_cue = words.iter().any(|w| {
+        let lw = w.to_ascii_lowercase();
+        matches!(
+            lw.as_str(),
+            "warum" | "welche" | "der" | "und" | "mit" | "nicht"
+        ) || lw.ends_with("heit")
+            || lw.ends_with("keit")
+            || lw.ends_with("schaft")
+    });
     if let Some(info) = latin_detector().detect(query) {
         if matches!(info.lang(), Lang::Por | Lang::Spa | Lang::Fra | Lang::Ita) {
             return true;
         }
         if matches!(info.lang(), Lang::Deu | Lang::Nld) {
-            let words: Vec<&str> = query.split_whitespace().collect();
-            if has_non_english_morph_marker(&words)
-                && !query.split_whitespace().any(|w| {
-                    let lw = w.to_ascii_lowercase();
-                    lw.ends_with("heit") || lw.ends_with("keit") || lw.ends_with("schaft")
-                })
+            if !has_german_cue
+                && (has_non_english_morph_marker(&words)
+                    || has_romance_verb_or_noun(&words)
+                    || count_non_english_function_words(&words).0 >= 1)
             {
                 return true;
             }
             return false;
         }
     }
-    // Check PT/ES/FR diacritics, function words, or Romance morphology
+    if has_german_cue {
+        return false;
+    }
+    // Check PT/ES/FR diacritics, function words, Romance verbs/nouns, or Romance morphology
     query.chars().any(|c| {
         matches!(
             c,
             'ã' | 'õ' | 'ç' | 'ñ' | 'ê' | 'â' | 'á' | 'é' | 'í' | 'ó' | 'ú'
         )
-    }) || query.split_whitespace().any(|w| {
-        matches!(
-            w.to_ascii_lowercase().as_str(),
-            "como" | "onde" | "quais" | "qual" | "quando" | "para" | "donde" | "cuando" | "comment"
-        )
-    }) || has_non_english_morph_marker(&query.split_whitespace().collect::<Vec<_>>())
+    }) || count_non_english_function_words(&words).0 >= 1
+        || has_romance_verb_or_noun(&words)
+        || has_non_english_morph_marker(&words)
 }
 
 impl QueryTranslator for OnnxMarianTranslator {
@@ -2167,6 +2596,90 @@ mod tests {
     }
 
     #[test]
+    fn tdd_0414_item1_short_pt_es_queries_translate_while_english_stays_untranslated() {
+        // 5 regressions from 0.4.12 -> 0.4.13
+        let regressed_pt = [
+            "cancelar a busca",
+            "erro de disco",
+            "formato de data",
+            "editor de texto",
+            "status do servidor",
+        ];
+        // 13 pre-existing short PT/ES misses
+        let short_pt_es = [
+            "abrir arquivo",
+            "abrir ajustes",
+            "mover arquivo",
+            "cancelar tarefa",
+            "cancelar download",
+            "erro de rede",
+            "error de red",
+            "ler config",
+            "abrir terminal",
+            "copiar link",
+            "limite de tokens",
+            "total de tokens",
+            "fila de jobs",
+        ];
+        // Generalization controls (similar Romance short phrases)
+        let extra_pt_es = [
+            "erro do banco",
+            "chave do wifi",
+            "tamanho do cache",
+            "error del servidor",
+            "fechar janela",
+            "salvar config",
+            "baixar modelo",
+            "erro na rede",
+            "busca em memoria",
+        ];
+        // English queries that MUST remain untranslated
+        let english_controls = [
+            "cancel download",
+            "open file",
+            "network error",
+            "parse config",
+            "do not cache",
+            "how do tokens work",
+            "what do agents return",
+            "to do list",
+            "no cache",
+            "return no error",
+            "parse doc comment",
+            "add comment to issue",
+            "kubernetes ingress nginx helm chart",
+            "docker compose postgres volume mount",
+            "caddy traefik certbot acme wildcard",
+            "cilium flannel calico cni",
+            "del key handler",
+            "timeout no retry",
+            "sidebar layout",
+            "angular scalar linear",
+        ];
+
+        let mut failures = Vec::new();
+        for q in regressed_pt
+            .iter()
+            .chain(short_pt_es.iter())
+            .chain(extra_pt_es.iter())
+        {
+            if !needs_translation(q) {
+                failures.push(format!("expected needs_translation({q:?}) == true"));
+            }
+            #[cfg(feature = "onnx")]
+            if !is_likely_romance(q) {
+                failures.push(format!("expected is_likely_romance({q:?}) == true"));
+            }
+        }
+        for q in english_controls {
+            if needs_translation(q) {
+                failures.push(format!("expected needs_translation({q:?}) == false"));
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
     #[ignore = "live local MarianMT translator quality + latency benchmark"]
     fn live_marian_translator_pt_to_en() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
@@ -2198,6 +2711,24 @@ mod tests {
             "como o comprimento e o angulo em radianos sao aplicados como variaveis CSS",
             "onde o sistema pega a lista de contas do WhatsApp configuradas",
             "como o codigo verifica se um caminho de avatar e relativo ao workspace",
+            "cancelar a busca",
+            "erro de disco",
+            "formato de data",
+            "editor de texto",
+            "status do servidor",
+            "abrir arquivo",
+            "abrir ajustes",
+            "mover arquivo",
+            "cancelar tarefa",
+            "cancelar download",
+            "erro de rede",
+            "error de red",
+            "ler config",
+            "abrir terminal",
+            "copiar link",
+            "limite de tokens",
+            "total de tokens",
+            "fila de jobs",
         ];
         // Warmup
         let _ = tr.translate_to_english("olá mundo")?;

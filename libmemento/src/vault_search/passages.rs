@@ -23,7 +23,7 @@ use crate::lang_stem;
 use crate::ops_memory::redact::redact_secrets;
 
 /// Bump when passages must be rebuilt because their content or fields changed.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const META_FILENAME: &str = "texts_meta.json";
 /// Larger plain-text files are data dumps (census microdata, training corpora), not texts someone reads.
 pub const MAX_TEXT_BYTES: u64 = doc_extract::MAX_TEXT_BYTES;
