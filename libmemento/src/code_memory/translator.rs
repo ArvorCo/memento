@@ -751,6 +751,9 @@ fn count_non_english_function_words(words: &[&str]) -> usize {
 }
 
 fn is_code_like_token(tok: &str) -> bool {
+    if !tok.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
     if tok.contains("::") || tok.contains('/') || tok.contains('_') {
         return true;
     }
@@ -766,7 +769,7 @@ fn is_code_like_token(tok: &str) -> bool {
     }
     let ascii_letters: usize = tok.chars().filter(|c| c.is_ascii_alphabetic()).count();
     let ascii_upper: usize = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
-    ascii_letters >= 3 && ascii_upper == ascii_letters
+    ascii_letters >= 2 && ascii_upper == ascii_letters
 }
 
 fn is_preserved_english_tech_term(tok: &str) -> bool {
@@ -788,6 +791,7 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "socket"
             | "sockets"
             | "proxy"
+            | "relay"
             | "stream"
             | "streams"
             | "worker"
@@ -809,13 +813,27 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "callback"
             | "callbacks"
             | "vault"
+            | "workspace"
+            | "worktree"
+            | "sandbox"
             | "query"
             | "branch"
             | "commit"
             | "patch"
+            | "diff"
+            | "merge"
+            | "rebase"
+            | "repo"
+            | "repos"
+            | "git"
             | "queue"
             | "batch"
+            | "chunk"
+            | "chunks"
             | "retry"
+            | "backoff"
+            | "lease"
+            | "mutex"
             | "cursor"
             | "offset"
             | "layout"
@@ -826,6 +844,40 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "sync"
             | "auth"
             | "oauth"
+            | "tag"
+            | "tags"
+            | "blob"
+            | "blobs"
+            | "peer"
+            | "peers"
+            | "host"
+            | "hosts"
+            | "bot"
+            | "bots"
+            | "skill"
+            | "skills"
+            | "onboarding"
+            | "cli"
+            | "gui"
+            | "tui"
+            | "sdk"
+            | "api"
+            | "url"
+            | "uri"
+            | "rpc"
+            | "mcp"
+            | "acp"
+            | "mlx"
+            | "ipc"
+            | "ttl"
+            | "stdin"
+            | "stdout"
+            | "stderr"
+            | "css"
+            | "xml"
+            | "csv"
+            | "pdf"
+            | "sql"
             | "playwright"
             | "chromium"
             | "sqlite"
@@ -881,6 +933,156 @@ fn is_preserved_english_tech_term(tok: &str) -> bool {
             | "scheduler"
             | "orchestrator"
     )
+}
+
+/// Shield code identifiers, filenames, acronyms, and universal English software loanwords
+/// with opaque numeric placeholders before NMT encoding so MarianMT never mistranslates or
+/// corrupts them (e.g. `latest.json` -> `entrepreneurship.json`, `WhatsApp` -> `LDsApp`,
+/// `RPC` -> `CPR`, `rust` -> `initials`, `hooks` -> `reconnections`), then restore them in
+/// their exact grammatical slots via [`restore_tech_tokens`].
+pub(crate) fn shield_tech_tokens(query: &str) -> (String, Vec<(String, String)>) {
+    // Distinct 4-digit primes with zero shared adjacent digit pairs so MarianMT's
+    // 3-gram repeat-ban (`collect_repeat_bans`) never collides across multiple placeholders.
+    const PLACEHOLDER_CODES: &[&str] = &[
+        "4817", "5923", "6379", "8291", "9467", "3581", "2749", "6197", "7349", "5189", "8641",
+        "4273",
+    ];
+    let mut placeholders: Vec<(String, String)> = Vec::new();
+    let mut out_parts: Vec<String> = Vec::new();
+    let mut code_idx: usize = 0;
+
+    for raw in query.split_whitespace() {
+        let trim_pred = |c: char| {
+            !c.is_alphanumeric() && c != '_' && c != '-' && c != '/' && c != ':' && c != '.'
+        };
+        let lead_len = raw.find(|c: char| !trim_pred(c)).unwrap_or(raw.len());
+        let leading = &raw[..lead_len];
+        let rest = &raw[lead_len..];
+        let core_end = rest
+            .rfind(|c: char| !trim_pred(c))
+            .map(|idx| idx + rest[idx..].chars().next().map_or(0, char::len_utf8))
+            .unwrap_or(0);
+        let core = &rest[..core_end];
+        let trailing = &rest[core_end..];
+
+        let should_shield = core.len() >= 2
+            && core.chars().any(|c| c.is_ascii_alphabetic())
+            && (is_code_like_token(core) || is_preserved_english_tech_term(core));
+
+        if should_shield {
+            let mut ph_opt: Option<String> = None;
+            while code_idx < PLACEHOLDER_CODES.len() {
+                let candidate = PLACEHOLDER_CODES[code_idx];
+                code_idx += 1;
+                if !query.contains(candidate) {
+                    ph_opt = Some(candidate.to_owned());
+                    break;
+                }
+            }
+            if let Some(ph) = ph_opt {
+                out_parts.push(format!("{leading}{ph}{trailing}"));
+                placeholders.push((ph, core.to_owned()));
+            } else {
+                out_parts.push(raw.to_owned());
+            }
+        } else {
+            out_parts.push(raw.to_owned());
+        }
+    }
+
+    (out_parts.join(" "), placeholders)
+}
+
+/// Capitalize the leading letter and append `?` for Romance interrogative queries so
+/// MarianMT (`opus-mt-ROMANCE-en`, trained on punctuated sentences) parses them as full
+/// questions rather than mid-sentence subordinate clauses.
+pub(crate) fn format_query_for_mt(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let mut out = String::with_capacity(trimmed.len() + 2);
+    if let Some(first) = chars.next() {
+        if first.is_lowercase() {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+        } else {
+            out.push(first);
+        }
+        out.push_str(chars.as_str());
+    }
+    let first_word = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_lowercase();
+    let is_interrogative = matches!(
+        first_word.as_str(),
+        "como"
+            | "qual"
+            | "quais"
+            | "onde"
+            | "quando"
+            | "quem"
+            | "porque"
+            | "por"
+            | "cómo"
+            | "cuál"
+            | "cuáles"
+            | "dónde"
+            | "cuándo"
+            | "quién"
+            | "qué"
+            | "comment"
+            | "quel"
+            | "quelle"
+            | "quels"
+            | "quelles"
+            | "où"
+            | "quand"
+            | "pourquoi"
+            | "come"
+            | "quale"
+            | "quali"
+            | "dove"
+            | "perché"
+    ) || trimmed.to_lowercase().starts_with("o que ");
+    if is_interrogative && !out.ends_with(['?', '.', '!']) {
+        out.push('?');
+    }
+    out
+}
+
+pub(crate) fn restore_tech_tokens(translated: &str, placeholders: &[(String, String)]) -> String {
+    if placeholders.is_empty() {
+        return translated.to_owned();
+    }
+    let mut out = translated.to_owned();
+    for (ph, orig) in placeholders {
+        let mut rebuilt = String::with_capacity(out.len() + orig.len());
+        let bytes = out.as_bytes();
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(ph.as_str()) {
+            let start = cursor + rel;
+            let end = start + ph.len();
+            let prev_is_alnum = start > 0 && bytes[start - 1].is_ascii_alphanumeric();
+            let next_is_alnum = end < bytes.len() && bytes[end].is_ascii_alphanumeric();
+            if !prev_is_alnum && !next_is_alnum {
+                rebuilt.push_str(&out[cursor..start]);
+                rebuilt.push_str(orig);
+                cursor = end;
+            } else {
+                rebuilt.push_str(&out[cursor..end]);
+                cursor = end;
+            }
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
 }
 
 pub(crate) fn extract_preserved_identifiers(query: &str) -> Vec<String> {
@@ -1526,6 +1728,8 @@ impl QueryTranslator for OnnxMarianTranslator {
                 }
             }
 
+            let formatted_for_mt = format_query_for_mt(normalized);
+            let (shielded, placeholders) = shield_tech_tokens(&formatted_for_mt);
             let repo_id = self.select_repo(normalized).to_owned();
             let mut models_guard = self
                 .models
@@ -1538,10 +1742,11 @@ impl QueryTranslator for OnnxMarianTranslator {
             let raw_translated = models_guard
                 .get_mut(&repo_id)
                 .expect("translator loaded")
-                .translate(normalized)?;
+                .translate(&shielded)?;
             drop(models_guard);
 
-            let mut translated = fix_leading_interrogative_as(normalized, &raw_translated);
+            let restored = restore_tech_tokens(&raw_translated, &placeholders);
+            let mut translated = fix_leading_interrogative_as(normalized, &restored);
 
             if translated.is_empty() || translated.eq_ignore_ascii_case(normalized) {
                 return Ok(None);
@@ -1783,6 +1988,46 @@ mod tests {
     }
 
     #[test]
+    fn tdd_0412_item4_shield_and_restore_tech_tokens_and_format_interrogative() {
+        let formatted =
+            format_query_for_mt("como o treinamento federado busca o latest.json da versao");
+        assert_eq!(
+            formatted,
+            "Como o treinamento federado busca o latest.json da versao?"
+        );
+        // Non-interrogative short query is capitalized without forcing `?`
+        assert_eq!(format_query_for_mt("apagar conta"), "Apagar conta");
+
+        // Placeholders shield filenames, acronyms, CamelCase, and English software loanwords,
+        // use distinct non-colliding prime codes, and restore them in exact grammatical position.
+        let (shielded, phs) = shield_tech_tokens(
+            "Como o serviço LaunchAgent do gateway no macOS busca latest.json via RPC?",
+        );
+        assert!(!shielded.contains("LaunchAgent"));
+        assert!(!shielded.contains("gateway"));
+        assert!(!shielded.contains("macOS"));
+        assert!(!shielded.contains("latest.json"));
+        assert!(!shielded.contains("RPC"));
+        assert_eq!(phs.len(), 5);
+        // Numbers like 64 are NOT shielded
+        let (num_shielded, num_phs) =
+            shield_tech_tokens("Como a CLI lê 64 linhas em JSON no workspace?");
+        assert!(num_shielded.contains("64"));
+        assert_eq!(num_phs.len(), 3);
+
+        // Simulated English MT output keeps placeholders in grammatical position -> exact restore
+        let fake_mt = format!(
+            "How does the {} service of {} on {} fetch {} via {}?",
+            phs[0].0, phs[1].0, phs[2].0, phs[3].0, phs[4].0
+        );
+        let restored = restore_tech_tokens(&fake_mt, &phs);
+        assert_eq!(
+            restored,
+            "How does the LaunchAgent service of gateway on macOS fetch latest.json via RPC?"
+        );
+    }
+
+    #[test]
     #[ignore = "live local MarianMT translator quality + latency benchmark"]
     fn live_marian_translator_pt_to_en() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
@@ -1807,6 +2052,13 @@ mod tests {
             "Como uma capa em HTML é aberta no Chromium via Playwright e salva como imagem PNG?",
             "como o numero de tokens economizados e decidido ao salvar uma resposta no cache",
             "Como o número de tokens economizados é decidido ao salvar uma resposta no cache?",
+            "como o treinamento federado busca o latest.json da versao",
+            "como o rust valida o tipo de memoria antes de salvar no memento",
+            "como o fluxo de resposta esconde texto dentro de tags de pensamento",
+            "como o painel administrativo atualiza um chamado via RPC",
+            "como o comprimento e o angulo em radianos sao aplicados como variaveis CSS",
+            "onde o sistema pega a lista de contas do WhatsApp configuradas",
+            "como o codigo verifica se um caminho de avatar e relativo ao workspace",
         ];
         // Warmup
         let _ = tr.translate_to_english("olá mundo")?;

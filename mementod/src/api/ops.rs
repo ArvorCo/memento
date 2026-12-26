@@ -1779,7 +1779,7 @@ pub struct CodeSearchResponse {
     pub texts: Vec<TextHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -2675,6 +2675,26 @@ mod tests {
         assert!(
             packed_code.code_symbols.iter().any(|c| c.symbol == "put"),
             "Item 3 positive control: genuine code task must still return ResponseCache::put"
+        );
+    }
+
+    #[test]
+    fn tdd_0412_item5_code_search_response_always_serializes_low_confidence() {
+        let resp = CodeSearchResponse {
+            hits: Vec::new(),
+            texts: Vec::new(),
+            warnings: Vec::new(),
+            low_confidence: false,
+            notice: None,
+            translated_query: None,
+            timings: None,
+            took_ms: 1.0,
+        };
+        let val = serde_json::to_value(&resp).expect("serialize CodeSearchResponse");
+        assert_eq!(
+            val.get("low_confidence"),
+            Some(&serde_json::Value::Bool(false)),
+            "Item 5: CodeSearchResponse JSON must always include low_confidence even when false: {val}"
         );
     }
 }

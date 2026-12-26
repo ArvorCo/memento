@@ -2,7 +2,6 @@
 //! for Swift, Kotlin, Go, Java, C/C++, Ruby, C#, PHP, SQL, and Shell.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use super::parser::{CodeLang, ExtractedSymbol, NOISE_CALLEES};
 
@@ -170,45 +169,7 @@ pub fn extract_extra_language(
 }
 
 fn extra_is_test_path(rel_path: &str) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    let fname = Path::new(&lower)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    lower.contains("/tests/")
-        || lower.contains("/test/")
-        || lower.contains("/__tests__/")
-        || lower.contains("/androidtest/")
-        || lower.contains("/spec/")
-        || lower.contains("/e2e/")
-        || lower.contains("/scripts/contracts/")
-        || lower.starts_with("tests/")
-        || lower.starts_with("test/")
-        || lower.starts_with("__tests__/")
-        || lower.starts_with("spec/")
-        || lower.starts_with("e2e/")
-        || lower.starts_with("scripts/contracts/")
-        || lower.contains("_probe.")
-        || lower.contains(".probe.")
-        || fname.ends_with("tests.swift")
-        || fname.ends_with("test.swift")
-        || fname.ends_with("probe.swift")
-        || fname.ends_with("test.kt")
-        || fname.ends_with("tests.kt")
-        || fname.ends_with("probe.kt")
-        || fname.ends_with("_test.go")
-        || fname.ends_with("test.java")
-        || fname.ends_with("tests.java")
-        || fname.ends_with("probe.java")
-        || fname.ends_with("_test.c")
-        || fname.ends_with("_test.cc")
-        || fname.ends_with("_test.cpp")
-        || fname.ends_with("_spec.rb")
-        || fname.ends_with("_test.rb")
-        || fname.ends_with("test.cs")
-        || fname.ends_with("tests.cs")
-        || fname.ends_with("test.php")
-        || fname.starts_with("test_")
+    super::parser::is_test_path_any(rel_path)
 }
 
 /// Precompute brace depth at the start of every line (ignoring comments and strings),

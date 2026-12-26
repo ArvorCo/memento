@@ -225,7 +225,7 @@ impl ConfiguredModel {
 
     pub(crate) fn min_dense_sim(self) -> f32 {
         match self {
-            Self::Qwen3Embedding06B => 0.47,
+            Self::Qwen3Embedding06B => 0.60,
             Self::MultilingualE5Small | Self::MultilingualE5Base => 0.790,
             Self::ParaphraseMlMiniLmQ => 0.45,
         }
@@ -609,7 +609,19 @@ impl FastEmbedBackend {
                     .model
                     .lock()
                     .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
-                let model = self.ensure_loaded(&mut guard)?;
+                let was_loaded = guard.is_some();
+                let mut model = self.ensure_loaded(&mut guard)?;
+                if !was_loaded && yield_to_queries && self.priority_gate.has_waiting_query() {
+                    // Hand the freshly loaded model to any waiting live query before running the
+                    // first background micro-batch (Item 6b).
+                    drop(guard);
+                    self.priority_gate.wait_if_query_waiting();
+                    guard = self
+                        .model
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
+                    model = self.ensure_loaded(&mut guard)?;
+                }
                 match model {
                     #[cfg(feature = "onnx")]
                     LoadedEmbedder::Onnx(m) => m.embed(batch, Some(chunk.len()))?,
@@ -849,6 +861,40 @@ impl VectorStore {
         self.entries.iter().any(|e| e.repo_ci == repo_ci)
     }
 
+    /// Re-classify `is_test` flags on stored vector entries for `repo_ci` when the `is_test`
+    /// path rule version changes, without recomputing any dense embeddings (Item 3a).
+    pub fn sync_test_flags<F>(&mut self, repo_ci: &str, mut classify: F) -> bool
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        let prefix = format!("{repo_ci}::");
+        let mut changed = false;
+        for e in &mut self.entries {
+            if e.repo_ci != repo_ci {
+                continue;
+            }
+            let rel_path = e
+                .file_key
+                .strip_prefix(&prefix)
+                .unwrap_or(e.file_key.as_str());
+            let next = classify(rel_path, &e.kind);
+            if e.is_test != next {
+                e.is_test = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub fn set_all_test_flags_for_test(&mut self, repo_ci: &str, value: bool) {
+        for e in &mut self.entries {
+            if e.repo_ci == repo_ci {
+                e.is_test = value;
+            }
+        }
+    }
+
     /// Exact cosine similarity scan (L2-normalized dot product).
     /// Scans 20,000 × 384-dim f32 vectors in ~3 ms on Apple Silicon with 100% exact recall.
     pub fn search(
@@ -896,6 +942,34 @@ impl VectorStore {
             .into_iter()
             .map(|(id, sim)| (id.to_owned(), sim))
             .collect()
+    }
+
+    /// Compute exact cosine similarity for a targeted set of symbol IDs (e.g. BM25 or single-leg
+    /// candidates that fell just outside `top_k`) so dual-leg fusion has no cliff at `top_k`.
+    pub fn score_ids(
+        &self,
+        query_vec: &[f32],
+        repo_ci: Option<&str>,
+        ids: &HashSet<&str>,
+    ) -> std::collections::HashMap<String, f32> {
+        let mut out = std::collections::HashMap::new();
+        if query_vec.is_empty() || ids.is_empty() || self.entries.is_empty() {
+            return out;
+        }
+        for e in &self.entries {
+            if let Some(r) = repo_ci {
+                if e.repo_ci != r {
+                    continue;
+                }
+            }
+            if e.vector.len() == query_vec.len() && ids.contains(e.id.as_str()) {
+                out.insert(e.id.clone(), dot_product(query_vec, &e.vector));
+                if out.len() == ids.len() {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 

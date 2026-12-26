@@ -49,6 +49,9 @@ const TEXT_KIND: &str = "text";
 /// Texts shown below the code when a search did not ask for either of them.
 const TEXTS_BESIDE_CODE: usize = 3;
 const META_FILENAME: &str = "repo_meta.json";
+/// Bump whenever `parser::is_test_path_any` changes so existing indexes re-tag `is_test`
+/// across Tantivy and `vectors.bin` without re-computing dense embeddings (Item 3a).
+const TEST_RULE_VERSION: u32 = 2;
 const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024;
 const RANK1_SNIPPET_LINES: usize = 40;
 const RANK2_SNIPPET_LINES: usize = 40;
@@ -181,6 +184,9 @@ pub struct RepoMeta {
     /// missing vectors are not taken for a pending backfill on every run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nothing_to_embed: Option<String>,
+    /// Version of `parser::is_test_path_any` used to tag `is_test` on this repo's records/vectors.
+    #[serde(default)]
+    pub test_rule_version: u32,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -286,7 +292,7 @@ pub struct CodeSearchOutcome {
     pub texts: Vec<TextHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
@@ -789,6 +795,93 @@ impl CodeStore {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
+        // Item 3a (0.4.12): When `TEST_RULE_VERSION` changes, migrate `is_test` flags in-place
+        // on both Tantivy records and `vectors.bin` without re-embedding a single vector.
+        let stale_test_repos: HashSet<String> = persisted
+            .repos
+            .iter()
+            .filter(|(_, m)| m.test_rule_version != TEST_RULE_VERSION)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !stale_test_repos.is_empty() {
+            let mut vectors_changed = false;
+            for repo_ci in &stale_test_repos {
+                if vectors.sync_test_flags(repo_ci, |rel, kind| {
+                    kind == "test" || parser::is_test_path_any(rel)
+                }) {
+                    vectors_changed = true;
+                }
+            }
+            let mut to_rewrite: Vec<CodeSymbolRecord> = Vec::new();
+            let searcher = reader.searcher();
+            for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+                for doc_id in 0..seg_reader.max_doc() {
+                    if seg_reader.is_deleted(doc_id) {
+                        continue;
+                    }
+                    let addr = tantivy::DocAddress::new(seg_ord as u32, doc_id);
+                    if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
+                        if let Some(mut rec) = doc_to_record(&doc, fields) {
+                            if stale_test_repos.contains(&rec.repo.to_lowercase()) {
+                                let next_is_test =
+                                    rec.kind == "test" || parser::is_test_path_any(&rec.file_path);
+                                if rec.is_test != next_is_test {
+                                    rec.is_test = next_is_test;
+                                    to_rewrite.push(rec);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !to_rewrite.is_empty() {
+                let mut file_cache: HashMap<(String, String), Vec<String>> = HashMap::new();
+                let mut writer = index.writer_with_num_threads(1, 30 * 1024 * 1024)?;
+                for rec in &to_rewrite {
+                    let repo_ci = rec.repo.to_lowercase();
+                    let file_key = format!("{repo_ci}::{}", rec.file_path);
+                    let body = persisted
+                        .repos
+                        .get(&repo_ci)
+                        .and_then(|meta| {
+                            let key = (repo_ci.clone(), rec.file_path.clone());
+                            let lines = file_cache.entry(key).or_insert_with(|| {
+                                fs::read(Path::new(&meta.root).join(&rec.file_path))
+                                    .ok()
+                                    .map(|b| {
+                                        String::from_utf8_lossy(&b)
+                                            .lines()
+                                            .map(str::to_owned)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            });
+                            if lines.is_empty() {
+                                return None;
+                            }
+                            let start = rec.line_start.saturating_sub(1).min(lines.len());
+                            let end = rec.line_end.min(lines.len()).max(start);
+                            Some(lines[start..end].join("\n"))
+                        })
+                        .unwrap_or_else(|| format!("{} {}", rec.body_tokens, rec.string_tokens));
+                    writer.delete_term(Term::from_field_text(fields.id, &rec.id));
+                    writer.add_document(symbol_to_doc(rec, &body, &file_key, fields))?;
+                }
+                writer.commit()?;
+                writer.wait_merging_threads()?;
+                reader.reload()?;
+            }
+            if vectors_changed {
+                let _ = vectors.save(dir);
+            }
+            for repo_ci in &stale_test_repos {
+                if let Some(meta) = persisted.repos.get_mut(repo_ci) {
+                    meta.test_rule_version = TEST_RULE_VERSION;
+                }
+            }
+            let _ = persist_meta(dir, &persisted.repos);
+        }
+
         Ok(Self {
             dir: dir.to_path_buf(),
             embedder,
@@ -826,6 +919,24 @@ impl CodeStore {
             return Vec::new();
         };
         collect_repo_warnings(&guard.repos, repo)
+    }
+
+    /// Check whether the targeted repository (or any repository when `repo` is `None`)
+    /// currently has at least one dense vector in memory.
+    fn has_target_vectors(&self, repo: Option<&str>) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.vectors.is_empty() {
+            return false;
+        }
+        match repo.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let key = resolve_repo_key(&guard.repos, raw).unwrap_or_else(|| raw.to_lowercase());
+                guard.vectors.has_repo_vectors(&key)
+            }
+            None => true,
+        }
     }
 
     /// Item 2 (0.4.8): Automatically backfill dense semantic vectors in the background for any
@@ -1412,6 +1523,7 @@ impl CodeStore {
                             unindexed_ext_counts: s.unindexed_ext_counts.clone(),
                             indexed_at: now_ts,
                             nothing_to_embed,
+                            test_rule_version: TEST_RULE_VERSION,
                         }),
                     ));
                 } else {
@@ -2042,9 +2154,13 @@ impl CodeStore {
         // files are always reflected on the same query while keeping p95 well under 500 ms.
         let want_translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
         let want_embed = !opts.bm25_only && self.embedder.is_enabled();
+        // Item 6b (0.4.12): Skip cold query embedding while target repo(s) still have 0 dense
+        // vectors (e.g. right after `models download` while background backfill is starting),
+        // avoiding multi-second cold GGUF load / lock contention for a search that has no vectors.
+        let run_embed_query = want_embed && self.has_target_vectors(repo);
         // Hold query priority across both original and translated query embeddings so a running
         // background refresh pauses cleanly between 4-passage micro-batches and never stalls search.
-        let query_priority = if want_embed {
+        let query_priority = if run_embed_query {
             self.embedder.begin_query_priority()
         } else {
             None
@@ -2082,7 +2198,7 @@ impl CodeStore {
                 None
             };
             let t_e = Instant::now();
-            let query_vec = if want_embed {
+            let query_vec = if run_embed_query {
                 self.embedder.embed_query(query).ok().flatten()
             } else {
                 None
@@ -2118,7 +2234,7 @@ impl CodeStore {
         }
 
         let t_emb_en = Instant::now();
-        let en_query_vec: Option<Vec<f32>> = if want_embed {
+        let en_query_vec: Option<Vec<f32>> = if run_embed_query {
             if let Some(ref en_q) = translated_query {
                 self.embedder.embed_query(en_q).ok().flatten()
             } else {
@@ -2173,6 +2289,10 @@ impl CodeStore {
             .map(|en_q| analyze_code_query(en_q, kind))
             .filter(|a| !a.groups.is_empty());
         let wants_docs = analyzed.wants_docs || analyzed_en.as_ref().is_some_and(|a| a.wants_docs);
+        let query_mentions_contracts = {
+            let ql = query.to_ascii_lowercase();
+            ql.contains("contract") || ql.contains("contrato") || ql.contains("scripts/")
+        };
         let wants_behavior =
             analyzed.wants_behavior || analyzed_en.as_ref().is_some_and(|a| a.wants_behavior);
         let asks_init = analyzed.asks_init || analyzed_en.as_ref().is_some_and(|a| a.asks_init);
@@ -2274,7 +2394,7 @@ impl CodeStore {
                 kind_ci_filter.as_deref(),
                 include_tests,
                 include_docs,
-                140,
+                160,
             )
         } else {
             Vec::new()
@@ -2286,7 +2406,7 @@ impl CodeStore {
                 kind_ci_filter.as_deref(),
                 include_tests,
                 include_docs,
-                140,
+                160,
             )
         } else {
             Vec::new()
@@ -2524,14 +2644,62 @@ impl CodeStore {
             }
         }
 
+        // Backfill exact cosine similarities for merged BM25 / single-leg candidates that fell
+        // just outside `top_k` (240), eliminating the artificial zero-cliff in dual-leg fusion.
+        let tail_sim_orig = dense_top.last().map(|(_, s)| *s).unwrap_or(0.0);
+        let tail_sim_en = dense_en_top.last().map(|(_, s)| *s).unwrap_or(0.0);
+        let extra_orig_sims: HashMap<String, f32> = if let Some(ref qv) = query_vec {
+            let missing: HashSet<&str> = raw_records
+                .iter()
+                .map(|(r, _, _)| r.id.as_str())
+                .filter(|id| !dense_rank_map.contains_key(*id))
+                .collect();
+            guard
+                .vectors
+                .score_ids(qv, repo_ci_filter.as_deref(), &missing)
+        } else {
+            HashMap::new()
+        };
+        let extra_en_sims: HashMap<String, f32> = if let Some(ref qv) = en_query_vec {
+            let missing: HashSet<&str> = raw_records
+                .iter()
+                .map(|(r, _, _)| r.id.as_str())
+                .filter(|id| !dense_en_rank_map.contains_key(*id))
+                .collect();
+            guard
+                .vectors
+                .score_ids(qv, repo_ci_filter.as_deref(), &missing)
+        } else {
+            HashMap::new()
+        };
+
         let mut cands: Vec<Candidate> = Vec::with_capacity(raw_records.len());
         let mut file_union_mask: HashMap<(String, String), Vec<bool>> = HashMap::new();
         let mut file_union_mask_en: HashMap<(String, String), Vec<bool>> = HashMap::new();
 
         for (rec, raw_bm25, raw_bm25_en) in raw_records {
-            let (dense_rank, dense_sim) = dense_rank_map.get(&rec.id).copied().unwrap_or((0, 0.0));
-            let (dense_en_rank, dense_en_sim) =
-                dense_en_rank_map.get(&rec.id).copied().unwrap_or((0, 0.0));
+            let (dense_rank, dense_sim) = match dense_rank_map.get(&rec.id).copied() {
+                Some(pair) => pair,
+                None => match extra_orig_sims.get(&rec.id).copied() {
+                    Some(sim) if tail_sim_orig > 0.0 && sim >= tail_sim_orig * 0.90 => {
+                        let extra = ((tail_sim_orig - sim).max(0.0) * 1200.0) as usize;
+                        (dense_top.len() + 1 + extra.min(260), sim)
+                    }
+                    Some(sim) => (0, sim),
+                    None => (0, 0.0),
+                },
+            };
+            let (dense_en_rank, dense_en_sim) = match dense_en_rank_map.get(&rec.id).copied() {
+                Some(pair) => pair,
+                None => match extra_en_sims.get(&rec.id).copied() {
+                    Some(sim) if tail_sim_en > 0.0 && sim >= tail_sim_en * 0.90 => {
+                        let extra = ((tail_sim_en - sim).max(0.0) * 1200.0) as usize;
+                        (dense_en_top.len() + 1 + extra.min(260), sim)
+                    }
+                    Some(sim) => (0, sim),
+                    None => (0, 0.0),
+                },
+            };
             let sym_tokens = token_set_for_text(&rec.symbol);
             let qual_tokens = token_set_for_text(&rec.qualified_name);
             let path_tokens = token_set_for_text(&rec.file_path);
@@ -2966,11 +3134,16 @@ impl CodeStore {
             let total_dense_w = 2.60 - 0.25 * bm25_trust;
             let (wdo, wde) = match (has_dense_orig, has_dense_en) {
                 (true, true) => {
-                    // Weight native multilingual vs translated dense legs by their cosine margin
-                    // (top - rank40) so a sharp native vector isn't drowned out by a noisy MT leg!
+                    // Weight native multilingual vs translated English dense legs by BOTH cosine
+                    // margin (top - rank40) AND absolute top-1 alignment in the shared Qwen3 space:
+                    // on English codebases, clean EN translations achieve higher cosine and earn
+                    // more weight; on non-English codebases or noisy MT, native cosine stays higher
+                    // and dominates automatically.
                     let mo = (dense_margin as f64).max(0.015);
-                    let me = (dense_en_margin as f64).max(0.015) * 1.06;
-                    let orig_share = (mo / (mo + me)).clamp(0.32, 0.72);
+                    let me = (dense_en_margin as f64).max(0.015) * 1.15;
+                    let sim_edge =
+                        ((top_dense_sim - top_dense_en_sim) as f64 * 4.0).clamp(-0.20, 0.20);
+                    let orig_share = ((mo / (mo + me)) + sim_edge).clamp(0.24, 0.72);
                     (
                         total_dense_w * orig_share,
                         total_dense_w * (1.0 - orig_share),
@@ -3014,8 +3187,18 @@ impl CodeStore {
                 } else {
                     0.0
                 };
+                let en_single_term_guard = if has_translation
+                    && dense_active
+                    && en_group_count >= 3
+                    && c.en_matched_count <= 1
+                    && !c.exact_ident_match
+                {
+                    0.35
+                } else {
+                    1.0
+                };
                 let rrf_bm25_en = if c.bm25_en_rank > 0 {
-                    w_bm25_en / (RRF_K + c.bm25_en_rank as f64)
+                    (w_bm25_en / (RRF_K + c.bm25_en_rank as f64)) * en_single_term_guard
                 } else {
                     0.0
                 };
@@ -3066,6 +3249,7 @@ impl CodeStore {
                         (c.lexical_score_en / max_lex_score_en).clamp(0.0, 1.0)
                             * lex_quality_en
                             * en_scale
+                            * en_single_term_guard
                     } else {
                         0.0
                     };
@@ -3145,6 +3329,15 @@ impl CodeStore {
             // Never let markdown docs outrank source code when not explicitly requested
             if !wants_docs && c.rec.kind == "doc" {
                 score *= 0.25;
+            }
+            // Item 3b (0.4.12): Keep contract reference clients (`scripts/contracts/*`) searchable
+            // in Top-50, while gently preferring production code when contracts aren't asked for.
+            if !c.exact_ident_match
+                && c.path_cov < 0.35
+                && !query_mentions_contracts
+                && is_contract_script_path(&c.rec.file_path)
+            {
+                score *= 0.72;
             }
 
             c.final_score = score;
@@ -3259,9 +3452,17 @@ impl CodeStore {
         let min_dense_sim = self.embedder.min_dense_sim();
         let best_dense_sim = top_dense_sim.max(top_dense_en_sim);
         let best_dense_margin = dense_margin.max(dense_en_margin);
+        let has_translation = !dense_en_top.is_empty();
+        let dense_sim_ok = if has_translation && !lex_ok {
+            best_dense_sim >= min_dense_sim
+                && (top_dense_en_sim >= min_dense_sim - 0.04
+                    || top_dense_sim >= min_dense_sim + 0.05)
+        } else {
+            best_dense_sim >= min_dense_sim
+        };
         let dense_ok = dense_active
             && !is_identifier_only_query
-            && best_dense_sim >= min_dense_sim
+            && dense_sim_ok
             && ((dense_top.len() < 2 && dense_en_top.len() < 2) || best_dense_margin >= 0.014);
 
         let mut low_confidence_fallback = false;
@@ -3692,7 +3893,7 @@ impl CodeStore {
         // header for minimal extra tokens).
         let mut same_file_top_callees: HashSet<((String, String), String)> = HashSet::new();
         let mut same_file_top_syms: HashMap<(String, String), Vec<String>> = HashMap::new();
-        for top_c in selected.iter().take(2) {
+        for top_c in selected.iter().take(3) {
             let fk = (top_c.rec.repo.to_lowercase(), top_c.rec.file_path.clone());
             let top_sym_l = top_c.rec.symbol.to_lowercase();
             if top_sym_l.len() >= 4 {
@@ -3747,8 +3948,8 @@ impl CodeStore {
                         });
                     if (linked_callee || linked_caller) && cand.final_score >= prim * 0.35 {
                         (cand.final_score * 1.15).max(prim * 0.88 + cand.final_score * 0.12)
-                    } else if cand.final_score >= prim * 0.78 {
-                        cand.final_score * 1.03
+                    } else if is_callable && cand.final_score >= prim * 0.72 {
+                        cand.final_score * 1.07
                     } else {
                         cand.final_score
                     }
@@ -6034,6 +6235,11 @@ fn is_boilerplate_constructor(rec: &CodeSymbolRecord) -> bool {
         && !rec.signature.contains(" throws")
 }
 
+fn is_contract_script_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.starts_with("scripts/contracts/") || lower.contains("/scripts/contracts/")
+}
+
 fn is_container_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -6052,6 +6258,16 @@ fn is_identifier_query(query: &str) -> bool {
 
 fn looks_like_identifier(raw: &str) -> bool {
     if raw.contains('_') || raw.contains("::") {
+        return true;
+    }
+    // Dotted filenames or qualified members (e.g. `latest.json`, `session.share`, `response_cache.rs`)
+    if raw.contains('.')
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && raw
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().any(|c| c.is_ascii_alphabetic()))
+    {
         return true;
     }
     let has_lower = raw.chars().any(|c| c.is_lowercase());
@@ -8485,7 +8701,7 @@ pub fn build_minimax_client(url: &str) -> String {
         assert_eq!(qwen.model_id(), "qwen3-embedding-0.6b-q8-d512");
         let q_fmt = qwen.format_query("how does pairing validation reject public addresses");
         assert!(q_fmt.starts_with("Instruct: ") && q_fmt.contains("\nQuery: "));
-        assert!(qwen.min_dense_sim() < 0.50);
+        assert!(qwen.min_dense_sim() >= 0.58 && qwen.min_dense_sim() < 0.70);
 
         let e5 = embedder::ConfiguredModel::from_str_name("multilingual-e5-base");
         assert_eq!(e5.model_id(), "multilingual-e5-base-v1");
@@ -10005,10 +10221,22 @@ public enum HostConnection {
         )?;
 
         fs::write(
+            repo_dir
+                .path()
+                .join("scripts/contracts/mobile_host_probe.py"),
+            r#"
+def probe_invitation(address: str, public: bool):
+    """Contract probe that tests rejecting a pairing invitation whose address is public."""
+    if public:
+        return "reject_public_pairing_invitation"
+    return address
+"#,
+        )?;
+        fs::write(
             repo_dir.path().join("scripts/contracts/mobile_client.py"),
             r#"
 def invitation(address: str, public: bool):
-    """Contract probe that tests rejecting a pairing invitation whose address is public."""
+    """Reference contract client for a pairing invitation whose address is public."""
     if public:
         return "reject_public_pairing_invitation"
     return address
@@ -10038,8 +10266,8 @@ def invitation(address: str, public: bool):
         assert!(
             !out.hits
                 .iter()
-                .any(|h| h.file_path.contains("scripts/contracts/")),
-            "Item 5: scripts/contracts probe must be filtered as test by default, got {syms:?}"
+                .any(|h| h.file_path.ends_with("mobile_host_probe.py")),
+            "Item 3b: *_probe.py must be filtered as test by default, got {syms:?}"
         );
         let validate_pos = out
             .hits
@@ -10049,6 +10277,10 @@ def invitation(address: str, public: bool):
             .hits
             .iter()
             .position(|h| h.symbol.ends_with(".init") || h.symbol == "init");
+        let contract_pos = out
+            .hits
+            .iter()
+            .position(|h| h.file_path.ends_with("mobile_client.py"));
         assert!(
             validate_pos.is_some(),
             "Item 5: expected HostConnection.swift:validate in results, got {syms:?}"
@@ -10057,6 +10289,12 @@ def invitation(address: str, public: bool):
             assert!(
                 validate_pos.unwrap() < ip,
                 "Item 5: behavioral method validate must outrank plain init constructor, got {syms:?}"
+            );
+        }
+        if let Some(cp) = contract_pos {
+            assert!(
+                validate_pos.unwrap() < cp,
+                "Item 3b: production HostConnection.swift:validate must outrank scripts/contracts reference client, got {syms:?}"
             );
         }
         Ok(())
@@ -10173,6 +10411,581 @@ pub fn reconnection_backoff(reconnections: usize, clearance: usize, mounted: boo
             Some("install_hook_pack"),
             "Item 5: noisy MT rare BM25 words must not hijack native dense winner in a 20k-symbol repo, got {syms:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item1a_and_item2_code_snippet_masks_table_without_false_masks() -> Result<()> {
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/auth_form.rs"),
+            r#"
+pub struct LoginForm {
+    pub password: Option<String>,
+    pub api_key: Option<String>,
+}
+
+/// | ambiente | senha |
+/// |---|---|
+/// | prod | TableCodeLeak9988 |
+pub fn validate_login_form() -> String {
+    let password: String = String::new();
+    let msg = "senha: obrigatória";
+    let _p = getpass();
+    let _t = "| servico | password |\n|---|---|\n| api | InlineCodeLeak7766 |";
+    format!("{password} {msg}")
+}
+
+fn getpass() -> String { String::new() }
+"#,
+        )?;
+
+        let store = CodeStore::open_or_create_with_embedder(
+            store_dir.path(),
+            Arc::new(embedder::DisabledEmbedder),
+        )?;
+        store.index_repo(Some("auth"), repo_dir.path())?;
+
+        let out = store.search_rich("validate_login_form", Some("auth"), None, false, &[], 5, 3)?;
+        let fn_hit = out
+            .hits
+            .iter()
+            .find(|h| h.symbol == "validate_login_form")
+            .expect("validate_login_form found");
+        let snip = fn_hit.snippet.as_deref().unwrap_or("");
+        assert!(
+            !snip.contains("TableCodeLeak9988") && !snip.contains("InlineCodeLeak7766"),
+            "Item 1a: markdown table inside code snippet leaked secret: {snip}"
+        );
+        assert!(
+            snip.contains("let password: String"),
+            "Item 2: `let password: String` must NOT be masked: {snip}"
+        );
+        assert!(
+            snip.contains("senha: obrigatória"),
+            "Item 2: `senha: obrigatória` must NOT be masked: {snip}"
+        );
+
+        let struct_out = store.search_rich("LoginForm", Some("auth"), None, false, &[], 5, 3)?;
+        let st_hit = struct_out
+            .hits
+            .iter()
+            .find(|h| h.symbol == "LoginForm")
+            .expect("LoginForm found");
+        let st_snip = st_hit.snippet.as_deref().unwrap_or("");
+        assert!(
+            st_snip.contains("pub password: Option<String>")
+                && st_snip.contains("pub api_key: Option<String>"),
+            "Item 2: struct field types must NOT be masked: {st_snip}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item3_test_rule_version_migrates_flags_without_reembedding_and_keeps_contract_clients(
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingEmbedder {
+            embed_calls: Arc<AtomicUsize>,
+        }
+        impl embedder::SemanticEmbedder for CountingEmbedder {
+            fn model_id(&self) -> &str {
+                "mock-counting-v1"
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn min_dense_sim(&self) -> f32 {
+                0.30
+            }
+            fn embed_passages(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.embed_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(docs.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+            }
+            fn embed_query(&self, _query: &str) -> Result<Option<Vec<f32>>> {
+                Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("scripts/contracts"))?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+
+        fs::write(
+            repo_dir
+                .path()
+                .join("scripts/contracts/mobile_destinations.py"),
+            "def resolve_destination_host(name: str) -> str:\n    return f'https://{name}.local'\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("scripts/contracts/mobile_cloud.py"),
+            "def validate_cloud_admission(token: str) -> bool:\n    return len(token) > 8\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("scripts/contracts/MobileHostProbe.java"),
+            "public class MobileHostProbe {\n    public String exchangeProbe() { return \"ok\"; }\n}\n",
+        )?;
+        fs::write(
+            repo_dir.path().join("src/host_admission.rs"),
+            "pub fn validate_cloud_admission_prod(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+        )?;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let store = CodeStore::open_or_create_with_components(
+                store_dir.path(),
+                Arc::new(CountingEmbedder {
+                    embed_calls: Arc::clone(&calls),
+                }),
+                Arc::new(translator::DisabledTranslator),
+                Arc::new(reranker::DisabledReranker),
+            )?;
+            store.index_repo(Some("aginus-sim"), repo_dir.path())?;
+            // Item 3b: reference clients in scripts/contracts/* MUST remain searchable in Top-50,
+            // while *Probe.java IS marked is_test and excluded by default.
+            let out_dest = store.search_rich(
+                "resolve_destination_host",
+                Some("aginus-sim"),
+                None,
+                false,
+                &[],
+                50,
+                0,
+            )?;
+            assert!(
+                out_dest
+                    .hits
+                    .iter()
+                    .any(|h| h.file_path == "scripts/contracts/mobile_destinations.py"),
+                "Item 3b: scripts/contracts/mobile_destinations.py must not vanish from Top-50, got {:?}",
+                out_dest.hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+            );
+            let out_probe =
+                store.search_rich("exchangeProbe", Some("aginus-sim"), None, false, &[], 50, 0)?;
+            assert!(
+                !out_probe
+                    .hits
+                    .iter()
+                    .any(|h| h.file_path.ends_with("MobileHostProbe.java")),
+                "Item 3b: MobileHostProbe.java must remain classified as test"
+            );
+        }
+
+        // Simulate a legacy pre-0.4.12 index where `mobile_destinations.py` had stale `is_test=true`
+        // AND `MobileHostProbe.java` had stale `is_test=false` AND `test_rule_version` was 0!
+        let meta_path = store_dir.path().join(META_FILENAME);
+        let mut raw_meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        raw_meta["repos"]["aginus-sim"]["test_rule_version"] = serde_json::json!(0);
+        fs::write(&meta_path, serde_json::to_vec_pretty(&raw_meta)?)?;
+
+        // Flip vectors.bin flags artificially to simulate an old index before re-opening
+        {
+            let mut vecs = embedder::VectorStore::load(store_dir.path(), "mock-counting-v1");
+            assert!(!vecs.is_empty());
+            vecs.set_all_test_flags_for_test("aginus-sim", true);
+            vecs.save(store_dir.path())?;
+        }
+
+        let calls_before_reopen = calls.load(Ordering::SeqCst);
+        let reopened = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(CountingEmbedder {
+                embed_calls: Arc::clone(&calls),
+            }),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_before_reopen,
+            "Item 3a: migrating is_test rule version MUST NOT re-embed vectors!"
+        );
+
+        let after_vec = reopened.search_rich_with_options(
+            "resolve_destination_host",
+            Some("aginus-sim"),
+            None,
+            false,
+            &[],
+            50,
+            0,
+            CodeSearchOptions {
+                vectors_only: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            after_vec
+                .hits
+                .iter()
+                .any(|h| h.file_path == "scripts/contracts/mobile_destinations.py"),
+            "Item 3a: after versioned is_test migration, vectors must return mobile_destinations.py without re-embedding, got {:?}",
+            after_vec.hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+        );
+        assert!(
+            !after_vec
+                .hits
+                .iter()
+                .any(|h| h.file_path.ends_with("MobileHostProbe.java")),
+            "Item 3a: after versioned is_test migration, MobileHostProbe.java must be excluded from vectors"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item5_code_search_always_emits_low_confidence_and_flags_ood_queries() -> Result<()>
+    {
+        struct QwenLikeEmbedder;
+        impl embedder::SemanticEmbedder for QwenLikeEmbedder {
+            fn model_id(&self) -> &str {
+                "qwen3-mock-v1"
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn min_dense_sim(&self) -> f32 {
+                embedder::ConfiguredModel::Qwen3Embedding06B.min_dense_sim()
+            }
+            fn embed_passages(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(docs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        // Spread unit vectors slightly so top-1 vs rank-40 has non-trivial margin
+                        let x = 0.96 - (i as f32 * 0.04).min(0.40);
+                        let y = (1.0 - x * x).max(0.0).sqrt();
+                        vec![x, y, 0.0, 0.0]
+                    })
+                    .collect())
+            }
+            fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
+                let q = query.to_ascii_lowercase();
+                if q.contains("bolo") || q.contains("carrot cake") {
+                    // Realistic Qwen3 OOD cosine (~0.52-0.55 against top doc)
+                    let x = 0.55f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                } else if q.contains("franca") {
+                    // Spurious PT cognate peak (~0.62) on orig leg
+                    let x = 0.64f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                } else if q.contains("france") {
+                    // Translated EN leg is clearly OOD (~0.43)
+                    let x = 0.45f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                } else {
+                    // In-domain query (~0.76)
+                    let x = 0.78f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                }
+            }
+        }
+
+        struct FixedTranslator;
+        impl translator::QueryTranslator for FixedTranslator {
+            fn model_id(&self) -> &str {
+                "mock-translator"
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn translate_to_english(&self, query: &str) -> Result<Option<String>> {
+                if query.contains("bolo") {
+                    Ok(Some("carrot cake recipe".to_owned()))
+                } else if query.contains("franca") {
+                    Ok(Some(
+                        "what was the capital of france in the middle ages".to_owned(),
+                    ))
+                } else if query.contains("validacao") {
+                    Ok(Some("how are session tokens validated on login".to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        for i in 0..12 {
+            fs::write(
+                repo_dir.path().join(format!("src/auth_{i}.rs")),
+                format!(
+                    "/// Validates bearer session token expiry for service {i}.\npub fn validate_bearer_token_{i}(token: &str, now: u64) -> bool {{\n    !token.is_empty() && now > {i}\n}}\n"
+                ),
+            )?;
+        }
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(QwenLikeEmbedder),
+            Arc::new(FixedTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("auth"), repo_dir.path())?;
+
+        // 1) In-domain query: low_confidence == false AND JSON MUST explicitly include `"low_confidence": false`
+        let confident = store.search_rich(
+            "validate bearer session token expiry",
+            Some("auth"),
+            None,
+            false,
+            &[],
+            10,
+            3,
+        )?;
+        assert!(!confident.low_confidence);
+        let conf_json = serde_json::to_value(&confident)?;
+        assert_eq!(
+            conf_json.get("low_confidence"),
+            Some(&serde_json::Value::Bool(false)),
+            "Item 5: CodeSearchOutcome JSON must always include low_confidence even when false: {conf_json}"
+        );
+
+        // 2) Out-of-domain PT query ("receita de bolo de cenoura"): must flag low_confidence=true and cap hits <= 3
+        let ood_cake = store.search_rich(
+            "receita de bolo de cenoura",
+            Some("auth"),
+            None,
+            false,
+            &[],
+            10,
+            3,
+        )?;
+        assert!(
+            ood_cake.low_confidence,
+            "Item 5: out-of-domain query 'receita de bolo de cenoura' MUST return low_confidence=true, got {:?}",
+            ood_cake
+        );
+        assert!(
+            ood_cake.hits.len() <= 3,
+            "Item 5: low_confidence query must cap hits to <= 3, got {}",
+            ood_cake.hits.len()
+        );
+        assert!(ood_cake.notice.is_some());
+
+        // 3) Out-of-domain PT query with spurious cognate peak on orig leg (~0.62) but low EN leg (~0.43)
+        let ood_france = store.search_rich(
+            "qual a capital da franca na idade media",
+            Some("auth"),
+            None,
+            false,
+            &[],
+            10,
+            3,
+        )?;
+        assert!(
+            ood_france.low_confidence,
+            "Item 5: OOD query with weak translated EN cosine MUST return low_confidence=true"
+        );
+
+        // 4) In-domain semantic PT query (zero lexical overlap on PT leg, strong dense on both legs)
+        let indomain_pt = store.search_rich(
+            "validacao de credenciais de acesso",
+            Some("auth"),
+            None,
+            false,
+            &[],
+            10,
+            3,
+        )?;
+        assert!(
+            !indomain_pt.low_confidence,
+            "Item 5: genuine in-domain semantic query must keep low_confidence=false"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item6b_search_with_zero_target_vectors_skips_embed_query_and_triggers_backfill(
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SlowQueryCountingEmbedder {
+            enabled: Arc<AtomicBool>,
+            query_calls: Arc<AtomicUsize>,
+        }
+        impl embedder::SemanticEmbedder for SlowQueryCountingEmbedder {
+            fn model_id(&self) -> &str {
+                "mock-slow-query-v1"
+            }
+            fn is_enabled(&self) -> bool {
+                self.enabled.load(Ordering::Acquire)
+            }
+            fn min_dense_sim(&self) -> f32 {
+                0.50
+            }
+            fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
+                if !self.is_enabled() {
+                    return Ok(None);
+                }
+                self.query_calls.fetch_add(1, Ordering::SeqCst);
+                let v = if query.contains("fatura") || query.contains("invoice") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                };
+                Ok(Some(v))
+            }
+            fn embed_passages(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+                if !self.is_enabled() {
+                    return Ok(Vec::new());
+                }
+                Ok(passages
+                    .iter()
+                    .map(|p| {
+                        if p.contains("invoice") {
+                            vec![1.0, 0.0, 0.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0, 0.0, 0.0]
+                        }
+                    })
+                    .collect())
+            }
+            fn embed_passages_background(&self, passages: &[String]) -> Result<Vec<Vec<f32>>> {
+                std::thread::sleep(Duration::from_millis(40));
+                self.embed_passages(passages)
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        fs::write(
+            repo_dir.path().join("src/invoice.rs"),
+            "pub fn compute_invoice_total(cents: u64) -> u64 { cents }\n",
+        )?;
+
+        let enabled = Arc::new(AtomicBool::new(false));
+        let query_calls = Arc::new(AtomicUsize::new(0));
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(SlowQueryCountingEmbedder {
+                enabled: Arc::clone(&enabled),
+                query_calls: Arc::clone(&query_calls),
+            }),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        // Index while models are missing -> 0 dense vectors
+        store.index_repo(Some("billing"), repo_dir.path())?;
+        assert!(!store
+            .inner
+            .lock()
+            .unwrap()
+            .vectors
+            .has_repo_vectors("billing"));
+
+        // Models finish downloading -> embedder becomes enabled
+        enabled.store(true, Ordering::Release);
+
+        // First search while `billing` still has 0 dense vectors MUST skip `embed_query`
+        // (avoiding cold model load + backfill contention) while still kicking off backfill!
+        let first = store.search_rich(
+            "compute_invoice_total",
+            Some("billing"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert_eq!(
+            query_calls.load(Ordering::SeqCst),
+            0,
+            "Item 6b: search on repo with 0 dense vectors must NOT waste time calling embed_query"
+        );
+        assert!(
+            first
+                .warnings
+                .iter()
+                .any(|w| w.to_lowercase().contains("segundo plano")),
+            "Item 6b: must still trigger background backfill and emit warning, got {:?}",
+            first.warnings
+        );
+
+        // Wait for background backfill to populate vectors
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if store
+                .inner
+                .lock()
+                .unwrap()
+                .vectors
+                .has_repo_vectors("billing")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(store
+            .inner
+            .lock()
+            .unwrap()
+            .vectors
+            .has_repo_vectors("billing"));
+
+        // Once vectors exist, subsequent search MUST call embed_query and use dense search!
+        let second = store.search_rich(
+            "calcular valor da fatura",
+            Some("billing"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+        )?;
+        assert!(
+            query_calls.load(Ordering::SeqCst) >= 1,
+            "Item 6b: once repo has vectors, search must call embed_query"
+        );
+        assert_eq!(
+            second.hits.first().map(|h| h.symbol.as_str()),
+            Some("compute_invoice_total")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item4_dotted_filename_ident_and_score_ids_tail_continuity() -> Result<()> {
+        assert!(looks_like_identifier("latest.json"));
+        assert!(looks_like_identifier("session.share"));
+        assert!(looks_like_identifier("response_cache.rs"));
+        assert!(!looks_like_identifier("3.14"));
+        assert!(!looks_like_identifier("word."));
+
+        // Verify VectorStore::score_ids computes exact cosine similarity scoped by repo_ci
+        let mut vs = embedder::VectorStore::default();
+        vs.upsert_entries(vec![
+            embedder::VectorEntry {
+                id: "sym-a".to_owned(),
+                file_key: "r1::src/a.rs".to_owned(),
+                repo_ci: "r1".to_owned(),
+                kind: "fn".to_owned(),
+                is_test: false,
+                vector: vec![0.8, 0.6, 0.0, 0.0],
+            },
+            embedder::VectorEntry {
+                id: "sym-b".to_owned(),
+                file_key: "r2::src/b.rs".to_owned(),
+                repo_ci: "r2".to_owned(),
+                kind: "fn".to_owned(),
+                is_test: false,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+            },
+        ]);
+        let want: HashSet<&str> = ["sym-a", "sym-b"].into_iter().collect();
+        let scored = vs.score_ids(&[1.0, 0.0, 0.0, 0.0], Some("r1"), &want);
+        assert_eq!(scored.len(), 1);
+        assert!((scored["sym-a"] - 0.8).abs() < 1e-5);
+        assert!(!scored.contains_key("sym-b"));
         Ok(())
     }
 

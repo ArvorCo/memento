@@ -165,7 +165,7 @@ fn scrub_text(input: &str) -> String {
             || !input.bytes().any(|b| {
                 matches!(
                     b,
-                    b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'|' | b'A' | b'G' | b'J'
+                    b'-' | b'_' | b':' | b'=' | b'@' | b' ' | b'|' | b'<' | b'A' | b'G' | b'J'
                 )
             })
         {

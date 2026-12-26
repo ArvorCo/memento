@@ -782,7 +782,7 @@ impl SessionStore {
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
                     seen_keys.insert(key.clone());
-                    let stamp = format!("v4|{}", parsers::file_stamp(&m));
+                    let stamp = format!("v5|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -4038,6 +4038,49 @@ mod tests {
     }
 
     #[test]
+    fn tdd_0412_item1_sessions_mask_tables_suffixes_phrases_and_cli_commands() -> Result<()> {
+        let store_dir = tempdir()?;
+        let fake_home = tempdir()?;
+        let claude_dir = fake_home.path().join(".claude/projects/-tmp-secrets");
+        fs::create_dir_all(&claude_dir)?;
+
+        let jsonl = concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-25T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"| servico | senha |\\n|---|---|\\n| prod | TableLeak9911 |\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-25T10:00:10Z\",\"message\":{\"role\":\"assistant\",\"content\":\"SENHA_BANCO=BancoLeak8822 MINHA_APP_SECRET_KEY_V2=KeyLeak7733 mysql -u root -pMysqlLeak6644 sshpass -p SshLeak5555 curl -u admin:CurlLeak4466 redis-cli -a RedisLeak3377 <password>XmlLeak2288</password> use a senha PhraseLeak1199 para entrar\"}}\n"
+        );
+        fs::write(claude_dir.join("sess-secrets.jsonl"), jsonl)?;
+
+        let store = SessionStore::open_or_create(store_dir.path())?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), fake_home.path())?;
+
+        let listed = store.list_recent(&SessionListRequest {
+            recent_days: Some(30),
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(listed.len(), 1);
+        let hit = &listed[0];
+        let combined = format!("{} || {}", hit.title, hit.summary);
+        for leaked in [
+            "TableLeak9911",
+            "BancoLeak8822",
+            "KeyLeak7733",
+            "MysqlLeak6644",
+            "SshLeak5555",
+            "CurlLeak4466",
+            "RedisLeak3377",
+            "XmlLeak2288",
+            "PhraseLeak1199",
+        ] {
+            assert!(
+                !combined.contains(leaked),
+                "Item 1: secret {leaked:?} leaked in session list title/summary: {combined}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tdd_048_item1b_incremental_sqlite_rereads_only_modified_rows_and_preserves_old_sessions(
     ) -> Result<()> {
         let store_dir = tempdir()?;
@@ -4297,6 +4340,61 @@ mod tests {
         assert!(
             found_new,
             "Item 1a: background refresh must eventually index new session `later-02`"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0412_item6a_unwraps_pasted_content_claude_titles() -> Result<()> {
+        let dir = tempdir()?;
+        let claude_dir = dir.path().join("-Users-dev-arvor-intelligence");
+        fs::create_dir_all(&claude_dir)?;
+        let f1 = claude_dir.join("sess-pasted-1.jsonl");
+        fs::write(
+            &f1,
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/intelligence","timestamp":"2026-12-25T10:00:00Z","message":{"role":"user","content":"\n\n<pasted_content id=\"b637\">\nDeixar os logins funcionando com Convex Auth em dev e produção.\n</pasted_content id=\"b637\">\n\nMe avise se precisar de algo."}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-25T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Vou verificar o Convex Auth."}]}}"#,
+                "\n",
+            ),
+        )?;
+        let f2 = claude_dir.join("sess-pasted-2.jsonl");
+        fs::write(
+            &f2,
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/intelligence","timestamp":"2026-12-25T10:01:00Z","message":{"role":"user","content":"<pasted_content id=\"a1b2\">/goal Corrigir pipeline de login</pasted_content>"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-25T10:01:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Ok."}]}}"#,
+                "\n",
+            ),
+        )?;
+
+        let mut known = HashMap::new();
+        known.insert("intelligence".to_owned(), "intelligence".to_owned());
+
+        let r1 = parsers::parse_claude_jsonl(&f1, &known)?.expect("parsed f1");
+        assert!(
+            !r1.title.contains("<pasted_content")
+                && !r1.title.contains("</pasted_content")
+                && r1.title.starts_with("Deixar os logins funcionando"),
+            "Item 6a: <pasted_content id=...> wrapper must be stripped from title, got {:?}",
+            r1.title
+        );
+        assert!(
+            !r1.transcript.contains("<pasted_content")
+                && !r1.transcript.contains("</pasted_content"),
+            "Item 6a: <pasted_content> tags must not remain in transcript: {:?}",
+            r1.transcript
+        );
+
+        let r2 = parsers::parse_claude_jsonl(&f2, &known)?.expect("parsed f2");
+        assert!(
+            !r2.title.contains("<pasted_content")
+                && !r2.title.contains("</pasted_content")
+                && r2.title.contains("Corrigir pipeline de login"),
+            "Item 6a: <pasted_content> wrapper around /goal prompt must be stripped, got {:?}",
+            r2.title
         );
         Ok(())
     }

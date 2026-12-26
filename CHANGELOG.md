@@ -5,6 +5,44 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-25
+
+### Security
+
+- secret redaction now masks credentials across Markdown tables in sessions (before newline
+  flattening), numbered/commented and inline-escaped code snippets, suffixed secret variable
+  names (`MINHA_APP_SECRET_KEY_V2`, `client_secret_v3`, `PASSWORD_DB`, `SENHA_BANCO`,
+  `DATABASE_PASS`, `CHAVE_PRIVADA_APP`), Portuguese/English natural-language complements and
+  backtick-quoted values, CLI secret flags (`mysql -p`, `sshpass -p`, `curl -u`,
+  `redis-cli -a`), and XML/HTML secret tags (`<password>...</password>`), while bumping the
+  vault notes and Claude session stamps so existing indexes refresh cleanly
+- code declarations and UI validation text without real secrets (`let password: String`,
+  `pub password: Option<String>`, `api_key: Option<String>`, `password = getpass()`,
+  `"senha: obrigatória"`) are no longer falsely masked, and real assignments preserve the
+  variable name (`password = [REDACTED_SECRET]`)
+
+### Fixed
+
+- `is_test` path classification is now versioned (`test_rule_version`) on `RepoMeta` and
+  migrated in place across Tantivy and `vectors.bin` on open without re-embedding any
+  vectors; `scripts/contracts/*` reference clients remain searchable in Top-50 (with gentle
+  downranking instead of blanket test exclusion), while filename-based test/probe patterns
+  stay classified as tests
+- Portuguese code search on large (`>15k`-symbol) repositories now shields technical tokens,
+  acronyms, filenames, and software loanwords with non-colliding prime placeholders around
+  local MarianMT translation, formats Romance interrogatives cleanly for translation,
+  recognizes dotted filenames/members as identifiers, eliminates the dense-vector cliff via
+  targeted candidate `score_ids`, and balances dual-leg cosine alignment automatically
+- `low_confidence` is always emitted in `code search --json` responses (including `false`),
+  and Qwen3 out-of-domain threshold calibration flags unrelated queries with
+  `low_confidence: true` and caps results to 3 candidates
+- Claude session titles wrapped in `<pasted_content id="...">...</pasted_content ...>` are
+  unwrapped cleanly while preserving the prompt text
+- searches run immediately after `models download` skip cold query embedding while target
+  repositories still have zero dense vectors (while still triggering background vector
+  backfill), and background backfill yields immediately after cold model load when a live
+  query is waiting
+
 ## [0.4.11] - 2026-12-25
 
 ### Fixed

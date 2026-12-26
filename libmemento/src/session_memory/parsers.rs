@@ -2800,6 +2800,37 @@ fn strip_xml_section(input: &str, open_tag: &str, close_tag: &str) -> String {
     cur
 }
 
+/// Strip opening or closing XML-like wrapper tags with optional attributes
+/// (e.g. `<pasted_content id="b637">` and `</pasted_content id="b637">`),
+/// preserving the user text inside.
+fn strip_tag_with_attrs(input: &str, tag_prefix: &str) -> String {
+    let mut cur = input.to_owned();
+    let mut search_from = 0usize;
+    while search_from < cur.len() {
+        let Some(rel_start) = cur[search_from..].find(tag_prefix) else {
+            break;
+        };
+        let start = search_from + rel_start;
+        let after_prefix = start + tag_prefix.len();
+        let valid_boundary = cur[after_prefix..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_ascii_whitespace() || c == '/');
+        if !valid_boundary {
+            search_from = after_prefix;
+            continue;
+        }
+        if let Some(rel_end) = cur[after_prefix..].find('>') {
+            let end = after_prefix + rel_end + 1;
+            cur.replace_range(start..end, " ");
+            search_from = start + 1;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 fn clean_turn_text(raw: &str) -> String {
     // 1) If wrapped in `<user_request>...</user_request>`, prefer the inner user request.
     let mut text = if let Some(idx) = raw.find("<user_request>") {
@@ -2812,6 +2843,15 @@ fn clean_turn_text(raw: &str) -> String {
     } else {
         raw.to_owned()
     };
+
+    // 1b) Unwrap Claude `<pasted_content id="...">...</pasted_content ...>` wrapper tags,
+    // preserving the real user prompt inside (Item 6a).
+    if text.contains("<pasted_content") {
+        text = strip_tag_with_attrs(&text, "<pasted_content");
+    }
+    if text.contains("</pasted_content") {
+        text = strip_tag_with_attrs(&text, "</pasted_content");
+    }
 
     // 2) Handle Claude slash-command XML wrappers (`<command-name>/goal</command-name> ... <command-args>...</command-args>`).
     if text.contains("<command-name>") || text.contains("<command-message>") {
@@ -2916,7 +2956,10 @@ fn clean_turn_text(raw: &str) -> String {
     {
         return String::new();
     }
-    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Mask credentials BEFORE collapsing newlines so multi-line Markdown tables in sessions
+    // keep their row/column structure during redaction (Item 1a).
+    let (masked, _) = redact_secrets(trimmed);
+    masked.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn collect_path_mentions(text: &str, out: &mut BTreeSet<String>) {
@@ -2960,6 +3003,10 @@ fn finalize_record(
     let joined = turns.join("\n");
     let (clean_title, r1) = redact_secrets(&raw_title);
     let (clean_body, r2) = redact_secrets(&truncate_chars(&joined, MAX_DISTILLED_CHARS));
+    let was_redacted = r1
+        || r2
+        || clean_title.contains("[REDACTED_SECRET]")
+        || clean_body.contains("[REDACTED_SECRET]");
     let summary = truncate_chars(&clean_body.replace('\n', " | "), 320);
     let dt = DateTime::<Utc>::from_timestamp(timestamp, 0).unwrap_or_else(Utc::now);
     let timestamp_iso = dt.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -2979,7 +3026,7 @@ fn finalize_record(
         timestamp,
         timestamp_iso,
         turn_count,
-        redacted: r1 || r2,
+        redacted: was_redacted,
         archived: false,
         working: false,
         is_subagent: false,

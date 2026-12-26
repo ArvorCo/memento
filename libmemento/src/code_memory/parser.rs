@@ -383,7 +383,11 @@ fn summarize_markdown_slice(slice: &[&str]) -> (String, Vec<String>) {
     (summary, refs.into_iter().collect())
 }
 
-fn is_test_path(rel_path: &str) -> bool {
+/// Unified filename & directory classifier for test/probe files across all supported languages.
+/// Note: `scripts/contracts/*` is intentionally NOT blanket-marked as test so reference clients
+/// (e.g. `mobile_destinations.py`, `mobile_cloud.py`) stay discoverable; only explicit test/probe
+/// filenames (`test_*`, `*_test.*`, `*Tests.swift`, `*Probe.*`, `*_probe.*`) are marked `is_test`.
+pub(crate) fn is_test_path_any(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     let fname = Path::new(&lower)
         .file_name()
@@ -391,12 +395,15 @@ fn is_test_path(rel_path: &str) -> bool {
         .unwrap_or("");
     lower.contains("/tests/")
         || lower.starts_with("tests/")
+        || lower.contains("/test/")
+        || lower.starts_with("test/")
         || lower.contains("/__tests__/")
         || lower.starts_with("__tests__/")
+        || lower.contains("/androidtest/")
+        || lower.contains("/spec/")
+        || lower.starts_with("spec/")
         || lower.contains("/e2e/")
         || lower.starts_with("e2e/")
-        || lower.contains("/scripts/contracts/")
-        || lower.starts_with("scripts/contracts/")
         || lower.ends_with("_test.rs")
         || lower.ends_with("_tests.rs")
         || lower.ends_with("_test.py")
@@ -404,15 +411,38 @@ fn is_test_path(rel_path: &str) -> bool {
         || lower.ends_with("_test.tsx")
         || lower.ends_with("_test.js")
         || lower.ends_with("_test.jsx")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.c")
+        || lower.ends_with("_test.cc")
+        || lower.ends_with("_test.cpp")
+        || lower.ends_with("_spec.rb")
+        || lower.ends_with("_test.rb")
         || lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains("_probe.")
         || lower.contains(".probe.")
         || fname.starts_with("test_")
+        || fname.ends_with("tests.swift")
+        || fname.ends_with("test.swift")
+        || fname.ends_with("probe.swift")
+        || fname.ends_with("test.kt")
+        || fname.ends_with("tests.kt")
+        || fname.ends_with("probe.kt")
+        || fname.ends_with("test.java")
+        || fname.ends_with("tests.java")
+        || fname.ends_with("probe.java")
+        || fname.ends_with("test.cs")
+        || fname.ends_with("tests.cs")
+        || fname.ends_with("test.php")
+        || fname.ends_with("spec.hs")
         || fname.ends_with("probe.py")
         || fname.ends_with("probe.ts")
         || fname.ends_with("probe.js")
         || fname.ends_with("probe.rs")
+}
+
+fn is_test_path(rel_path: &str) -> bool {
+    is_test_path_any(rel_path)
 }
 
 fn node_text<'a>(node: Node<'a>, bytes: &'a [u8]) -> &'a str {
