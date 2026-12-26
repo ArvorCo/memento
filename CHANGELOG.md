@@ -5,6 +5,15 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.18] - 2026-12-26
+
+### Fixed
+
+- moved large-vault (> 500 notes) `REDACTION_RULE_VERSION` refreshes in `mementod`'s `Hybrid`
+  vault search layer to a coalesced background thread (while small vaults <= 500 notes still
+  refresh synchronously and all reads apply defense-in-depth redaction) so `mementod` binds its
+  Unix socket in under a second even after upgrading machines with 20,000+ vault notes
+
 ## [0.4.17] - 2026-12-26
 
 ### Fixed

@@ -867,26 +867,34 @@ impl VaultIndex {
         })
     }
 
+    /// Returns `(root, options, tracked_note_count)` when `database` has a persisted
+    /// `vault_meta.json` whose `NOTES_VERSION` or `REDACTION_RULE_VERSION` is outdated and
+    /// whose root directory exists on disk.
+    pub fn outdated_refresh_plan(database: &Path) -> Option<(PathBuf, RefreshOptions, usize)> {
+        let meta_path = database.join(META_FILENAME);
+        let meta = fs::read(&meta_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VaultMeta>(&bytes).ok())?;
+        let outdated =
+            meta.version != NOTES_VERSION || meta.redaction_rule_version != REDACTION_RULE_VERSION;
+        let root = PathBuf::from(&meta.root);
+        if !outdated || !root.is_dir() {
+            return None;
+        }
+        let opts = if meta.smart {
+            RefreshOptions::smart_vault()
+        } else {
+            RefreshOptions::default()
+        };
+        Some((root, opts, meta.fingerprints.len()))
+    }
+
     /// Open a vault index, automatically refreshing it in-place first when its persisted
     /// `NOTES_VERSION` or `REDACTION_RULE_VERSION` is older than the current binary so
     /// searches and preflight never serve stale unredacted text after an upgrade.
     pub fn open_up_to_date(database: &Path) -> Result<Self> {
-        let meta_path = database.join(META_FILENAME);
-        let outdated_root = fs::read(&meta_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<VaultMeta>(&bytes).ok())
-            .filter(|meta| {
-                (meta.version != NOTES_VERSION
-                    || meta.redaction_rule_version != REDACTION_RULE_VERSION)
-                    && Path::new(&meta.root).is_dir()
-            });
-        if let Some(meta) = outdated_root {
-            let opts = if meta.smart {
-                RefreshOptions::smart_vault()
-            } else {
-                RefreshOptions::default()
-            };
-            let _ = Self::refresh_with_options(database, Path::new(&meta.root), &opts);
+        if let Some((root, opts, _)) = Self::outdated_refresh_plan(database) {
+            let _ = Self::refresh_with_options(database, &root, &opts);
         }
         Self::open(database)
     }

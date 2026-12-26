@@ -3,8 +3,9 @@
 
 use anyhow::{Context, Result};
 use libmemento::ops_memory::redact_secrets;
-use libmemento::vault_search::VaultIndex;
+use libmemento::vault_search::{RefreshOptions, VaultIndex};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -13,6 +14,7 @@ use crate::manager::{DocumentRequest, DocumentResponse, QueryResponse, QueryResu
 
 pub const PREFIX: &str = "vault-lexical://";
 const MAX_CONCURRENT_READERS: usize = 16;
+const SYNC_UPGRADE_NOTE_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IndexStamp {
@@ -31,13 +33,34 @@ pub struct Hybrid {
     index_dir: PathBuf,
     semaphore: Arc<Semaphore>,
     shared: Arc<Mutex<SharedIndex>>,
+    upgrade_in_flight: Arc<AtomicBool>,
 }
 
 impl Hybrid {
     /// Open a Tantivy vault index directory (keeps one warm mmap'd IndexReader in RAM).
+    /// Outdated small vaults (<= 500 notes) refresh synchronously in milliseconds; large vaults
+    /// open immediately (with defense-in-depth redaction on read) and refresh in a background
+    /// thread so `mementod` binds its Unix socket without blocking.
     pub fn new(index_dir: PathBuf) -> Result<Self> {
         let index_dir = index_dir.canonicalize()?;
-        let index = VaultIndex::open_up_to_date(&index_dir)?;
+        let upgrade_in_flight = Arc::new(AtomicBool::new(false));
+        let index = match VaultIndex::outdated_refresh_plan(&index_dir) {
+            Some((root, opts, tracked_notes)) if tracked_notes <= SYNC_UPGRADE_NOTE_LIMIT => {
+                let _ = VaultIndex::refresh_with_options(&index_dir, &root, &opts);
+                VaultIndex::open(&index_dir)?
+            }
+            Some((root, opts, _)) => {
+                let idx = VaultIndex::open(&index_dir)?;
+                spawn_vault_upgrade(
+                    index_dir.clone(),
+                    root,
+                    opts,
+                    Arc::clone(&upgrade_in_flight),
+                );
+                idx
+            }
+            None => VaultIndex::open(&index_dir)?,
+        };
         let root = index.root()?;
         let stamp = read_stamp(&index_dir);
         Ok(Self {
@@ -48,6 +71,7 @@ impl Hybrid {
                 root,
                 stamp,
             })),
+            upgrade_in_flight,
         })
     }
 
@@ -57,25 +81,41 @@ impl Hybrid {
             .shared
             .lock()
             .map_err(|_| anyhow::anyhow!("hybrid vault lock poisoned"))?;
-        if guard.stamp != latest || guard.index.is_outdated() {
-            // Reopen triggers automatic in-place refresh when REDACTION_RULE_VERSION changed.
-            if guard.index.is_outdated() {
-                if let Ok(reopened) = VaultIndex::open_up_to_date(&self.index_dir) {
-                    let root = reopened.root()?;
-                    guard.index = Arc::new(reopened);
-                    guard.root = root;
-                    guard.stamp = read_stamp(&self.index_dir);
-                }
-            } else if guard.index.reload().is_ok() {
+        if guard.stamp != latest {
+            if guard.index.reload().is_ok() {
                 if let Ok(root) = guard.index.root() {
                     guard.root = root;
                 }
                 guard.stamp = latest;
-            } else if let Ok(reopened) = VaultIndex::open_up_to_date(&self.index_dir) {
+            } else if let Ok(reopened) = VaultIndex::open(&self.index_dir) {
                 let root = reopened.root()?;
                 guard.index = Arc::new(reopened);
                 guard.root = root;
                 guard.stamp = latest;
+            }
+        }
+        if guard.index.is_outdated() {
+            if let Some((root, opts, tracked_notes)) =
+                VaultIndex::outdated_refresh_plan(&self.index_dir)
+            {
+                if tracked_notes <= SYNC_UPGRADE_NOTE_LIMIT
+                    && !self.upgrade_in_flight.load(Ordering::Acquire)
+                {
+                    let _ = VaultIndex::refresh_with_options(&self.index_dir, &root, &opts);
+                    if let Ok(reopened) = VaultIndex::open(&self.index_dir) {
+                        let root = reopened.root()?;
+                        guard.index = Arc::new(reopened);
+                        guard.root = root;
+                        guard.stamp = read_stamp(&self.index_dir);
+                    }
+                } else {
+                    spawn_vault_upgrade(
+                        self.index_dir.clone(),
+                        root,
+                        opts,
+                        Arc::clone(&self.upgrade_in_flight),
+                    );
+                }
             }
         }
         Ok((Arc::clone(&guard.index), guard.root.clone()))
@@ -177,6 +217,26 @@ impl Hybrid {
         })
         .await?
     }
+}
+
+fn spawn_vault_upgrade(
+    index_dir: PathBuf,
+    root: PathBuf,
+    opts: RefreshOptions,
+    in_flight: Arc<AtomicBool>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("memento-vault-redact-migrate".into())
+        .spawn(move || {
+            let _ = VaultIndex::refresh_with_options(&index_dir, &root, &opts);
+            in_flight.store(false, Ordering::Release);
+        });
 }
 
 fn read_stamp(index_dir: &Path) -> IndexStamp {
