@@ -4560,6 +4560,13 @@ mod tests {
             let docs = searcher.search(&AllQuery, &TopDocs::with_limit(10).order_by_score())?;
             assert_eq!(docs.len(), 1);
             let old_doc: TantivyDocument = searcher.doc(docs[0].1)?;
+            let orig_source_key = guard
+                .meta
+                .fingerprints
+                .keys()
+                .next()
+                .expect("indexed source key")
+                .clone();
             let payload_str = old_doc
                 .get_first(guard.fields.payload)
                 .and_then(|v| v.as_str())
@@ -4569,7 +4576,7 @@ mod tests {
             writer.delete_all_documents()?;
             let mut new_doc = TantivyDocument::new();
             new_doc.add_text(guard.fields.id, &rec.id);
-            new_doc.add_text(guard.fields.source_key, format!("claude::{}", f.display()));
+            new_doc.add_text(guard.fields.source_key, &orig_source_key);
             new_doc.add_text(guard.fields.agent_ci, rec.agent.to_lowercase());
             new_doc.add_text(guard.fields.repo_ci, rec.repo.to_lowercase());
             new_doc.add_i64(guard.fields.timestamp, rec.timestamp);
@@ -4587,6 +4594,7 @@ mod tests {
                 .remove("redaction_rule_version");
             fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
         }
+        drop(store);
 
         // Reopen with the new version and run `index_all_in_home`: even though the JSONL mtime/size
         // did NOT change, the outdated `redaction_rule_version` MUST force re-parsing so the old
