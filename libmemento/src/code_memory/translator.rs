@@ -871,10 +871,7 @@ fn is_romance_do(words: &[&str], idx: usize) -> bool {
         && !prev.ends_with("ss")
         && !prev.ends_with("is")
         && !prev.ends_with("os");
-    if looks_en_plural && (is_common_english_word(&next) || is_preserved_english_tech_term(&next)) {
-        return false;
-    }
-    true
+    !(looks_en_plural && (is_common_english_word(&next) || is_preserved_english_tech_term(&next)))
 }
 
 fn is_romance_no(words: &[&str], idx: usize) -> bool {

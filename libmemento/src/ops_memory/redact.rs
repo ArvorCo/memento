@@ -1115,68 +1115,89 @@ fn is_credential(value: &str, password: bool) -> bool {
 }
 
 fn redact_named_secrets(input: &str) -> Option<String> {
+    let re = named_secret();
     let mut redacted = false;
-    let clean = named_secret().replace_all(input, |found: &Captures<'_>| {
-        let whole = found.get(0).map_or(0..0, |all| all.range());
-        let key = &found["key"];
-        let bare_pin = is_bare_pin_key(key);
-        let password = match classify_secret_key(key) {
-            Some(pw) => pw,
-            None if bare_pin => true,
-            None => return input[whole].to_owned(),
+    let mut step1 = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let Some(found) = re.captures_at(input, pos) else {
+            step1.push_str(&input[pos..]);
+            break;
         };
+        let whole = found.get(0).map_or(pos..pos, |all| all.range());
+        let key_m = found.name("key").expect("key capture");
+        let sep_m = found.name("sep").expect("sep capture");
+        let key = key_m.as_str();
+        let sep = sep_m.as_str();
         let raw_val = &found["value"];
-        let was_quoted =
-            raw_val.starts_with(['"', '\'', '`']) && raw_val.ends_with(['"', '\'', '`']);
-        let value = raw_val.trim_matches(['"', '\'', '`', '*']);
-        let sep = &found["sep"];
-        let sep_is_type_like =
-            (sep.contains(':') && !sep.contains('=')) || sep.contains("->") || sep.contains('→');
-        let trailing = &input[whole.end..];
+        let bare_pin = is_bare_pin_key(key);
+        let classify = match classify_secret_key(key) {
+            Some(pw) => Some(pw),
+            None if bare_pin => Some(true),
+            None => None,
+        };
 
-        // Skip type annotations (`let password: String`, `token: CancellationToken`,
-        // `password: PasswordField`, `credential: Credential = load()`).
-        if !was_quoted && sep_is_type_like && is_type_annotation_in_context(key, value, trailing) {
-            return input[whole].to_owned();
-        }
-        // `let token = CancellationToken::new()`, `let password = rpassword::read_password()?`,
-        // `authToken = readToken(request)`, or `password = getpass()` name calls/paths, not literals.
-        if !was_quoted && looks_like_code_call_or_path(value, trailing, password) {
-            return input[whole].to_owned();
-        }
-        if is_bare_pass_key(key) && is_non_secret_pass_value(value) {
-            return input[whole].to_owned();
-        }
-        if is_auth_value_key(key) && is_non_secret_auth_scheme(value) {
-            return input[whole].to_owned();
-        }
-        let numeric_pin = is_numeric_code_secret_key(key)
-            && (4..=12).contains(&value.len())
-            && value.bytes().all(|b| b.is_ascii_digit());
-        if bare_pin {
-            if numeric_pin || is_credential(value, false) {
-                redacted = true;
-                return format!("{key}{sep}{REDACTED}");
+        let mut masked_here = false;
+        if let Some(password) = classify {
+            let was_quoted =
+                raw_val.starts_with(['"', '\'', '`']) && raw_val.ends_with(['"', '\'', '`']);
+            let value = raw_val.trim_matches(['"', '\'', '`', '*']);
+            let sep_is_type_like = (sep.contains(':') && !sep.contains('='))
+                || sep.contains("->")
+                || sep.contains('→');
+            let trailing = &input[whole.end..];
+
+            let skip = (!was_quoted
+                && sep_is_type_like
+                && is_type_annotation_in_context(key, value, trailing))
+                || (!was_quoted && looks_like_code_call_or_path(value, trailing, password))
+                || (is_bare_pass_key(key) && is_non_secret_pass_value(value))
+                || (is_auth_value_key(key) && is_non_secret_auth_scheme(value));
+
+            if !skip {
+                let numeric_pin = is_numeric_code_secret_key(key)
+                    && (4..=12).contains(&value.len())
+                    && value.bytes().all(|b| b.is_ascii_digit());
+                let ssh_key_material = value.len() >= 24
+                    && (value.starts_with("ssh-ed25519 ")
+                        || value.starts_with("ssh-rsa ")
+                        || value.starts_with("ssh-dss "));
+                let backtick_pw = password
+                    && raw_val.starts_with('`')
+                    && !is_reference(value)
+                    && !is_non_secret_word(value)
+                    && !is_type_annotation(value);
+                let should_mask = if bare_pin {
+                    numeric_pin || is_credential(value, false)
+                } else {
+                    is_credential(value, password) || backtick_pw || numeric_pin || ssh_key_material
+                };
+                if should_mask {
+                    step1.push_str(&input[pos..whole.start]);
+                    step1.push_str(key);
+                    step1.push_str(sep);
+                    step1.push_str(REDACTED);
+                    pos = whole.end;
+                    redacted = true;
+                    masked_here = true;
+                }
             }
-            return input[whole].to_owned();
         }
-        let ssh_key_material = value.len() >= 24
-            && (value.starts_with("ssh-ed25519 ")
-                || value.starts_with("ssh-rsa ")
-                || value.starts_with("ssh-dss "));
-        let backtick_pw = password
-            && raw_val.starts_with('`')
-            && !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value);
-        if is_credential(value, password) || backtick_pw || numeric_pin || ssh_key_material {
-            redacted = true;
-            format!("{key}{sep}{REDACTED}")
-        } else {
-            input[whole].to_owned()
+
+        if !masked_here {
+            // Do NOT skip past `value` when `key` wasn't masked: `# note: REDIS_AUTH=Secret99`
+            // or `cmd: PGPASSWORD=Secret99` carries a real secret inside `value`.
+            let advance_to = if let Some((ws_idx, ws_ch)) =
+                key.char_indices().find(|(_, c)| c.is_whitespace())
+            {
+                key_m.start() + ws_idx + ws_ch.len_utf8()
+            } else {
+                sep_m.end()
+            };
+            step1.push_str(&input[pos..advance_to]);
+            pos = advance_to;
         }
-    });
-    let step1 = clean.into_owned();
+    }
     // Catch typed declarations initialized with a literal secret (`credential: Credential = "RealSecret99"`,
     // `let password: String = "RealSecret99"`, `let token: Option<String> = Some("FakeTok9988")`),
     // where `named_secret()` intentionally preserved the type annotation after `:`.
@@ -2388,6 +2409,12 @@ mod tests {
             ("sftp://deploy:SftpPass7766@host/dir", "SftpPass7766"),
             ("REDIS_AUTH=FakeRedisAuth99", "FakeRedisAuth99"),
             ("REDIS_AUTH=myredissecret", "myredissecret"),
+            (
+                "# note: REDIS_AUTH=FakeRedisComment99",
+                "FakeRedisComment99",
+            ),
+            ("cmd: PGPASSWORD=FakePgComment88", "FakePgComment88"),
+            ("user: pass: FakeNestedPass77", "FakeNestedPass77"),
             (
                 "echo FakeDockerStdin99 | docker login -u app --password-stdin ghcr.io",
                 "FakeDockerStdin99",
