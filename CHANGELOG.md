@@ -5,6 +5,16 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.17] - 2026-12-26
+
+### Fixed
+
+- moved large multi-repository `CodeStore` `REDACTION_RULE_VERSION` migrations (> 1,500 stale
+  symbols) off the `mementod` startup path into a low-memory per-repo / per-file background
+  thread (O(1) file RAM, 512 KB per-file cap) with defense-in-depth redaction on `CodeHit`
+  metadata reads so `mementod` binds its Unix socket immediately after upgrading machines with
+  dozens of indexed repositories
+
 ## [0.4.16] - 2026-12-26
 
 ### Fixed

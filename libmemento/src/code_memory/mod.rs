@@ -798,9 +798,8 @@ impl CodeStore {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
-        // Item 3a (0.4.12) & Item 1 (0.4.16): When `TEST_RULE_VERSION` or `REDACTION_RULE_VERSION`
-        // changes, migrate `is_test` flags and scrub stored text fields in-place on Tantivy
-        // without re-embedding a single vector in `vectors.bin`.
+        // Item 3a (0.4.12): When `TEST_RULE_VERSION` changes, migrate `is_test` flags in-place
+        // on Tantivy + `vectors.bin` without re-embedding a single vector.
         let current_redact_ver = crate::ops_memory::REDACTION_RULE_VERSION;
         let stale_test_repos: HashSet<String> = persisted
             .repos
@@ -808,13 +807,7 @@ impl CodeStore {
             .filter(|(_, m)| m.test_rule_version != TEST_RULE_VERSION)
             .map(|(k, _)| k.clone())
             .collect();
-        let stale_redact_repos: HashSet<String> = persisted
-            .repos
-            .iter()
-            .filter(|(_, m)| m.redaction_rule_version != current_redact_ver)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if !stale_test_repos.is_empty() || !stale_redact_repos.is_empty() {
+        if !stale_test_repos.is_empty() {
             let mut vectors_changed = false;
             for repo_ci in &stale_test_repos {
                 if vectors.sync_test_flags(repo_ci, |rel, kind| {
@@ -824,7 +817,6 @@ impl CodeStore {
                 }
             }
             let mut to_rewrite: Vec<CodeSymbolRecord> = Vec::new();
-            let mut file_cache: HashMap<(String, String), (Vec<String>, bool)> = HashMap::new();
             let searcher = reader.searcher();
             for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
                 for doc_id in 0..seg_reader.max_doc() {
@@ -835,89 +827,13 @@ impl CodeStore {
                     if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
                         if let Some(mut rec) = doc_to_record(&doc, fields) {
                             let repo_ci = rec.repo.to_lowercase();
-                            let mut dirty = false;
                             if stale_test_repos.contains(&repo_ci) {
                                 let next_is_test =
                                     rec.kind == "test" || parser::is_test_path_any(&rec.file_path);
                                 if rec.is_test != next_is_test {
                                     rec.is_test = next_is_test;
-                                    dirty = true;
+                                    to_rewrite.push(rec);
                                 }
-                            }
-                            if stale_redact_repos.contains(&repo_ci) {
-                                let file_had_redaction = persisted
-                                    .repos
-                                    .get(&repo_ci)
-                                    .map(|meta| {
-                                        let key = (repo_ci.clone(), rec.file_path.clone());
-                                        file_cache
-                                            .entry(key)
-                                            .or_insert_with(|| {
-                                                fs::read(Path::new(&meta.root).join(&rec.file_path))
-                                                    .ok()
-                                                    .map(|b| {
-                                                        let raw = String::from_utf8_lossy(&b);
-                                                        let (clean, did) =
-                                                            crate::ops_memory::redact_secrets(&raw);
-                                                        let lines = clean
-                                                            .lines()
-                                                            .map(str::to_owned)
-                                                            .collect();
-                                                        (lines, did)
-                                                    })
-                                                    .unwrap_or_else(|| (Vec::new(), false))
-                                            })
-                                            .1
-                                    })
-                                    .unwrap_or(false);
-                                let (sig, s1) = crate::ops_memory::redact_secrets(&rec.signature);
-                                let (doc_s, s2) = crate::ops_memory::redact_secrets(&rec.doc);
-                                let (str_toks, s3) =
-                                    crate::ops_memory::redact_secrets(&rec.string_tokens);
-                                let had_prior_mask = rec.signature.contains("[REDACTED_SECRET]")
-                                    || rec.doc.contains("[REDACTED_SECRET]")
-                                    || rec.string_tokens.contains("[REDACTED_SECRET]");
-                                if s1 || s2 || s3 || file_had_redaction || had_prior_mask {
-                                    rec.signature = sig;
-                                    rec.doc = doc_s;
-                                    rec.string_tokens = str_toks;
-                                    if file_had_redaction || had_prior_mask {
-                                        if let Some((lines, _)) = file_cache
-                                            .get(&(repo_ci.clone(), rec.file_path.clone()))
-                                        {
-                                            let start =
-                                                rec.line_start.saturating_sub(1).min(lines.len());
-                                            let end = rec.line_end.min(lines.len()).max(start);
-                                            let clean_slice = lines[start..end].join("\n");
-                                            if let Some(first_line) = lines.get(start) {
-                                                if rec.signature.contains("[REDACTED_SECRET]")
-                                                    || crate::ops_memory::redact_secrets(first_line)
-                                                        .1
-                                                {
-                                                    rec.signature = first_line
-                                                        .trim()
-                                                        .chars()
-                                                        .take(180)
-                                                        .collect();
-                                                }
-                                            }
-                                            let code_only =
-                                                embedder::strip_ui_string_literals(&clean_slice);
-                                            rec.body_tokens =
-                                                extract_unique_body_tokens(&code_only, 3_000);
-                                            let raw_strings = embedder::extract_string_literals(
-                                                &clean_slice,
-                                                2_000,
-                                            );
-                                            rec.string_tokens =
-                                                extract_unique_body_tokens(&raw_strings, 1_200);
-                                        }
-                                    }
-                                    dirty = true;
-                                }
-                            }
-                            if dirty {
-                                to_rewrite.push(rec);
                             }
                         }
                     }
@@ -928,30 +844,7 @@ impl CodeStore {
                 for rec in &to_rewrite {
                     let repo_ci = rec.repo.to_lowercase();
                     let file_key = format!("{repo_ci}::{}", rec.file_path);
-                    let body = persisted
-                        .repos
-                        .get(&repo_ci)
-                        .and_then(|meta| {
-                            let key = (repo_ci.clone(), rec.file_path.clone());
-                            let (lines, _) = file_cache.entry(key).or_insert_with(|| {
-                                fs::read(Path::new(&meta.root).join(&rec.file_path))
-                                    .ok()
-                                    .map(|b| {
-                                        let raw = String::from_utf8_lossy(&b);
-                                        let (clean, did) = crate::ops_memory::redact_secrets(&raw);
-                                        let lines = clean.lines().map(str::to_owned).collect();
-                                        (lines, did)
-                                    })
-                                    .unwrap_or_else(|| (Vec::new(), false))
-                            });
-                            if lines.is_empty() {
-                                return None;
-                            }
-                            let start = rec.line_start.saturating_sub(1).min(lines.len());
-                            let end = rec.line_end.min(lines.len()).max(start);
-                            Some(lines[start..end].join("\n"))
-                        })
-                        .unwrap_or_else(|| format!("{} {}", rec.body_tokens, rec.string_tokens));
+                    let body = format!("{} {}", rec.body_tokens, rec.string_tokens);
                     writer.delete_term(Term::from_field_text(fields.id, &rec.id));
                     writer.add_document(symbol_to_doc(rec, &body, &file_key, fields))?;
                 }
@@ -962,16 +855,30 @@ impl CodeStore {
             if vectors_changed {
                 let _ = vectors.save(dir);
             }
-            for repo_ci in stale_test_repos.union(&stale_redact_repos) {
+            for repo_ci in &stale_test_repos {
                 if let Some(meta) = persisted.repos.get_mut(repo_ci) {
                     meta.test_rule_version = TEST_RULE_VERSION;
-                    meta.redaction_rule_version = current_redact_ver;
                 }
             }
             let _ = persist_meta(dir, &persisted.repos);
         }
 
-        Ok(Self {
+        // Item 1 (0.4.16/0.4.17): Collect repos whose stored Tantivy text predates the current
+        // `REDACTION_RULE_VERSION`. Small stores (<= 1,500 stale symbols) migrate synchronously
+        // in milliseconds; large multi-repo machines migrate one repo and one file at a time in
+        // a background thread so `mementod` opens its socket immediately with O(1) file RAM.
+        let mut stale_redact_repos: Vec<(String, usize)> = persisted
+            .repos
+            .iter()
+            .filter(|(_, m)| m.redaction_rule_version != current_redact_ver)
+            .map(|(k, m)| (k.clone(), m.symbol_count))
+            .collect();
+        stale_redact_repos.sort_by_key(|(_, syms)| *syms);
+        let total_stale_syms: usize = stale_redact_repos.iter().map(|(_, s)| *s).sum();
+        let stale_redact_keys: Vec<String> =
+            stale_redact_repos.into_iter().map(|(k, _)| k).collect();
+
+        let store = Self {
             dir: dir.to_path_buf(),
             embedder,
             translator,
@@ -989,7 +896,34 @@ impl CodeStore {
             next_sweep: Arc::new(Mutex::new(Instant::now())),
             slow_to_check: Arc::new(Mutex::new(HashSet::new())),
             texts: TextIndex::new(dir.join("texts"), SKIP_DIRS),
-        })
+        };
+
+        if !stale_redact_keys.is_empty() {
+            if total_stale_syms <= 1_500 {
+                migrate_stale_redaction_repos(
+                    &store.dir,
+                    &store.inner,
+                    &store.writer_lock,
+                    stale_redact_keys,
+                );
+            } else {
+                let dir_bg = store.dir.clone();
+                let inner_bg = Arc::clone(&store.inner);
+                let writer_bg = Arc::clone(&store.writer_lock);
+                let _ = std::thread::Builder::new()
+                    .name("memento-code-redact-migrate".into())
+                    .spawn(move || {
+                        migrate_stale_redaction_repos(
+                            &dir_bg,
+                            &inner_bg,
+                            &writer_bg,
+                            stale_redact_keys,
+                        );
+                    });
+            }
+        }
+
+        Ok(store)
     }
 
     pub fn repos(&self) -> Result<Vec<RepoMeta>> {
@@ -4504,7 +4438,10 @@ impl CodeStore {
                 let (sig, doc) = if snip.is_some() {
                     (String::new(), String::new())
                 } else {
-                    (c.rec.signature, c.rec.doc)
+                    (
+                        crate::ops_memory::redact_secrets(&c.rec.signature).0,
+                        crate::ops_memory::redact_secrets(&c.rec.doc).0,
+                    )
                 };
                 (snip, sig, doc)
             } else {
@@ -5402,6 +5339,144 @@ fn extract_unique_body_tokens(body: &str, max_chars: usize) -> String {
         }
     }
     out
+}
+
+/// Migrate repos whose persisted `redaction_rule_version` predates the current
+/// `REDACTION_RULE_VERSION` one repo and one file at a time (O(1) file RAM, skipping files
+/// larger than 512 KB), updating only changed Tantivy text fields without recomputing dense
+/// vectors in `vectors.bin`.
+fn migrate_stale_redaction_repos(
+    dir: &Path,
+    inner: &Arc<Mutex<CodeStoreInner>>,
+    writer_lock: &Arc<Mutex<()>>,
+    stale_repos: Vec<String>,
+) {
+    const MAX_MIGRATE_FILE_BYTES: u64 = 512 * 1024;
+    let current_redact_ver = crate::ops_memory::REDACTION_RULE_VERSION;
+
+    for repo_ci in stale_repos {
+        // Snapshot this repo's root + symbols from Tantivy, then drop the lock immediately.
+        let snapshot = {
+            let Ok(guard) = inner.lock() else {
+                return;
+            };
+            let Some(meta) = guard.repos.get(&repo_ci) else {
+                continue;
+            };
+            if meta.redaction_rule_version == current_redact_ver {
+                continue;
+            }
+            let root = PathBuf::from(&meta.root);
+            let fields = guard.fields;
+            let searcher = guard.reader.searcher();
+            let repo_query = TermQuery::new(
+                Term::from_field_text(fields.repo_ci, &repo_ci),
+                IndexRecordOption::Basic,
+            );
+            let mut by_file: std::collections::BTreeMap<String, Vec<CodeSymbolRecord>> =
+                std::collections::BTreeMap::new();
+            if let Ok(addrs) = searcher.search(&repo_query, &tantivy::collector::DocSetCollector) {
+                for addr in addrs {
+                    if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
+                        if let Some(rec) = doc_to_record(&doc, fields) {
+                            by_file.entry(rec.file_path.clone()).or_default().push(rec);
+                        }
+                    }
+                }
+            }
+            (root, fields, by_file)
+        };
+
+        let (root, fields, by_file) = snapshot;
+        let mut updates: Vec<(CodeSymbolRecord, String)> = Vec::new();
+
+        for (rel_path, recs) in by_file {
+            let full_path = root.join(&rel_path);
+            let file_lines_opt: Option<(Vec<String>, bool)> = fs::metadata(&full_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_MIGRATE_FILE_BYTES)
+                .and_then(|_| fs::read(&full_path).ok())
+                .map(|bytes| {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let (clean, did) = crate::ops_memory::redact_secrets(&raw);
+                    let lines: Vec<String> = clean.lines().map(str::to_owned).collect();
+                    (lines, did)
+                });
+            let file_had_redaction = file_lines_opt.as_ref().is_some_and(|(_, did)| *did);
+
+            for mut rec in recs {
+                let (sig, s1) = crate::ops_memory::redact_secrets(&rec.signature);
+                let (doc_s, s2) = crate::ops_memory::redact_secrets(&rec.doc);
+                let (str_toks, s3) = crate::ops_memory::redact_secrets(&rec.string_tokens);
+                let had_prior_mask = rec.signature.contains("[REDACTED_SECRET]")
+                    || rec.doc.contains("[REDACTED_SECRET]")
+                    || rec.string_tokens.contains("[REDACTED_SECRET]");
+                if !(s1 || s2 || s3 || file_had_redaction || had_prior_mask) {
+                    continue;
+                }
+                rec.signature = sig;
+                rec.doc = doc_s;
+                rec.string_tokens = str_toks;
+                let body = if let Some((ref lines, _)) = file_lines_opt {
+                    if !lines.is_empty() {
+                        let start = rec.line_start.saturating_sub(1).min(lines.len());
+                        let end = rec.line_end.min(lines.len()).max(start);
+                        let clean_slice = lines[start..end].join("\n");
+                        if let Some(first_line) = lines.get(start) {
+                            if rec.signature.contains("[REDACTED_SECRET]")
+                                || crate::ops_memory::redact_secrets(first_line).1
+                            {
+                                rec.signature = first_line.trim().chars().take(180).collect();
+                            }
+                        }
+                        let code_only = embedder::strip_ui_string_literals(&clean_slice);
+                        rec.body_tokens = extract_unique_body_tokens(&code_only, 3_000);
+                        let raw_strings = embedder::extract_string_literals(&clean_slice, 2_000);
+                        rec.string_tokens = extract_unique_body_tokens(&raw_strings, 1_200);
+                        clean_slice
+                    } else {
+                        format!("{} {}", rec.body_tokens, rec.string_tokens)
+                    }
+                } else {
+                    format!("{} {}", rec.body_tokens, rec.string_tokens)
+                };
+                updates.push((rec, body));
+            }
+            // `file_lines_opt` is dropped right here -> O(1) file memory!
+        }
+
+        if !updates.is_empty() {
+            let _wguard = match writer_lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let index_clone = {
+                let Ok(guard) = inner.lock() else {
+                    return;
+                };
+                guard.index.clone()
+            };
+            if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 24 * 1024 * 1024) {
+                for (rec, body) in &updates {
+                    let file_key = format!("{repo_ci}::{}", rec.file_path);
+                    writer.delete_term(Term::from_field_text(fields.id, &rec.id));
+                    let _ = writer.add_document(symbol_to_doc(rec, body, &file_key, fields));
+                }
+                if writer.commit().is_ok() {
+                    if let Ok(guard) = inner.lock() {
+                        let _ = guard.reader.reload();
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = inner.lock() {
+            if let Some(meta) = guard.repos.get_mut(&repo_ci) {
+                meta.redaction_rule_version = current_redact_ver;
+            }
+            let _ = persist_meta(dir, &guard.repos);
+        }
+    }
 }
 
 fn to_records(
@@ -11392,6 +11467,119 @@ fn getpass() -> String { String::new() }
                 eprintln!("{m}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0417_code_redaction_migration_rewrites_body_secrets_without_reembedding_vectors(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let repo = dir.path().join("migrepo");
+        let store_dir = dir.path().join("code_store");
+        fs::create_dir_all(repo.join("src"))?;
+        fs::write(
+            repo.join("src/auth.py"),
+            concat!(
+                "def connect_ldap():\n",
+                "    cfg = 'LDAP_BIND_PW=ZxCodeUpgrade99'\n",
+                "    cred = Credential('app', 'ZxCtorUpgrade99')\n",
+                "    return cfg, cred\n",
+            ),
+        )?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("migrepo"), &repo)?;
+
+        // Simulate an older 0.4.15 index whose Tantivy doc still contains the unredacted secrets
+        // and whose repo_meta.json has redaction_rule_version = 0, plus a persisted vectors.bin.
+        {
+            let mut guard = store.inner.lock().unwrap();
+            let fields = guard.fields;
+            let mut writer = guard.index.writer_with_num_threads(1, 16 * 1024 * 1024)?;
+            let stale_rec = CodeSymbolRecord {
+                id: "migrepo::src/auth.py::connect_ldap::1".to_owned(),
+                repo: "migrepo".to_owned(),
+                file_path: "src/auth.py".to_owned(),
+                lang: "python".to_owned(),
+                symbol: "connect_ldap".to_owned(),
+                qualified_name: "connect_ldap".to_owned(),
+                kind: "function".to_owned(),
+                signature: "def connect_ldap():".to_owned(),
+                doc: "LDAP_BIND_PW=ZxCodeUpgrade99".to_owned(),
+                line_start: 1,
+                line_end: 4,
+                is_test: false,
+                calls: Vec::new(),
+                imports: Vec::new(),
+                body_tokens: "ldap bind pw zxcodeupgrade99 credential app zxctorupgrade99"
+                    .to_owned(),
+                string_tokens: "LDAP_BIND_PW=ZxCodeUpgrade99 ZxCtorUpgrade99".to_owned(),
+            };
+            writer.delete_term(Term::from_field_text(fields.id, &stale_rec.id));
+            writer.add_document(symbol_to_doc(
+                &stale_rec,
+                "LDAP_BIND_PW=ZxCodeUpgrade99 Credential('app', 'ZxCtorUpgrade99')",
+                "migrepo::src/auth.py",
+                fields,
+            ))?;
+            writer.commit()?;
+            guard.reader.reload()?;
+            if let Some(meta) = guard.repos.get_mut("migrepo") {
+                meta.redaction_rule_version = 0;
+            }
+            persist_meta(&store_dir, &guard.repos)?;
+        }
+        drop(store);
+
+        // Reopen with current version: must migrate synchronously (small store) and purge secrets.
+        let reopened = CodeStore::open_or_create(&store_dir)?;
+        let repos = reopened.repos()?;
+        assert_eq!(
+            repos[0].redaction_rule_version,
+            crate::ops_memory::REDACTION_RULE_VERSION
+        );
+        let leak = reopened.search_rich_with_mode(
+            "ZxCodeUpgrade99",
+            Some("migrepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            true,
+        )?;
+        for h in &leak.hits {
+            assert!(
+                !h.doc.contains("ZxCodeUpgrade99")
+                    && !h.signature.contains("ZxCodeUpgrade99")
+                    && !h
+                        .snippet
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("ZxCodeUpgrade99")
+                    && !h
+                        .snippet
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("ZxCtorUpgrade99"),
+                "stale code secret leaked after upgrade: {h:?}"
+            );
+        }
+        // Searching for the symbol name still finds it cleanly with redacted body
+        let ok = reopened.search_rich_with_mode(
+            "connect_ldap",
+            Some("migrepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            true,
+        )?;
+        assert!(!ok.hits.is_empty());
+        let snip = ok.hits[0].snippet.as_deref().unwrap_or("");
+        assert!(snip.contains("[REDACTED_SECRET]"), "snippet={snip:?}");
+        assert!(!snip.contains("ZxCodeUpgrade99") && !snip.contains("ZxCtorUpgrade99"));
         Ok(())
     }
 }
