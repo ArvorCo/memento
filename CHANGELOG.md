@@ -5,6 +5,33 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-25
+
+### Security
+
+- expanded secret redaction across sessions, code snippets, notes, and preflight to cover
+  bare backticked passwords without a verb (`senha \`...\``), compound secret variable names
+  (`PGPASSWORD=...`, `PIN_COFRE=...` including 4+ digit PINs), Windows `setx <SECRET> ...`,
+  `chave do wifi: ...`, `credencial: ...`, Portuguese/English password change sentences
+  (`a nova senha ficou ...`, `troquei a senha para ...`, `the password was changed to ...`),
+  `docker login -u ... -p ...`, `http --auth user:...`, `openssl enc -k ...`, and XML
+  key/value attributes (`<add key="DbPassword" value="..."/>`); bumped `NOTES_VERSION` and
+  Claude/Codex session parser stamps so existing indexes refresh cleanly
+- prevented false redaction on PascalCase type annotations and scoped code calls/paths
+  (`token: CancellationToken`, `password: PasswordField`,
+  `let token = CancellationToken::new()`, `let password = rpassword::read_password()?`)
+  across both named-secret and prose-secret redaction passes
+
+### Fixed
+
+- calibrated `low_confidence` dense similarity threshold smoothly for smaller repositories
+  (`<10k` symbols), checked lexical agreement across the top 3 candidates, and preserved
+  caller-requested large limits (`--limit 50`) while still emitting `low_confidence: true`
+  and keeping compact 3-hit capping for default/small limits (`<= 10`)
+- prevented English technical keyword queries (such as
+  `"kubernetes ingress nginx helm chart"`) from triggering local translation when pure ASCII
+  queries contain no non-English function words or morphological markers
+
 ## [0.4.12] - 2026-12-25
 
 ### Security

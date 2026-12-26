@@ -3419,25 +3419,29 @@ impl CodeStore {
 
         // Low-confidence guard: refuse to pad junk when BOTH lexical & semantic signals are weak
         let best = &cands[0];
-        let best_file_matches = file_union_mask
-            .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
-            .map(|m| m.iter().filter(|&&x| x).count())
-            .unwrap_or(best.matched_count);
-        let best_file_matches_en = file_union_mask_en
-            .get(&(best.rec.repo.to_lowercase(), best.rec.file_path.clone()))
-            .map(|m| m.iter().filter(|&&x| x).count())
-            .unwrap_or(best.en_matched_count);
-        let best_cov_any = best.weighted_cov.max(best.en_weighted_cov);
-        let best_file_matches_any = best_file_matches.max(best_file_matches_en);
-        let lex_ok = if query_group_count.max(en_group_count) >= 3 {
-            best_file_matches_any >= 2
-                || best.exact_ident_match
-                || best.exact_symbol_name_match
-                || best_cov_any >= 0.28
-        } else {
-            (best.matched_count > 0 || best.en_matched_count > 0)
-                && (best.exact_ident_match || best.exact_symbol_name_match || best_cov_any >= 0.22)
+        let cand_lex_ok = |c: &Candidate, cov_min: f64| -> bool {
+            let f_orig = file_union_mask
+                .get(&(c.rec.repo.to_lowercase(), c.rec.file_path.clone()))
+                .map(|m| m.iter().filter(|&&x| x).count())
+                .unwrap_or(c.matched_count);
+            let f_en = file_union_mask_en
+                .get(&(c.rec.repo.to_lowercase(), c.rec.file_path.clone()))
+                .map(|m| m.iter().filter(|&&x| x).count())
+                .unwrap_or(c.en_matched_count);
+            let cov_any = c.weighted_cov.max(c.en_weighted_cov);
+            let fm_any = f_orig.max(f_en);
+            if query_group_count.max(en_group_count) >= 3 {
+                fm_any >= 2
+                    || c.exact_ident_match
+                    || c.exact_symbol_name_match
+                    || cov_any >= cov_min
+            } else {
+                (c.matched_count > 0 || c.en_matched_count > 0)
+                    && (c.exact_ident_match || c.exact_symbol_name_match || cov_any >= 0.22)
+            }
         };
+        let lex_ok =
+            cand_lex_ok(best, 0.28) || cands.iter().skip(1).take(2).any(|c| cand_lex_ok(c, 0.34));
         let raw_word_count = query.split_whitespace().count();
         let trimmed_q = query.trim();
         let single_code_token = raw_word_count == 1
@@ -3449,14 +3453,23 @@ impl CodeStore {
                 && raw_word_count <= 2
                 && analyzed.groups.iter().all(|g| g.is_identifier)
                 && !wants_behavior);
-        let min_dense_sim = self.embedder.min_dense_sim();
+        let base_min_dense_sim = self.embedder.min_dense_sim();
+        // Item 3 (0.4.13): Calibrate Qwen3/E5 dense similarity threshold by repository size:
+        // smaller repos (<10k symbols) draw max cosine over 5-10x fewer vectors than large repos,
+        // so valid queries naturally sit ~0.03-0.045 lower while OOD queries stay well below.
+        let min_dense_sim = if base_min_dense_sim >= 0.55 && repo_symbol_count < 10_000.0 {
+            let small_frac = ((10_000.0 - repo_symbol_count) / 9_000.0).clamp(0.0, 1.0) as f32;
+            base_min_dense_sim - 0.045 * small_frac
+        } else {
+            base_min_dense_sim
+        };
         let best_dense_sim = top_dense_sim.max(top_dense_en_sim);
         let best_dense_margin = dense_margin.max(dense_en_margin);
         let has_translation = !dense_en_top.is_empty();
         let dense_sim_ok = if has_translation && !lex_ok {
             best_dense_sim >= min_dense_sim
                 && (top_dense_en_sim >= min_dense_sim - 0.04
-                    || top_dense_sim >= min_dense_sim + 0.05)
+                    || top_dense_sim >= base_min_dense_sim + 0.05)
         } else {
             best_dense_sim >= min_dense_sim
         };
@@ -3487,7 +3500,7 @@ impl CodeStore {
             }
             low_confidence_fallback = true;
             // When falling back purely on vector candidates (zero lexical overlap), order strictly
-            // by dense similarity so the 3 returned hits are the 3 best vector matches.
+            // by dense similarity so returned hits are the best vector matches.
             if best.matched_count == 0 && best.en_matched_count == 0 && dense_active {
                 cands.sort_by(|a, b| {
                     let sa = a.dense_sim.max(a.dense_en_sim);
@@ -3497,10 +3510,12 @@ impl CodeStore {
                         .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
                 });
             }
-            warnings.push(
+            warnings.push(if limit <= 10 {
                 "baixa confiança: busca principal sem correspondência forte; exibindo os 3 melhores candidatos"
-                    .to_owned(),
-            );
+                    .to_owned()
+            } else {
+                "baixa confiança: busca principal sem correspondência forte".to_owned()
+            });
         }
 
         // Gather combined IDF-squared grouped query terms (original + translated EN) for snippet
@@ -3787,7 +3802,10 @@ impl CodeStore {
         //   in `other_symbols` (`name (Lstart-Lend)`).
         // - When `limit > 6` (e.g. `--limit 50`), NO per-file cap and NO `rel_cutoff` are applied
         //   before completing `limit`.
-        let effective_limit = if low_confidence_fallback {
+        // Item 3 (0.4.13): When the caller explicitly asked for a large result set (`--limit 50`),
+        // preserve `low_confidence: true` and the warning without silently truncating to 3 hits;
+        // keep compact 3-hit capping for default / compact calls (`limit <= 10`).
+        let effective_limit = if low_confidence_fallback && limit <= 10 {
             limit.min(3)
         } else {
             limit
@@ -4438,8 +4456,13 @@ impl CodeStore {
             hits,
             warnings,
             low_confidence: low_confidence_fallback,
-            notice: low_confidence_fallback
-                .then(|| "baixa confiança: exibindo os 3 melhores candidatos".to_owned()),
+            notice: low_confidence_fallback.then(|| {
+                if limit <= 10 {
+                    "baixa confiança: exibindo os 3 melhores candidatos".to_owned()
+                } else {
+                    "baixa confiança: busca principal sem correspondência forte".to_owned()
+                }
+            }),
             translated_query,
             timings: opts.include_timings.then_some(timings),
         })
@@ -10986,6 +11009,124 @@ fn getpass() -> String { String::new() }
         assert_eq!(scored.len(), 1);
         assert!((scored["sym-a"] - 0.8).abs() < 1e-5);
         assert!(!scored.contains_key("sym-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0413_item3_small_repo_low_confidence_calibration_and_explicit_limit_preservation(
+    ) -> Result<()> {
+        struct SmallRepoEmbedder;
+        impl embedder::SemanticEmbedder for SmallRepoEmbedder {
+            fn model_id(&self) -> &str {
+                "qwen3-small-mock-v1"
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn min_dense_sim(&self) -> f32 {
+                embedder::ConfiguredModel::Qwen3Embedding06B.min_dense_sim()
+            }
+            fn embed_passages(&self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
+                Ok(docs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let x = 0.96 - (i as f32 * 0.03).min(0.45);
+                        let y = (1.0 - x * x).max(0.0).sqrt();
+                        vec![x, y, 0.0, 0.0]
+                    })
+                    .collect())
+            }
+            fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>> {
+                let q = query.to_ascii_lowercase();
+                if q.contains("bolo") {
+                    // Clearly out-of-domain (~0.48 against top doc)
+                    let x = 0.50f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                } else {
+                    // Valid semantic query in a small repo (~0.575 against top doc: below 0.60,
+                    // above the small-repo calibrated threshold!)
+                    let x = 0.60f32;
+                    let z = (1.0 - x * x).sqrt();
+                    Ok(Some(vec![x, 0.0, z, 0.0]))
+                }
+            }
+        }
+
+        let store_dir = tempdir()?;
+        let repo_dir = tempdir()?;
+        fs::create_dir_all(repo_dir.path().join("src"))?;
+        for i in 0..15 {
+            fs::write(
+                repo_dir.path().join(format!("src/worker_{i}.rs")),
+                format!(
+                    "/// Dispatches background job {i}.\npub fn dispatch_job_{i}(id: u64) -> u64 {{ id + {i} }}\n"
+                ),
+            )?;
+        }
+
+        let store = CodeStore::open_or_create_with_components(
+            store_dir.path(),
+            Arc::new(SmallRepoEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("smallrepo"), repo_dir.path())?;
+
+        // 1) Valid query in small repo (~0.576 cosine, zero lexical overlap) must NOT be falsely
+        //    marked low_confidence!
+        let valid = store.search_rich(
+            "como funciona a fila de execucao",
+            Some("smallrepo"),
+            None,
+            false,
+            &[],
+            50,
+            3,
+        )?;
+        assert!(
+            !valid.low_confidence,
+            "Item 3: valid semantic query in small repo (~0.576 cosine) must not be falsely flagged low_confidence"
+        );
+
+        // 2) Out-of-domain query with default/small limit (<= 10): low_confidence=true AND capped at <= 3 hits
+        let ood_compact = store.search_rich(
+            "receita de bolo de cenoura",
+            Some("smallrepo"),
+            None,
+            false,
+            &[],
+            10,
+            3,
+        )?;
+        assert!(ood_compact.low_confidence);
+        assert!(
+            ood_compact.hits.len() <= 3,
+            "Item 3: OOD query with limit <= 10 must stay compact (<= 3 hits), got {}",
+            ood_compact.hits.len()
+        );
+
+        // 3) Out-of-domain / low-confidence query with explicit large limit (`--limit 50`):
+        //    MUST keep `low_confidence: true` + notice/warning, AND NOT truncate hits to 3!
+        let ood_limit50 = store.search_rich(
+            "receita de bolo de cenoura",
+            Some("smallrepo"),
+            None,
+            false,
+            &[],
+            50,
+            0,
+        )?;
+        assert!(
+            ood_limit50.low_confidence,
+            "Item 3: --limit 50 must still report low_confidence=true when signal is weak"
+        );
+        assert!(
+            ood_limit50.hits.len() >= 10,
+            "Item 3: explicit --limit 50 must NOT be silently truncated to 3 hits, got {}",
+            ood_limit50.hits.len()
+        );
         Ok(())
     }
 

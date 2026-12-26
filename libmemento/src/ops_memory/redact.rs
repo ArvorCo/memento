@@ -235,6 +235,10 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         "supabase",
         "twilio",
         "sendgrid",
+        "wifi",
+        "vault",
+        "cofre",
+        "banco",
     ];
     const CHAVE_MODIFIERS: &[&str] = &[
         "api",
@@ -249,6 +253,42 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         "criptografia",
         "token",
         "segredo",
+        "wifi",
+        "cofre",
+        "banco",
+    ];
+    const PIN_CONTEXT: &[&str] = &[
+        "cofre",
+        "vault",
+        "safe",
+        "auth",
+        "login",
+        "user",
+        "card",
+        "cartao",
+        "banco",
+        "bank",
+        "acesso",
+        "access",
+        "seguranca",
+        "security",
+        "code",
+        "codigo",
+        "mestre",
+        "master",
+        "admin",
+        "conta",
+        "account",
+        "app",
+        "sim",
+        "puk",
+        "unlock",
+        "desbloqueio",
+        "chave",
+        "secret",
+        "secreto",
+        "privado",
+        "private",
     ];
 
     let words = split_key_words(name);
@@ -273,10 +313,31 @@ fn classify_secret_key(name: &str) -> Option<bool> {
     let has_pw = words.iter().any(|w| {
         matches!(
             w.as_str(),
-            "password" | "passwd" | "passphrase" | "pwd" | "senha" | "contrasena"
-        )
+            "password"
+                | "passwd"
+                | "passphrase"
+                | "pwd"
+                | "senha"
+                | "contrasena"
+                | "credencial"
+                | "credenciais"
+                | "credential"
+                | "credentials"
+        ) || w.ends_with("password")
+            || w.ends_with("passwd")
+            || w.ends_with("passphrase")
+            || w.ends_with("senha")
+            || w.ends_with("contrasena")
+            || (w.ends_with("pwd")
+                && w.len() > 3
+                && PASS_CONTEXT.contains(&w.trim_end_matches("pwd")))
+            || (w.ends_with("pass")
+                && w.len() > 4
+                && PASS_CONTEXT.contains(&w.trim_end_matches("pass")))
     }) || (words.iter().any(|w| w == "pass")
-        && words.iter().any(|w| PASS_CONTEXT.contains(&w.as_str())));
+        && words.iter().any(|w| PASS_CONTEXT.contains(&w.as_str())))
+        || (words.iter().any(|w| w == "pin")
+            && words.iter().any(|w| PIN_CONTEXT.contains(&w.as_str())));
     if has_pw {
         return Some(true);
     }
@@ -285,7 +346,13 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         matches!(
             w.as_str(),
             "secret" | "token" | "apikey" | "apitoken" | "accesskey" | "privatekey" | "secretkey"
-        )
+        ) || (w.ends_with("secret") && w != "nonsecret")
+            || (w.ends_with("token") && !matches!(w.as_str(), "tokenizer" | "tokens"))
+            || w.ends_with("apikey")
+            || w.ends_with("apitoken")
+            || w.ends_with("accesskey")
+            || w.ends_with("privatekey")
+            || w.ends_with("secretkey")
     });
     if has_secret_or_token {
         return Some(false);
@@ -300,10 +367,18 @@ fn classify_secret_key(name: &str) -> Option<bool> {
     let has_chave = words.iter().any(|w| w == "chave")
         && words.iter().any(|w| CHAVE_MODIFIERS.contains(&w.as_str()));
     if has_chave {
-        return Some(false);
+        let pw_like = words
+            .iter()
+            .any(|w| matches!(w.as_str(), "wifi" | "cofre" | "banco"));
+        return Some(pw_like);
     }
 
     None
+}
+
+fn is_pin_secret_key(name: &str) -> bool {
+    let words = split_key_words(name);
+    words.iter().any(|w| w == "pin") && classify_secret_key(name) == Some(true)
 }
 
 /// A setting/variable name, its separator (`=`, `:`, `:=`, `=>`), and its value.
@@ -311,7 +386,7 @@ fn named_secret() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|secreta|privada|acesso|de[ \t]+acesso|de[ \t]+api))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`|[^\s'",;}{)(\]\[`]{4,})"#,
+            r#"(?i)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|secreta|privada|acesso|(?:de|do|da)[ \t]+(?:acesso|api|wifi|cofre|banco|segredo)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`|[^\s'",;}{)(\]\[`]{4,})"#,
         )
         .expect("valid named secret regex")
     })
@@ -380,6 +455,60 @@ fn is_non_secret_word(value: &str) -> bool {
         "changed",
         "updated",
         "configured",
+        "strong",
+        "weak",
+        "short",
+        "long",
+        "simple",
+        "complex",
+        "secure",
+        "unsafe",
+        "private",
+        "public",
+        "visible",
+        "blank",
+        "correct",
+        "wrong",
+        "different",
+        "identical",
+        "active",
+        "inactive",
+        "enabled",
+        "disabled",
+        "saved",
+        "stored",
+        "hashed",
+        "encrypted",
+        "forgotten",
+        "accepted",
+        "rejected",
+        "verified",
+        "validated",
+        "confirmed",
+        "allowed",
+        "denied",
+        "blocked",
+        "failed",
+        "nova",
+        "velha",
+        "antiga",
+        "atual",
+        "mesma",
+        "igual",
+        "diferente",
+        "segura",
+        "insegura",
+        "salva",
+        "gravada",
+        "criptografada",
+        "esquecida",
+        "aceita",
+        "recusada",
+        "rejeitada",
+        "verificada",
+        "confirmada",
+        "permitida",
+        "negada",
         "placeholder",
         "redacted",
         "masked",
@@ -461,29 +590,36 @@ fn is_type_annotation(value: &str) -> bool {
     if TYPE_PREFIXES.iter().any(|p| lower.starts_with(p)) || EXACT_TYPES.contains(&lower.as_str()) {
         return true;
     }
-    // PascalCase single identifier type name with zero digits (e.g. `SecretString`, `PasswordHash`)
+    // PascalCase single/multi-word type name with zero digits (`CancellationToken`, `PasswordField`,
+    // `SecretString`, `Option<String>`, `std::string::String`): pure ASCII letters (plus optional
+    // generic/path punctuation) starting with an uppercase letter and either containing `<`/`::`
+    // or at least two CamelCase humps (e.g. `Cancellation` + `Token`, `Password` + `Field`).
     let first_upper = trimmed.chars().next().is_some_and(char::is_uppercase);
     let simple_type_chars = trimmed
         .chars()
         .all(|c| c.is_ascii_alphabetic() || matches!(c, ':' | '<' | '>' | '?' | '!' | '[' | ']'));
+    let has_internal_camel_hump = trimmed
+        .chars()
+        .zip(trimmed.chars().skip(1))
+        .any(|(a, b)| a.is_ascii_lowercase() && b.is_ascii_uppercase());
     first_upper
         && simple_type_chars
-        && (trimmed.contains('<')
-            || trimmed.contains("::")
-            || lower.ends_with("string")
-            || lower.ends_with("str")
-            || lower.ends_with("bytes")
-            || lower.ends_with("option")
-            || lower.ends_with("result")
-            || lower.ends_with("error")
-            || lower.ends_with("type")
-            || lower.ends_with("config")
-            || lower.ends_with("ref")
-            || lower.ends_with("box")
-            || lower.ends_with("hash")
-            || lower.ends_with("key")
-            || lower.ends_with("token")
-            || lower.ends_with("secret"))
+        && (trimmed.contains('<') || trimmed.contains("::") || has_internal_camel_hump)
+}
+
+/// Whether an unquoted token is a Rust/C++/Swift/JS code call or scoped path
+/// (`CancellationToken::new()`, `rpassword::read_password()?`, `getpass()`, `readToken(req)`),
+/// rather than a literal credential value.
+fn looks_like_code_call_or_path(
+    value: &str,
+    trailing_after_match: &str,
+    is_password: bool,
+) -> bool {
+    if value.contains("::") {
+        return true;
+    }
+    let followed_by_call = trailing_after_match.starts_with(['(', '[']);
+    followed_by_call && !(is_password && has_letters_and_digits(value))
 }
 
 /// Whether a setting holds a type, a path, or the place where its credential is kept.
@@ -585,19 +721,24 @@ fn redact_named_secrets(input: &str) -> Option<String> {
         let value = raw_val.trim_matches(['"', '\'', '`', '*']);
         let sep_is_colon = found["sep"].contains(':') && !found["sep"].contains('=');
 
-        // Skip type annotations (`let password: String`, `pub api_key: Option<String>`).
+        // Skip type annotations (`let password: String`, `token: CancellationToken`, `password: PasswordField`).
         if !was_quoted && sep_is_colon && is_type_annotation(value) {
             return input[whole].to_owned();
         }
-        // `authToken = readToken(request)` or `password = getpass()` names a call, not a literal.
-        let called = !was_quoted
-            && input[whole.end..].starts_with(['(', '['])
-            && !(password && has_letters_and_digits(value));
+        // `let token = CancellationToken::new()`, `let password = rpassword::read_password()?`,
+        // `authToken = readToken(request)`, or `password = getpass()` name calls/paths, not literals.
+        if !was_quoted && looks_like_code_call_or_path(value, &input[whole.end..], password) {
+            return input[whole].to_owned();
+        }
         let backtick_pw = password
             && raw_val.starts_with('`')
             && !is_reference(value)
-            && !is_non_secret_word(value);
-        if !called && (is_credential(value, password) || backtick_pw) {
+            && !is_non_secret_word(value)
+            && !is_type_annotation(value);
+        let numeric_pin = is_pin_secret_key(&found["key"])
+            && value.len() >= 4
+            && value.bytes().all(|b| b.is_ascii_digit());
+        if is_credential(value, password) || backtick_pw || numeric_pin {
             redacted = true;
             format!("{}{}{REDACTED}", &found["key"], &found["sep"])
         } else {
@@ -609,16 +750,24 @@ fn redact_named_secrets(input: &str) -> Option<String> {
 
 /// A password, API key, or token told in a natural sentence or with complements between
 /// its name and value:
-/// - "a senha do wifi é X", "minha chave de api: X", "minha api key é X"
+/// - "a senha do wifi é X", "chave do wifi: X", "credencial: X", "minha chave de api: X"
+/// - "a nova senha ficou X", "troquei a senha para X", "the password was changed to X"
 /// - "token de acesso: X", "o token do bot é X", "use a senha X para entrar"
-/// - backtick-quoted values: ``a senha é `Segredo99!` ``, ``use a senha `Abc12345` ``
+/// - backtick-quoted values with or without verb: ``a senha é `Segredo99!` ``, ``senha `Abc12345` ``
 fn redact_told_passwords(input: &str) -> Option<String> {
     static PHRASE_SEP: OnceLock<Regex> = OnceLock::new();
     let phrase_sep = PHRASE_SEP.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a)|chave[ \t]+(?:de[ \t]+)?(?:api|secreta|privada|acesso)|(?:api|access|secret|private)[ \t_-]?key|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[ \t]+(?:é|eh|is|es|era|was)[ \t]+|[ \t]*[:=][ \t]*))(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
+            r#"(?i)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|chave[ \t]+(?:(?:de|do|da)[ \t]+)?(?:wifi|cofre|banco))|chave[ \t]+(?:(?:de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|segredo)|(?:api|access|secret|private)[ \t_-]?key|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[ \t]+(?:(?:(?:foi|fue)[ \t]+)?(?:trocad[ao]|alterad[ao]|mudad[ao]|atualizad[ao]|definid[ao]|redefinid[ao]|configurad[ao]|cambiad[ao])[ \t]+(?:para|por|pra|a)|(?:(?:was|got|has[ \t]+been)[ \t]+)?(?:changed|updated|reset|set|switched|rotated)[ \t]+to|(?:was[ \t]+)?replaced[ \t]+with|passou[ \t]+a[ \t]+ser|agora[ \t]+é|is[ \t]+now|ficou|virou|ser[aá]|became|é|eh|is|es|era|was)[ \t]+|[ \t]*[:=][ \t]*))(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
         )
         .expect("valid told secret regex")
+    });
+    static CHANGE_VERB_PW: OnceLock<Regex> = OnceLock::new();
+    let change_verb_pw = CHANGE_VERB_PW.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\b(?:troquei|mudei|alterei|atualizei|defini|redefini|configurei|changed|updated|reset|set|switched|rotated|cambi[eé]|actualic[eé])[ \t]+(?:(?:a|o|the|my|minha|meu|nova|novo|new)[ \t]+){0,2}(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|pin)|chave[ \t]+(?:(?:de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|wifi|cofre|banco)|(?:api|access|secret|private)[ \t_-]?key|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,3}?[ \t]+(?:para|pra|por|to|as|with)[ \t]+)(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|[*]{0,2}[^\s'"`,;}{)(\]\[|]{4,})"#,
+        )
+        .expect("valid change verb secret regex")
     });
     static VERB_PW: OnceLock<Regex> = OnceLock::new();
     let verb_pw = VERB_PW.get_or_init(|| {
@@ -627,9 +776,18 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         )
         .expect("valid verb password regex")
     });
+    static BARE_BACKTICK: OnceLock<Regex> = OnceLock::new();
+    let bare_backtick = BARE_BACKTICK.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\b(?:password|passphrase|senha|contrase[nñ]a|credencial|credential|chave[ \t]+(?:(?:de|do|da)[ \t]+)?(?:api|secreta|privada|acesso|wifi|cofre|banco|segredo)|(?:api|access|secret|private)[ \t_-]?key|token|pin[ \t]+(?:(?:de|do|da)[ \t]+)?(?:cofre|acesso|banco|vault|safe))(?:[ \t]+(?:de|do|da|dos|das|of|for)[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,2}[ \t]+)(?P<raw>`[^`\n]{4,}`)"#,
+        )
+        .expect("valid bare backtick secret regex")
+    });
 
     let mut redacted = false;
     let step1 = phrase_sep.replace_all(input, |found: &Captures<'_>| {
+        let whole = found.get(0).map_or(0..0, |all| all.range());
+        let prefix = &found["prefix"];
         let raw = &found["raw"];
         let was_backticked = raw.starts_with('`') && raw.ends_with('`');
         let was_quoted = raw.starts_with(['"', '\'', '`']) && raw.ends_with(['"', '\'', '`']);
@@ -637,6 +795,77 @@ fn redact_told_passwords(input: &str) -> Option<String> {
             .trim_matches(['"', '\'', '`', '*'])
             .trim_end_matches(['.', ',', ';']);
         let is_pw = found.name("pw").is_some();
+        let sep_is_colon = prefix.trim_end().ends_with(':');
+
+        // Never mask code type annotations (`token: CancellationToken`, `password: PasswordField`)
+        // or code calls/paths (`let token = CancellationToken::new()`, `rpassword::read_password()?`).
+        if !was_quoted {
+            if sep_is_colon && is_type_annotation(value) {
+                return found[0].to_owned();
+            }
+            if looks_like_code_call_or_path(value, &input[whole.end..], is_pw) {
+                return found[0].to_owned();
+            }
+        }
+
+        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+        let has_mixed_or_sym = (value.contains(char::is_uppercase)
+            && value.contains(char::is_lowercase))
+            || value.contains(|c: char| {
+                matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+            });
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let is_change_phrase = prefix_lower.contains("ficou")
+            || prefix_lower.contains("virou")
+            || prefix_lower.contains("became")
+            || prefix_lower.contains("changed")
+            || prefix_lower.contains("updated")
+            || prefix_lower.contains("reset")
+            || prefix_lower.contains("replaced")
+            || prefix_lower.contains("trocad")
+            || prefix_lower.contains("alterad")
+            || prefix_lower.contains("mudad")
+            || prefix_lower.contains("atualizad")
+            || prefix_lower.contains("definid")
+            || prefix_lower.contains("cambiad");
+        let ok = !is_reference(value)
+            && !is_non_secret_word(value)
+            && (has_digit
+                || (is_pw
+                    && (was_quoted
+                        || (value.len() >= 6
+                            && (has_mixed_or_sym
+                                || (is_change_phrase && !is_type_annotation(value))))))
+                || (was_backticked && value.len() >= 8)
+                || (value.len() >= 10 && has_mixed_or_sym));
+        if ok {
+            redacted = true;
+            let trailing_punct = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .strip_prefix(value)
+                .unwrap_or("");
+            if was_backticked {
+                format!("{prefix}`{REDACTED}`")
+            } else {
+                format!("{prefix}{REDACTED}{trailing_punct}")
+            }
+        } else {
+            found[0].to_owned()
+        }
+    });
+
+    let step2 = change_verb_pw.replace_all(&step1, |found: &Captures<'_>| {
+        let whole = found.get(0).map_or(0..0, |all| all.range());
+        let raw = &found["raw"];
+        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+        let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
+        let value = raw
+            .trim_matches(['"', '\'', '`', '*'])
+            .trim_end_matches(['.', ',', ';']);
+        let is_pw = found.name("pw").is_some();
+        if !was_quoted && looks_like_code_call_or_path(value, &step1[whole.end..], is_pw) {
+            return found[0].to_owned();
+        }
         let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
         let has_mixed_or_sym = (value.contains(char::is_uppercase)
             && value.contains(char::is_lowercase))
@@ -645,10 +874,7 @@ fn redact_told_passwords(input: &str) -> Option<String> {
             });
         let ok = !is_reference(value)
             && !is_non_secret_word(value)
-            && (has_digit
-                || (is_pw && (was_quoted || (value.len() >= 6 && has_mixed_or_sym)))
-                || (was_backticked && value.len() >= 8)
-                || (value.len() >= 10 && has_mixed_or_sym));
+            && (has_digit || was_quoted || has_mixed_or_sym || (is_pw && value.len() >= 6));
         if ok {
             redacted = true;
             let trailing_punct = raw
@@ -665,12 +891,16 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         }
     });
 
-    let step2 = verb_pw.replace_all(&step1, |found: &Captures<'_>| {
+    let step3 = verb_pw.replace_all(&step2, |found: &Captures<'_>| {
+        let whole = found.get(0).map_or(0..0, |all| all.range());
         let raw = &found["raw"];
         let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
         let value = raw
             .trim_matches(['"', '\'', '`', '*'])
             .trim_end_matches(['.', ',', ';']);
+        if !was_quoted && looks_like_code_call_or_path(value, &step2[whole.end..], true) {
+            return found[0].to_owned();
+        }
         let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
         let has_mixed_or_sym = (value.contains(char::is_uppercase)
             && value.contains(char::is_lowercase))
@@ -696,12 +926,30 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         }
     });
 
-    redacted.then(|| step2.into_owned())
+    let step4 = bare_backtick.replace_all(&step3, |found: &Captures<'_>| {
+        let raw = &found["raw"];
+        let value = raw.trim_matches('`').trim();
+        if !value.is_empty()
+            && !is_reference(value)
+            && !is_non_secret_word(value)
+            && !is_type_annotation(value)
+            && !value.contains("::")
+            && !value.contains('(')
+        {
+            redacted = true;
+            format!("{}`{REDACTED}`", &found["prefix"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+
+    redacted.then(|| step4.into_owned())
 }
 
 /// Mask credentials passed via common CLI flags (`mysql -p...`, `sshpass -p ...`,
-/// `curl -u user:pass`, `redis-cli -a ...`, `--api-key ...`) and XML/HTML tags
-/// (`<password>...</password>`, `<api_key>...</api_key>`).
+/// `docker login -u ... -p ...`, `curl -u user:pass`, `http --auth user:pass`,
+/// `redis-cli -a ...`, `openssl enc -k ...`, `setx DB_PWD ...`, `--api-key ...`)
+/// and XML/HTML tags or attributes (`<password>...</password>`, `<add key="DbPassword" value="..."/>`).
 fn redact_cli_and_markup(input: &str) -> Option<String> {
     static MYSQL_P: OnceLock<Regex> = OnceLock::new();
     let mysql_p = MYSQL_P.get_or_init(|| {
@@ -718,12 +966,26 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         )
         .expect("valid sshpass/mongo -p regex")
     });
+    static DOCKER_LOGIN_P: OnceLock<Regex> = OnceLock::new();
+    let docker_login_p = DOCKER_LOGIN_P.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\b(?:docker|podman|nerdctl|skopeo|crane|helm)\b[^\n|;&]{0,120}\blogin\b[^\n|;&]{0,120}\s(?:-p|--password)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid docker login -p regex")
+    });
     static CURL_U: OnceLock<Regex> = OnceLock::new();
     let curl_u = CURL_U.get_or_init(|| {
         Regex::new(
             r#"(?i)(?P<prefix>\bcurl\b[^\n|;&]{0,160}\s(?:-u|--user)(?:=|\s+)['"]?[^:\s'"`]+:)(?P<val>[^\s'"`;|&]{3,})"#,
         )
         .expect("valid curl -u regex")
+    });
+    static HTTP_AUTH: OnceLock<Regex> = OnceLock::new();
+    let http_auth = HTTP_AUTH.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\b(?:https?|xh|curlie)\b[^\n|;&]{0,160}\s(?:-a|--auth)(?:=|\s+)['"]?[^:\s'"`]+:)(?P<val>[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid http --auth regex")
     });
     static REDIS_A: OnceLock<Regex> = OnceLock::new();
     let redis_a = REDIS_A.get_or_init(|| {
@@ -732,12 +994,26 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         )
         .expect("valid redis-cli -a regex")
     });
+    static OPENSSL_K: OnceLock<Regex> = OnceLock::new();
+    let openssl_k = OPENSSL_K.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\bopenssl\b[^\n|;&]{0,160}\s(?:-k(?:=|\s+)|-(?:pass|passin|passout)(?:=|\s+)pass:))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid openssl -k regex")
+    });
     static CLI_LONG_FLAG: OnceLock<Regex> = OnceLock::new();
     let cli_long_flag = CLI_LONG_FLAG.get_or_init(|| {
         Regex::new(
             r#"(?i)(?P<prefix>--(?:master-key|api-key|access-token|auth-token|token|password|passwd|secret)(?:=|\s+))(?P<val>'[^'\n]{4,}'|"[^"\n]{4,}"|[^\s'",;]{6,})"#,
         )
         .expect("valid cli flag regex")
+    });
+    static SETX_SECRET: OnceLock<Regex> = OnceLock::new();
+    let setx_secret = SETX_SECRET.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix>\bsetx(?:\.exe)?\s+(?:/[Mm]\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,63})\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid setx secret regex")
     });
     static XML_SECRET: OnceLock<Regex> = OnceLock::new();
     let xml_secret = XML_SECRET.get_or_init(|| {
@@ -746,11 +1022,34 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         )
         .expect("valid xml secret tag regex")
     });
+    static XML_KV_FWD: OnceLock<Regex> = OnceLock::new();
+    let xml_kv_fwd = XML_KV_FWD.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix><[A-Za-z_][A-Za-z0-9_:-]*\b[^>]*\b(?:key|name)\s*=\s*["'](?P<key>[^"'\n]{2,80})["'][^>]*\bvalue\s*=\s*["'])(?P<val>[^"'\n]{3,200})(?P<quote>["'])"#,
+        )
+        .expect("valid xml kv forward regex")
+    });
+    static XML_KV_REV: OnceLock<Regex> = OnceLock::new();
+    let xml_kv_rev = XML_KV_REV.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?P<prefix><[A-Za-z_][A-Za-z0-9_:-]*\b[^>]*\bvalue\s*=\s*["'])(?P<val>[^"'\n]{3,200})(?P<mid>["'][^>]*\b(?:key|name)\s*=\s*["'](?P<key>[^"'\n]{2,80})["'])"#,
+        )
+        .expect("valid xml kv reverse regex")
+    });
 
     let mut redacted = false;
     let mut cur = input.to_owned();
 
-    for re in [mysql_p, sshpass_p, curl_u, redis_a, cli_long_flag] {
+    for re in [
+        mysql_p,
+        sshpass_p,
+        docker_login_p,
+        curl_u,
+        http_auth,
+        redis_a,
+        openssl_k,
+        cli_long_flag,
+    ] {
         let next = re.replace_all(&cur, |found: &Captures<'_>| {
             let val = found["val"].trim_matches(['\'', '"']);
             if !is_reference(val) && !is_non_secret_word(val) {
@@ -763,6 +1062,22 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         if let std::borrow::Cow::Owned(s) = next {
             cur = s;
         }
+    }
+
+    let setx_next = setx_secret.replace_all(&cur, |found: &Captures<'_>| {
+        if classify_secret_key(&found["key"]).is_none() {
+            return found[0].to_owned();
+        }
+        let val = found["val"].trim_matches(['\'', '"']);
+        if !val.is_empty() && !is_reference(val) && !is_non_secret_word(val) {
+            redacted = true;
+            format!("{}{REDACTED}", &found["prefix"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = setx_next {
+        cur = s;
     }
 
     let xml_next = xml_secret.replace_all(&cur, |found: &Captures<'_>| {
@@ -781,6 +1096,38 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         }
     });
     if let std::borrow::Cow::Owned(s) = xml_next {
+        cur = s;
+    }
+
+    let xml_fwd_next = xml_kv_fwd.replace_all(&cur, |found: &Captures<'_>| {
+        if classify_secret_key(&found["key"]).is_none() {
+            return found[0].to_owned();
+        }
+        let val = found["val"].trim();
+        if !val.is_empty() && !is_reference(val) && !is_non_secret_word(val) {
+            redacted = true;
+            format!("{}{REDACTED}{}", &found["prefix"], &found["quote"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = xml_fwd_next {
+        cur = s;
+    }
+
+    let xml_rev_next = xml_kv_rev.replace_all(&cur, |found: &Captures<'_>| {
+        if classify_secret_key(&found["key"]).is_none() {
+            return found[0].to_owned();
+        }
+        let val = found["val"].trim();
+        if !val.is_empty() && !is_reference(val) && !is_non_secret_word(val) {
+            redacted = true;
+            format!("{}{REDACTED}{}", &found["prefix"], &found["mid"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = xml_rev_next {
         cur = s;
     }
 
@@ -1302,5 +1649,84 @@ mod tests {
                 && !clean_assign.contains("RealSecret99"),
             "must keep name: {clean_assign}"
         );
+    }
+
+    #[test]
+    fn tdd_0413_item1_and_item2_new_secret_formats_and_code_type_call_guards() {
+        // Item 1a: backtick-quoted password without verb
+        for (text, secret) in [
+            ("senha `BacktickNoVerb99`", "BacktickNoVerb99"),
+            ("password `BareTickPass88`", "BareTickPass88"),
+            ("token `tok_bare_tick_77`", "tok_bare_tick_77"),
+            ("chave do wifi `WifiTick66`", "WifiTick66"),
+        ] {
+            let (clean, did) = redact_secrets(text);
+            assert!(
+                did && !clean.contains(secret),
+                "1a leaked: {text} -> {clean}"
+            );
+        }
+
+        // Item 1b: all 12 newly reported credential formats
+        for (text, secret) in [
+            ("PGPASSWORD=PgSecretVal99", "PgSecretVal99"),
+            ("PIN_COFRE=849201", "849201"),
+            ("PIN_COFRE=4829", "4829"),
+            ("setx DB_PWD WinSetxPass77", "WinSetxPass77"),
+            ("setx /M DB_PWD \"WinQuotedPass66\"", "WinQuotedPass66"),
+            ("chave do wifi: WifiHomePass55", "WifiHomePass55"),
+            ("credencial: CredSecretVal44", "CredSecretVal44"),
+            ("a nova senha ficou NovaSenha33!", "NovaSenha33!"),
+            ("a nova senha ficou abacaxiverde", "abacaxiverde"),
+            ("troquei a senha para TrocadaPass22", "TrocadaPass22"),
+            ("troquei a senha para girassolfresco", "girassolfresco"),
+            ("the password was changed to ChangedPass11", "ChangedPass11"),
+            ("the password was changed to correcthorse", "correcthorse"),
+            (
+                "docker login -u app -p DockerPass99 ghcr.io",
+                "DockerPass99",
+            ),
+            (
+                "http --auth admin:HttpiePass88 https://api.example.com/v1",
+                "HttpiePass88",
+            ),
+            (
+                "openssl enc -aes-256-cbc -k OpenSslPass77 -in a.txt -out a.enc",
+                "OpenSslPass77",
+            ),
+            (
+                r#"<add key="DbPassword" value="DotNetXmlPass66"/>"#,
+                "DotNetXmlPass66",
+            ),
+            (
+                r#"<property value="ReverseAttrPass55" name="api_secret"/>"#,
+                "ReverseAttrPass55",
+            ),
+        ] {
+            let (clean, did) = redact_secrets(text);
+            assert!(
+                did && !clean.contains(secret),
+                "1b leaked: {text} -> {clean}"
+            );
+            assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean}");
+        }
+
+        // Item 2: types and code calls MUST NOT be masked
+        for safe_code in [
+            "token: CancellationToken",
+            "let token = CancellationToken::new()",
+            "let password = rpassword::read_password()?",
+            "password: PasswordField",
+            "fn run(token: CancellationToken, password: PasswordField)",
+            "docker login -u app --password-stdin ghcr.io",
+            r#"<add key="AppTitle" value="ProductionApp123"/>"#,
+            "gpio_pin = 13",
+        ] {
+            let (clean, did) = redact_secrets(safe_code);
+            assert!(
+                !did && clean == safe_code,
+                "Item 2 false mask on {safe_code:?} -> {clean:?}"
+            );
+        }
     }
 }

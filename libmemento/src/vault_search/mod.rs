@@ -48,7 +48,7 @@ const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 /// Raise it when the masking rules change, so that every note is read again.
-const NOTES_VERSION: u32 = 2;
+const NOTES_VERSION: u32 = 3;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Refresh {

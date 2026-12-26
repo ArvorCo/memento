@@ -782,7 +782,7 @@ impl SessionStore {
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
                     seen_keys.insert(key.clone());
-                    let stamp = format!("v5|{}", parsers::file_stamp(&m));
+                    let stamp = format!("v6|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -839,7 +839,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "v4|{}:arch={}",
+                        "v5|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
