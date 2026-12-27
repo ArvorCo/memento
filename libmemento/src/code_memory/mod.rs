@@ -898,6 +898,15 @@ impl CodeStore {
             texts: TextIndex::new(dir.join("texts"), SKIP_DIRS),
         };
 
+        // Reclaim any orphaned Tantivy segment files left by previous restarts (<0.1 ms when clean).
+        if let Ok(guard) = store.inner.lock() {
+            let _ = crate::ops_memory::gc_tantivy_index_dir(
+                &store.dir.join("tantivy"),
+                &guard.index,
+                Duration::from_secs(60),
+            );
+        }
+
         if !stale_redact_keys.is_empty() {
             if total_stale_syms <= 1_500 {
                 migrate_stale_redaction_repos(
@@ -1499,6 +1508,7 @@ impl CodeStore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code writer lock poisoned"))?;
             let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 32_000_000)?;
+            writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
 
             for (repo_idx, mut s) in scanned.into_iter().enumerate() {
                 let files_deleted = s.deleted_files.len();
@@ -1579,6 +1589,13 @@ impl CodeStore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
             guard.reader.reload()?;
+            if let Ok(_wguard) = self.writer_lock.try_lock() {
+                let _ = crate::ops_memory::gc_tantivy_index_dir(
+                    &self.dir.join("tantivy"),
+                    &guard.index,
+                    Duration::from_secs(60),
+                );
+            }
             let mut vectors_dirty =
                 !deleted_vector_keys.is_empty() || !vector_entries_to_upsert.is_empty();
             for (rk, meta_opt) in repo_updates {
@@ -1866,6 +1883,7 @@ impl CodeStore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code writer lock poisoned"))?;
             let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 20_000_000)?;
+            writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
             for fk in &deleted_keys {
                 writer.delete_term(Term::from_field_text(fields.file_key, fk));
             }

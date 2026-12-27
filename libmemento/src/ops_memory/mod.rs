@@ -34,6 +34,102 @@ use uuid::Uuid;
 pub use cache::{ToolCache, ToolCacheEntry, ToolCacheStats};
 pub use redact::{redact_secrets, REDACTION_RULE_VERSION};
 
+/// Returns a Tantivy `LogMergePolicy` tuned for long-lived local-first indexes:
+/// merges at 6 segments per level (default 8) and expunges deleted documents once
+/// a segment exceeds 20% deletes (Tantivy's default is 1.0, which never triggers
+/// delete-driven compaction on its own).
+pub fn compact_merge_policy() -> Box<tantivy::merge_policy::LogMergePolicy> {
+    let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+    policy.set_min_num_segments(6);
+    policy.set_del_docs_ratio_before_merge(0.20);
+    Box::new(policy)
+}
+
+fn is_tantivy_orphan_segment_file(fname: &str, live_ids: &HashSet<String>) -> bool {
+    let Some((prefix, ext)) = fname.split_once('.') else {
+        return false;
+    };
+    if prefix.len() != 32 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if live_ids.contains(prefix) {
+        return false;
+    }
+    matches!(ext, "fast" | "fieldnorm" | "idx" | "pos" | "store" | "term") || ext.ends_with(".del")
+}
+
+/// Reclaim both `.managed.json`-tracked and untracked orphaned Tantivy segment files
+/// under `dir` while holding an exclusive `IndexWriter` lock so no concurrent writer
+/// can be creating segments in the same directory.
+///
+/// Fast-paths in <0.1 ms without acquiring a writer lock when no orphan candidate files
+/// exist on disk. Safely returns `0` without touching any file if another process or
+/// thread holds the Tantivy writer lock (`LockBusy`).
+pub fn gc_tantivy_index_dir(
+    dir: &Path,
+    index: &Index,
+    min_untracked_age: std::time::Duration,
+) -> usize {
+    let Ok(pre_metas) = index.load_metas() else {
+        return 0;
+    };
+    let pre_live_ids: HashSet<String> = pre_metas
+        .segments
+        .iter()
+        .map(|s| s.id().uuid_string().replace('-', ""))
+        .collect();
+    let has_candidates = fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            is_tantivy_orphan_segment_file(&fname, &pre_live_ids)
+        })
+    });
+    if !has_candidates {
+        return 0;
+    }
+
+    let Ok(writer): tantivy::Result<tantivy::IndexWriter> =
+        index.writer_with_num_threads(1, 15_000_000)
+    else {
+        return 0;
+    };
+    let _ = writer.garbage_collect_files().wait();
+    let Ok(metas) = index.load_metas() else {
+        return 0;
+    };
+    let live_ids: HashSet<String> = metas
+        .segments
+        .iter()
+        .map(|s| s.id().uuid_string().replace('-', ""))
+        .collect();
+    let mut removed = 0usize;
+    let now = SystemTime::now();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if !is_tantivy_orphan_segment_file(&fname, &live_ids) {
+                continue;
+            }
+            if !min_untracked_age.is_zero() {
+                let too_recent = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .is_some_and(|age| age < min_untracked_age);
+                if too_recent {
+                    continue;
+                }
+            }
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    drop(writer);
+    removed
+}
+
 const TOKENIZER_NAME: &str = "ops_folded";
 const RECORDS_FILENAME: &str = "ops_records.json";
 

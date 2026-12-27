@@ -306,6 +306,9 @@ impl SessionStore {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
+        let _ =
+            crate::ops_memory::gc_tantivy_index_dir(&index_dir, &index, Duration::from_secs(60));
+
         Ok(Self {
             dir: dir.to_path_buf(),
             inner: Arc::new(Mutex::new(SessionStoreInner {
@@ -1396,6 +1399,7 @@ impl SessionStore {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session writer lock poisoned"))?;
             let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 32_000_000)?;
+            writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
             for stale_key in &purge_keys {
                 writer.delete_term(Term::from_field_text(fields.source_key, stale_key));
             }
@@ -1984,8 +1988,11 @@ impl SessionStore {
             }
             list
         };
+        let outdated = !guard.meta.fingerprints.is_empty()
+            && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
+        drop(guard);
         deduped.truncate(limit);
-        mask_secrets(&mut deduped);
+        sanitize_hits_during_upgrade(outdated, &mut deduped);
 
         Ok(SessionSearchOutcome {
             hits: deduped,
@@ -2103,11 +2110,85 @@ impl SessionStore {
             }
             out
         };
+        let outdated = !guard.meta.fingerprints.is_empty()
+            && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
+        drop(guard);
         final_list.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
         final_list.truncate(limit);
-        mask_secrets(&mut final_list);
+        sanitize_hits_during_upgrade(outdated, &mut final_list);
         Ok(final_list)
     }
+}
+
+/// Re-parse small JSONL/Markdown hits directly from disk during the brief window after an
+/// upgrade (`outdated == true`) within an 80 ms budget so stale pre-upgrade half-redacted
+/// titles/summaries never leak on the very first call. Any hit that cannot be re-read within
+/// the budget hides its unverified stale title/summary until the background refresh finishes.
+fn sanitize_hits_during_upgrade(outdated: bool, hits: &mut [SessionHit]) {
+    if !outdated {
+        mask_secrets(hits);
+        return;
+    }
+    let budget = Duration::from_millis(80);
+    let started = Instant::now();
+    let known: HashMap<String, String> = HashMap::new();
+    for hit in hits.iter_mut() {
+        let mut refreshed = false;
+        if started.elapsed() < budget {
+            if let Some(fresh) = reparse_single_session_file_for_upgrade(hit, &known) {
+                hit.title = fresh.title;
+                hit.summary = fresh.summary;
+                refreshed = true;
+            }
+        }
+        if !refreshed {
+            hit.title = "[atualizando sessão…]".to_owned();
+            hit.summary.clear();
+        }
+    }
+    mask_secrets(hits);
+}
+
+fn reparse_single_session_file_for_upgrade(
+    hit: &SessionHit,
+    known: &HashMap<String, String>,
+) -> Option<SessionRecord> {
+    let path = Path::new(&hit.source_path);
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 512 * 1024 {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "sqlite" | "sqlite3" | "db") {
+        return None;
+    }
+    let agent_l = hit.agent.to_ascii_lowercase();
+    if agent_l == "claude" {
+        return parsers::parse_claude_jsonl(path, known).ok().flatten();
+    }
+    if agent_l == "codex" {
+        return parsers::parse_codex_jsonl_with_archived(path, known, hit.archived)
+            .ok()
+            .flatten();
+    }
+    if agent_l == "droid" {
+        return parsers::parse_droid_jsonl(path, known).ok().flatten();
+    }
+    if ext == "md" {
+        return parsers::parse_openclaw_markdown(path, &hit.agent)
+            .ok()
+            .flatten();
+    }
+    if ext == "jsonl" {
+        return parsers::parse_openclaw_legacy_jsonl(path, &hit.agent, None, known)
+            .ok()
+            .flatten();
+    }
+    None
 }
 
 /// Sessions are masked when they are read. Those read before a rule existed are masked here.
@@ -4751,6 +4832,146 @@ mod tests {
                 h.title,
                 h.summary
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0423_item2_60_sessions_first_call_after_upgrade_zero_leaks() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("sessions");
+        let fake_home = dir.path().join("home");
+        let claude_proj = fake_home.join(".claude").join("projects").join("demo");
+        fs::create_dir_all(&claude_proj)?;
+
+        // Create 65 sessions (>25 sync threshold) so opening with a newer REDACTION_RULE_VERSION
+        // simulates the exact >=60-session async upgrade window reported in Item 2.
+        for i in 0..64 {
+            fs::write(
+                claude_proj.join(format!("filler-{i:03}.jsonl")),
+                format!(
+                    concat!(
+                        r#"{{"type":"user","cwd":"/tmp/demo","timestamp":"2026-12-26T01:{:02}:00Z","message":{{"role":"user","content":"Normal engineering work task number {}"}}}}"#,
+                        "\n",
+                        r#"{{"type":"assistant","timestamp":"2026-12-26T01:{:02}:05Z","message":{{"role":"assistant","content":"Completed normal engineering work task number {} successfully."}}}}"#,
+                        "\n"
+                    ),
+                    i % 60,
+                    i,
+                    i % 60,
+                    i
+                ),
+            )?;
+        }
+        let target_file = claude_proj.join("target-065.jsonl");
+        fs::write(
+            &target_file,
+            concat!(
+                r#"{"type":"user","cwd":"/tmp/demo","timestamp":"2026-12-27T01:00:00Z","message":{"role":"user","content":"Run curl -u \"admin:ZxSessEscA\\\";ZxSessEscB\" x and http --auth \"app:ZxSessHttpA\\\" ZxSessHttpB\" x"}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-27T01:00:05Z","message":{"role":"assistant","content":"Stored DB_PASSWORD='ZxSessDbA & ZxSessDbB'"}}"#,
+                "\n",
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        let cfg = SessionDiscoverConfig::default();
+        store.index_all_in_home(&cfg, &fake_home)?;
+
+        // Overwrite target-065 in Tantivy with the exact stale 0.4.21 half-redacted summary
+        // and downgrade persisted redaction_rule_version to 8.
+        {
+            let guard = store.inner.lock().unwrap();
+            let mut writer: IndexWriter = guard.index.writer_with_num_threads(1, 20_000_000)?;
+            let searcher = guard.reader.searcher();
+            let mut target_rec: Option<(SessionRecord, String)> = None;
+            let docs = searcher.search(
+                &tantivy::query::AllQuery,
+                &tantivy::collector::TopDocs::with_limit(200).order_by_score(),
+            )?;
+            for (_, addr) in docs {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                let payload_str = doc
+                    .get_first(guard.fields.payload)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let sk = doc
+                    .get_first(guard.fields.source_key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Ok(rec) = serde_json::from_str::<SessionRecord>(payload_str) {
+                    if rec.source_path.ends_with("target-065.jsonl") {
+                        target_rec = Some((rec, sk));
+                        break;
+                    }
+                }
+            }
+            let (mut rec, sk) = target_rec.expect("target-065 indexed");
+            // Exact artifacts saved by 0.4.21 (stripped backslash before closing quote + truncated DB_PASSWORD):
+            rec.title = r#"Run curl -u "admin:[REDACTED_SECRET]";ZxSessEscB" x"#.to_owned();
+            rec.summary = r#"U: Run curl -u "admin:[REDACTED_SECRET]";ZxSessEscB" x and http --auth "app:[REDACTED_SECRET]" ZxSessHttpB" x · A: Stored DB_PASSWORD='ZxSessDbA & ZxSessDbB…"#.to_owned();
+            writer.delete_term(Term::from_field_text(guard.fields.id, &rec.id));
+            let mut new_doc = TantivyDocument::new();
+            new_doc.add_text(guard.fields.id, &rec.id);
+            new_doc.add_text(guard.fields.source_key, &sk);
+            new_doc.add_text(guard.fields.agent_ci, rec.agent.to_lowercase());
+            new_doc.add_text(guard.fields.repo_ci, rec.repo.to_lowercase());
+            new_doc.add_i64(guard.fields.timestamp, rec.timestamp);
+            new_doc.add_text(guard.fields.payload, serde_json::to_string(&rec)?);
+            new_doc.add_text(guard.fields.title_text, &rec.title);
+            new_doc.add_text(guard.fields.body_text, &rec.summary);
+            writer.add_document(new_doc)?;
+            writer.commit()?;
+            guard.reader.reload()?;
+            let meta_path = data_dir.join(META_FILENAME);
+            let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+            meta_val
+                .as_object_mut()
+                .unwrap()
+                .insert("redaction_rule_version".to_owned(), serde_json::json!(8));
+            fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+        }
+        drop(store);
+
+        // Reopen with current version (WITHOUT running background refresh yet — simulates the
+        // exact 0.25s..1.5s first-call window on 60..400 sessions!).
+        let reopened = SessionStore::open_or_create(&data_dir)?;
+        assert!(reopened.is_redaction_outdated());
+
+        let listed = reopened.list_recent(&SessionListRequest {
+            limit: 500,
+            ..Default::default()
+        })?;
+        assert_eq!(listed.len(), 65);
+        for h in &listed {
+            for sec in ["ZxSessEscB", "ZxSessHttpB", "ZxSessDbA", "ZxSessDbB"] {
+                assert!(
+                    !h.title.contains(sec) && !h.summary.contains(sec),
+                    "Item 2 first list_recent leaked {sec:?}: title={:?} summary={:?}",
+                    h.title,
+                    h.summary
+                );
+            }
+        }
+
+        let searched = reopened.search_rich(
+            &SessionSearchRequest {
+                query: "curl".to_owned(),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        for h in &searched.hits {
+            for sec in ["ZxSessEscB", "ZxSessHttpB", "ZxSessDbA", "ZxSessDbB"] {
+                assert!(
+                    !h.title.contains(sec) && !h.summary.contains(sec),
+                    "Item 2 first search_rich leaked {sec:?}: title={:?} summary={:?}",
+                    h.title,
+                    h.summary
+                );
+            }
         }
         Ok(())
     }

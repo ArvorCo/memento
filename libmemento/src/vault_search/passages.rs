@@ -176,11 +176,15 @@ impl TextIndex {
             !texts.fingerprints.is_empty() || pending.iter().any(|item| &item.repo == repo)
         });
         if pending.is_empty() && removed.is_empty() {
+            if let Ok(index) = VaultIndex::open(&self.dir) {
+                let _ = index.garbage_collect_stale_files(std::time::Duration::from_secs(60));
+            }
             return Ok(stats);
         }
 
         let index = self.open_for_writing()?;
         let mut writer: IndexWriter = index.index.writer_with_num_threads(2, WRITER_HEAP_BYTES)?;
+        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
         for path in &removed {
             writer.delete_term(Term::from_field_text(index.fields.path_exact, path));
         }
@@ -204,6 +208,7 @@ impl TextIndex {
         writer.wait_merging_threads()?;
         self.save_meta(&meta)?;
         index.reload()?;
+        let _ = index.garbage_collect_stale_files(std::time::Duration::from_secs(60));
         Ok(stats)
     }
 

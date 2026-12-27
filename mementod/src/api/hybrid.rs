@@ -59,7 +59,11 @@ impl Hybrid {
                 );
                 idx
             }
-            None => VaultIndex::open(&index_dir)?,
+            None => {
+                let idx = VaultIndex::open(&index_dir)?;
+                let _ = idx.garbage_collect_stale_files(std::time::Duration::from_secs(60));
+                idx
+            }
         };
         let root = index.root()?;
         let stamp = read_stamp(&index_dir);
@@ -83,6 +87,9 @@ impl Hybrid {
             .map_err(|_| anyhow::anyhow!("hybrid vault lock poisoned"))?;
         if guard.stamp != latest {
             if guard.index.reload().is_ok() {
+                let _ = guard
+                    .index
+                    .garbage_collect_stale_files(std::time::Duration::from_secs(60));
                 if let Ok(root) = guard.index.root() {
                     guard.root = root;
                 }

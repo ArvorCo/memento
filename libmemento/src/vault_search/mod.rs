@@ -641,7 +641,14 @@ impl VaultIndex {
         }
 
         // Fast path: nothing changed and meta already exists on disk.
+        // Still run lightweight orphan GC (<0.1 ms when clean) so no-op refreshes
+        // reclaim dead segments left behind by earlier restarts or reloads.
         if changed_files.is_empty() && previous.is_empty() && !outdated && meta_path.is_file() {
+            let _ = crate::ops_memory::gc_tantivy_index_dir(
+                database,
+                &index,
+                std::time::Duration::from_secs(60),
+            );
             return Ok(counts);
         }
 
@@ -708,6 +715,7 @@ impl VaultIndex {
             (1, 20 * 1024 * 1024)
         };
         let mut writer = index.writer_with_num_threads(threads, heap_budget)?;
+        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
         if outdated {
             // Searches keep the old notes until the commit below replaces them all at once.
             writer.delete_all_documents()?;
@@ -789,7 +797,14 @@ impl VaultIndex {
         writer.commit()?;
         if counts.added + counts.updated > 500 {
             let _ = writer.wait_merging_threads();
+        } else {
+            drop(writer);
         }
+        let _ = crate::ops_memory::gc_tantivy_index_dir(
+            database,
+            &index,
+            std::time::Duration::from_secs(60),
+        );
 
         meta.version = NOTES_VERSION;
         meta.redaction_rule_version = REDACTION_RULE_VERSION;
@@ -920,6 +935,19 @@ impl VaultIndex {
         }
         self.reader.reload()?;
         Ok(())
+    }
+
+    pub fn garbage_collect_files(&self) -> Result<()> {
+        let _ = crate::ops_memory::gc_tantivy_index_dir(
+            &self.dir,
+            &self.index,
+            std::time::Duration::ZERO,
+        );
+        Ok(())
+    }
+
+    pub fn garbage_collect_stale_files(&self, min_untracked_age: std::time::Duration) -> usize {
+        crate::ops_memory::gc_tantivy_index_dir(&self.dir, &self.index, min_untracked_age)
     }
 
     /// Hold a stable read snapshot (no-op guard: Tantivy readers are MVCC snapshots per Searcher).
@@ -2957,6 +2985,97 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0423_tantivy_gc_reclaims_orphaned_segments_after_reload() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(&vault)?;
+        for i in 0..20 {
+            fs::write(
+                vault.join(format!("note_{i:02}.md")),
+                format!("# Note {i}\n\nInitial searchable content {i}.\n"),
+            )?;
+        }
+        VaultIndex::refresh(&db, &vault)?;
+        // Hold an open reader (just like `mementod`) while a full refresh replaces all segments.
+        let live_reader = VaultIndex::open(&db)?;
+        for i in 0..20 {
+            fs::write(
+                vault.join(format!("note_{i:02}.md")),
+                format!("# Note {i}\n\nUpdated searchable content {i} v2.\n"),
+            )?;
+        }
+        VaultIndex::refresh(&db, &vault)?;
+        // 1) Simulate an untracked orphaned segment file left after an abrupt restart.
+        let orphan_file = db.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.store");
+        fs::write(&orphan_file, b"stale orphaned segment bytes")?;
+        // While another IndexWriter holds the writer lock (LockBusy), GC must NOT touch anything.
+        {
+            let active_idx = Index::open_in_dir(&db)?;
+            let _active_writer: tantivy::IndexWriter =
+                active_idx.writer_with_num_threads(1, 15_000_000)?;
+            assert_eq!(
+                live_reader.garbage_collect_stale_files(std::time::Duration::ZERO),
+                0,
+                "GC must bail out safely on LockBusy"
+            );
+            assert!(
+                orphan_file.exists(),
+                "GC touched files while another writer held the lock"
+            );
+        }
+        // 2) Reload releases old segments held by the reader; garbage collection removes orphans.
+        live_reader.reload()?;
+        live_reader.garbage_collect_files()?;
+        assert!(
+            !orphan_file.exists(),
+            "untracked orphan segment not removed"
+        );
+
+        // 3) No-op refresh (0 added, 0 updated) also runs GC on aged orphan files.
+        let noop_orphan = db.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.pos");
+        fs::write(&noop_orphan, b"aged orphan")?;
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        fs::File::options()
+            .write(true)
+            .open(&noop_orphan)?
+            .set_modified(old_time)?;
+        let noop_stats = VaultIndex::refresh(&db, &vault)?;
+        assert_eq!(noop_stats.added, 0);
+        assert_eq!(noop_stats.updated, 0);
+        assert!(
+            !noop_orphan.exists(),
+            "no-op refresh failed to GC aged orphan segment"
+        );
+
+        let meta_val: serde_json::Value = serde_json::from_slice(&fs::read(db.join("meta.json"))?)?;
+        let live_ids: std::collections::HashSet<String> = meta_val["segments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["segment_id"].as_str().map(|id| id.replace('-', "")))
+            .collect();
+        let mut orphans = Vec::new();
+        for entry in fs::read_dir(&db)? {
+            let entry = entry?;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some((prefix, _)) = fname.split_once('.') {
+                if prefix.len() == 32
+                    && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !live_ids.contains(prefix)
+                {
+                    orphans.push(fname);
+                }
+            }
+        }
+        assert!(
+            orphans.is_empty(),
+            "Tantivy GC left orphaned segment files behind: {orphans:?}"
+        );
         Ok(())
     }
 }

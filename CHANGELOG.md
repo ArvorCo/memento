@@ -5,6 +5,44 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.23] - 2026-12-27
+
+### Fixed
+
+- fixed a regression in `ldappasswd`, `keytool`, `jarsigner`, and `snmpwalk`/`snmp*` where a
+  stray quote in the outer command-span regex caused double-quoted credential arguments
+  (`-s "SECRET"`, `-storepass "SECRET"`, `-A "SECRET"`) to be skipped
+- eliminated first-call stale secret leaks on session upgrades with 60+ sessions (`sessions list`,
+  `sessions search`, and `preflight`) by re-parsing small JSONL/Markdown hits directly from disk
+  within an 80 ms budget while `is_redaction_outdated()` is active and withholding unverified
+  stale titles/summaries for any remaining hits until background refresh completes
+- supported quotes around only the password after `user:` or `user/` across CLI pair rules
+  (`secretsdump.py`, `wmiexec.py`, `impacket-*`, `http --auth`, `curl -u`, `etcdctl --user`,
+  `wfuzz --basic`, `sqlplus`, `smbclient -U`, `chpasswd`, `skopeo`, and `lftp`), plus direct
+  token arguments on `gh auth login --with-token` and quoted values in `"wifi: ..., senha \"...\""`
+- masked quoted secret values containing spaces across all named secret keys (`API_KEY_PROD="..."`,
+  `SECRET_KEY_2="..."`, `STRIPE_TOKEN="..."`, `JWT_SIGNING_KEY="..."`, `client_secret_v3: "..."`),
+  short truncated unclosed quotes at end-of-line (`DB_PASSWORD='ZxA…`), and multi-word unquoted
+  values inside `dbt --vars 'pw: ...'`
+
+### Security
+
+- expanded secret redaction to 13 additional formats (tested unquoted, single-quoted, and
+  double-quoted, with 3+ innocent controls, 4-separator repetition, and 0–240 char prefixes) and
+  bumped `REDACTION_RULE_VERSION` to `10`: `"troque a senha para ..."`, `"a senha voltou a ser ..."`,
+  `twine upload -p ...`, `skopeo copy --creds app:...`, `ansible-vault encrypt_string ...`,
+  `impacket-getTGT dom/app:...`, `GetNPUsers.py dom/app:...`, `lftp -u app,...`, `ncftp -p ...`,
+  `keepassxc-cli ... <<< ...`, `cryptsetup ... <<< ...`, `expect -c 'send "...\r"'`, and
+  `rsync --password-file=<(echo ...)` (plus Tcl `$env(VAR)` reference recognition)
+
+### Performance
+
+- added automatic Tantivy orphan-segment garbage collection (`gc_tantivy_index_dir`, reclaiming
+  both `.managed.json`-tracked and untracked orphaned segments safely under the exclusive writer
+  lock, including on no-op refreshes and startup) and tuned `LogMergePolicy`
+  (`min_num_segments = 6`, `del_docs_ratio_before_merge = 0.20`) across vault, code, passages, and
+  session indexes
+
 ## [0.4.22] - 2026-12-27
 
 ### Fixed
