@@ -5,6 +5,32 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.20] - 2026-12-27
+
+### Fixed
+
+- made quote-bearing CLI credential redaction (`curl -u`, `http --auth`, `smbclient -U`,
+  `restic --password-command`, `impacket-*`, and `sqlplus`) quote-aware across single and double
+  quotes so passwords containing spaces, `;`, or `&` inside quotes (e.g.,
+  `curl -u 'admin:abc;def' url`, `restic --password-command 'echo abc & def'`) are masked all
+  the way to the closing quote instead of stopping at the first shell separator
+- prevented false redaction on CLI flag documentation prose (such as
+  `ldapsearch -w reads the password` or `evil-winrm -p accepts the password`) by detecting
+  unquoted documentation verbs followed by prose articles/prepositions
+
+### Security
+
+- expanded secret redaction to 18 additional credential formats (with 3+ innocent phrase controls
+  and same-line repetition coverage per format) and bumped `REDACTION_RULE_VERSION` to `8`:
+  `evil-winrm -p`, `crackmapexec`/`cme`/`nxc`/`netexec -p`, `rdesktop -p`, `cqlsh -p`,
+  `smbmap -p`, `useradd`/`usermod -p`, `security add-generic-password -w` (plus
+  `add-internet-password`/`unlock-keychain`/`set-keychain-password`, leaving
+  `find-generic-password -w` intact), `ldappasswd -s`/`-a`, `mosquitto_passwd -b`,
+  `rabbitmqctl add_user`/`change_password`, `op signin ... <<<` (and `echo ... | op signin`),
+  `networksetup -setairportnetwork`, `sqlplus app/...@db`, `xfreerdp /p:...`,
+  colon/comma-bridged change clauses (`a senha mudou: agora é ...`,
+  `troquei a senha do banco, a nova é ...`), `service_role do supabase: ...`, and `chave anon: ...`
+
 ## [0.4.19] - 2026-12-26
 
 ### Fixed
