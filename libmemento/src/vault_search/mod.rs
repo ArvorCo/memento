@@ -949,8 +949,30 @@ impl VaultIndex {
         Ok(searcher.num_docs() as usize)
     }
 
+    fn refresh_stale_note_from_disk(root: &Path, note: &mut Note) -> Option<String> {
+        let disk_path = root.join(&note.path);
+        let meta = fs::metadata(&disk_path).ok()?;
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            return None;
+        }
+        let raw = fs::read(&disk_path).ok()?;
+        let text = String::from_utf8_lossy(&raw);
+        let parsed = notes::parse_owned(
+            note.path.clone(),
+            &redact_secrets(&text).0,
+            note.mtime,
+            String::new(),
+            meta.len(),
+        )
+        .ok()?;
+        note.title = parsed.title;
+        note.excerpt = parsed.excerpt;
+        Some(parsed.body)
+    }
+
     pub fn get(&self, path: &str) -> Result<Option<Note>> {
         let searcher = self.reader.searcher();
+        let outdated_root = Self::outdated_refresh_plan(&self.dir).map(|(r, _, _)| r);
         // Prefer exact path match first, then case-insensitive match sorted by path.
         let exact_q = TermQuery::new(
             Term::from_field_text(self.fields.path_exact, path),
@@ -958,7 +980,11 @@ impl VaultIndex {
         );
         let exact_hits = searcher.search(&exact_q, &TopDocs::with_limit(1).order_by_score())?;
         if let Some((_, addr)) = exact_hits.first() {
-            return Ok(Some(self.doc_to_note(&searcher, *addr, None, None)?));
+            let mut note = self.doc_to_note(&searcher, *addr, None, None)?;
+            if let Some(ref root) = outdated_root {
+                let _ = Self::refresh_stale_note_from_disk(root, &mut note);
+            }
+            return Ok(Some(note));
         }
         let ci_q = TermQuery::new(
             Term::from_field_text(self.fields.path_ci, &path.to_lowercase()),
@@ -970,7 +996,11 @@ impl VaultIndex {
             notes.push(self.doc_to_note(&searcher, addr, None, None)?);
         }
         notes.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(notes.into_iter().next())
+        let mut chosen = notes.into_iter().next();
+        if let (Some(ref root), Some(ref mut note)) = (&outdated_root, &mut chosen) {
+            let _ = Self::refresh_stale_note_from_disk(root, note);
+        }
+        Ok(chosen)
     }
 
     /// Retrieve an ordered snapshot of all matching notes. Pass a blank query for browsing.
@@ -1282,7 +1312,13 @@ impl VaultIndex {
         }
 
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-        Ok(ranked.into_iter().take(limit).map(|(_, n)| n).collect())
+        let mut out: Vec<Note> = ranked.into_iter().take(limit).map(|(_, n)| n).collect();
+        if let Some((root, _, _)) = Self::outdated_refresh_plan(&self.dir) {
+            for note in &mut out {
+                let _ = Self::refresh_stale_note_from_disk(&root, note);
+            }
+        }
+        Ok(out)
     }
 
     /// Populate highlighted title/body snippets directly from Tantivy's SnippetGenerator.
@@ -1291,13 +1327,17 @@ impl VaultIndex {
             return Ok(());
         }
         let searcher = self.reader.searcher();
-        let outdated = self.is_outdated();
+        let outdated_root = Self::outdated_refresh_plan(&self.dir).map(|(r, _, _)| r);
+        let outdated = outdated_root.is_some() || self.is_outdated();
         // Cache generators by query pointer since all notes on a page share one query.
         let mut cached_ptr: Option<*const dyn Query> = None;
         let mut title_gen: Option<SnippetGenerator> = None;
         let mut body_gen: Option<SnippetGenerator> = None;
 
         for note in page.iter_mut() {
+            let fresh_body = outdated_root
+                .as_ref()
+                .and_then(|root| Self::refresh_stale_note_from_disk(root, note));
             let (Some(addr), Some(query_arc)) = (note.doc_address, note.highlight_query.as_ref())
             else {
                 continue;
@@ -1320,11 +1360,15 @@ impl VaultIndex {
                 // Always redact full title BEFORE Tantivy slices fragments or injects \u{f}/\u{e}
                 // highlight markers, so stale pre-upgrade indexes can never leak secrets in
                 // `highlights.title` when a query matches inside a secret expression.
-                let raw_title = doc
-                    .get_first(self.fields.title)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let clean_title = redact_secrets(raw_title).0;
+                let clean_title = if fresh_body.is_some() {
+                    note.title.clone()
+                } else {
+                    let raw_title = doc
+                        .get_first(self.fields.title)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    redact_secrets(raw_title).0
+                };
                 let snip = tg.snippet(&clean_title);
                 if !snip.highlighted().is_empty() {
                     count += snip.highlighted().len();
@@ -1332,7 +1376,9 @@ impl VaultIndex {
                 }
             }
             if let Some(bg) = body_gen.as_ref() {
-                let snip = if outdated {
+                let snip = if let Some(ref disk_body) = fresh_body {
+                    bg.snippet(disk_body)
+                } else if outdated {
                     let raw_body = doc
                         .get_first(self.fields.body)
                         .and_then(|v| v.as_str())

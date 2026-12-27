@@ -4848,7 +4848,9 @@ fn read_masked_snippet(
     };
     let line_width_cap = MAX_SNIPPET_LINE_WIDTH;
 
-    let mut out = String::new();
+    // Redact the full untruncated snippet block BEFORE capping line widths or total chars so
+    // a long line (or multi-line table / XML block) never loses a closing quote before masking.
+    let mut raw_block = String::new();
     let mut prev_idx: Option<usize> = None;
     for idx in selected_lines {
         let raw_line = lines[idx];
@@ -4857,7 +4859,7 @@ fn read_masked_snippet(
         }
         if let Some(prev) = prev_idx {
             if idx > prev + 1 && !complete_fn {
-                out.push_str("  ...\n");
+                raw_block.push_str("  ...\n");
             }
         }
         let line_text = if raw_line.len() > min_indent && raw_line.is_char_boundary(min_indent) {
@@ -4865,23 +4867,38 @@ fn read_masked_snippet(
         } else {
             raw_line.trim_start()
         };
-        let trimmed_line = if line_text.chars().count() > line_width_cap {
-            let mut cut: String = line_text.chars().take(line_width_cap - 1).collect();
+        raw_block.push_str(&format!("{}: {}\n", idx + 1, line_text));
+        prev_idx = Some(idx);
+    }
+    let (redacted_block, _) = crate::ops_memory::redact_secrets(&raw_block);
+
+    let mut out = String::new();
+    for line in redacted_block.lines() {
+        let formatted = if line == "  ..." {
+            "  ...\n".to_owned()
+        } else if let Some((num, body)) = line.split_once(": ") {
+            let trimmed_line = if body.chars().count() > line_width_cap {
+                let mut cut: String = body.chars().take(line_width_cap - 1).collect();
+                cut.push('…');
+                cut
+            } else {
+                body.to_owned()
+            };
+            format!("{num}: {trimmed_line}\n")
+        } else if line.chars().count() > line_width_cap {
+            let mut cut: String = line.chars().take(line_width_cap - 1).collect();
             cut.push('…');
-            cut
+            format!("{cut}\n")
         } else {
-            line_text.to_owned()
+            format!("{line}\n")
         };
-        let formatted = format!("{}: {}\n", idx + 1, trimmed_line);
         if out.len() + formatted.len() > effective_max_chars && !out.is_empty() {
             out.push_str("  ...\n");
             break;
         }
         out.push_str(&formatted);
-        prev_idx = Some(idx);
     }
-    let (redacted, _) = crate::ops_memory::redact_secrets(&out);
-    Some(redacted.trim_end().to_owned())
+    Some(out.trim_end().to_owned())
 }
 
 fn normalize_path_str(raw: &str) -> String {
@@ -11580,6 +11597,68 @@ fn getpass() -> String { String::new() }
         let snip = ok.hits[0].snippet.as_deref().unwrap_or("");
         assert!(snip.contains("[REDACTED_SECRET]"), "snippet={snip:?}");
         assert!(!snip.contains("ZxCodeUpgrade99") && !snip.contains("ZxCtorUpgrade99"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0422_item1_code_search_and_preflight_redact_before_line_truncation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("store");
+        let repo_dir = tmp.path().join("longrepo");
+        fs::create_dir_all(repo_dir.join("src"))?;
+
+        let pad_100 = "comment_context ".repeat(7); // > 100 chars
+        let pad_200 = "extra_background_text ".repeat(10); // > 200 chars
+        let src = format!(
+            "/// {pad_200} curl -u 'admin:ZxDocCurlA & ZxDocCurlB ; ZxDocCurlC' https://api.local\n\
+             pub fn sync_remote_endpoint_with_credentials() {{\n\
+             \x20   // {pad_100} curl -u 'admin:ZxLongCurlA & ZxLongCurlB ; ZxLongCurlC' https://api.local\n\
+             \x20   // {pad_100} DB_PASSWORD='ZxLongDbA & ZxLongDbB ; ZxLongDbC'\n\
+             \x20   // {pad_200} http --auth \"app:ZxLongHttpA & ZxLongHttpB\" https://api.local\n\
+             \x20   let _status = 200;\n\
+             }}\n"
+        );
+        fs::write(repo_dir.join("src/remote.rs"), src)?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("longrepo"), &repo_dir)?;
+
+        let res = store.search_rich_with_mode(
+            "sync_remote_endpoint_with_credentials",
+            Some("longrepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            true,
+        )?;
+        assert!(!res.hits.is_empty(), "expected function hit");
+        let hit = &res.hits[0];
+        let snip = hit.snippet.as_deref().unwrap_or("");
+        let combined = format!("{}\n{}\n{}", hit.signature, hit.doc, snip);
+        for sec in [
+            "ZxDocCurlA",
+            "ZxDocCurlB",
+            "ZxDocCurlC",
+            "ZxLongCurlA",
+            "ZxLongCurlB",
+            "ZxLongCurlC",
+            "ZxLongDbA",
+            "ZxLongDbB",
+            "ZxLongDbC",
+            "ZxLongHttpA",
+            "ZxLongHttpB",
+        ] {
+            assert!(
+                !combined.contains(sec),
+                "Item 1 code snippet/doc truncated before redaction leaked {sec:?}:\n{combined}"
+            );
+        }
+        assert!(
+            snip.contains("[REDACTED_SECRET]"),
+            "expected redacted placeholder in snippet:\n{snip}"
+        );
         Ok(())
     }
 }

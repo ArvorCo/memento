@@ -5,6 +5,41 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.22] - 2026-12-27
+
+### Fixed
+
+- redacted code snippets, signatures, doc comments, and compact body digests in `code_memory`
+  BEFORE truncating lines with `…` or capping character counts so long lines (e.g. 100–240 chars
+  before a quoted credential) never lose their closing quote before redaction; also made quoted
+  credential rules mask through end-of-line when a quote is unclosed
+- upgraded `ldappasswd` redaction to a two-level quote-aware command span so multiple credential
+  flags (`-a`, `-s`, `-w`) on the same command line are all masked
+- added quote-position and escaping support across CLI secret rules: whole-option quotes
+  (`xfreerdp '/p:...'` and `xfreerdp "/p:..."`), backslash-escaped double quotes (`\"`) and
+  POSIX-escaped single quotes (`'\''`) inside `curl -u`, `http --auth`, and other quoted CLI
+  credentials, `@` inside `sqlplus` and Impacket passwords, and unquoted `printf %s` format
+  arguments in `--password-command`
+- eliminated 5 prose false positives (`mosquitto_passwd -b needs three values`,
+  `rabbitmqctl add_user creates the user`, `troquei a senha do banco, a nova é melhor`,
+  `htpasswd -b takes the password`, and `openssl enc -k means the key`) while preserving masking
+  of common-word passwords such as `ldapsearch -D cn=a -w primavera -b x`
+- refreshed matched stale vault notes directly from disk during the brief background upgrade
+  window (`outdated_refresh_plan`) so even prior-version escaped-quote artifacts never leak on
+  the very first `search` or `preflight` call
+
+### Security
+
+- expanded secret redaction to 18 additional formats (with 3+ innocent phrase controls, same-line
+  repetition across 4 separators, and 0–240 char prefix coverage) and bumped
+  `REDACTION_RULE_VERSION` to `9`: `SUPABASE_SERVICE_ROLE=...`, `mongodump` (and sibling MongoDB
+  tools) `-p`, `"a senha foi trocada, use ..."`, `psql -W`, `etcdctl --user app:...`,
+  `az sql server create ... -p`, `hydra`/`medusa`/`patator -p`, `ncrack --pass` (leaving `-P`
+  wordlist files intact), `wfuzz --basic`/`--ntlm`/`--digest app:...`, Impacket `.py` scripts
+  (`wmiexec.py`, `secretsdump.py`, etc.), `kinit`/`passwd`/`smbpasswd`/`vncpasswd ... <<< ...`,
+  `chpasswd <<< app:...`, `ipmitool -P`, `snmpwalk`/`snmp*` `-A` and `-X` (multi-flag same line),
+  and `dbt --vars 'pw: ...'`
+
 ## [0.4.21] - 2026-12-27
 
 ### Fixed

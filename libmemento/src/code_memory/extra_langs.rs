@@ -8,9 +8,10 @@ use super::parser::{CodeLang, ExtractedSymbol, NOISE_CALLEES};
 /// Produce a compact, searchable body digest (comments, string literals, SQL identifiers,
 /// field names, variable names, and expressions) capped to `max_chars`.
 pub fn compact_body_digest(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(max_chars.min(raw.len()));
+    let (redacted, _) = crate::ops_memory::redact_secrets(raw);
+    let mut out = String::with_capacity(max_chars.min(redacted.len()));
     let mut prev_space = true;
-    for ch in raw.chars() {
+    for ch in redacted.chars() {
         if out.chars().count() >= max_chars {
             break;
         }
@@ -393,7 +394,13 @@ impl<'a> LineIndex<'a> {
             break;
         }
         docs.reverse();
-        docs.join(" ").chars().take(320).collect()
+        let joined = docs.join("\n");
+        let clean = crate::ops_memory::redact_secrets(&joined)
+            .0
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        clean.chars().take(320).collect()
     }
 
     fn has_preceding_attribute(&self, start_idx: usize, needle: &str) -> bool {
@@ -429,11 +436,12 @@ impl<'a> LineIndex<'a> {
                 break;
             }
         }
-        let joined = parts
+        let raw_joined = parts
             .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
+        let joined = crate::ops_memory::redact_secrets(&raw_joined).0;
         if joined.chars().count() > 240 {
             let mut cut: String = joined.chars().take(239).collect();
             cut.push('…');

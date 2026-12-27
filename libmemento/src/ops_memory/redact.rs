@@ -10,7 +10,7 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 8;
+pub const REDACTION_RULE_VERSION: u32 = 9;
 
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -478,7 +478,7 @@ fn classify_secret_key(name: &str) -> Option<bool> {
             || (w.ends_with("pw")
                 && w.len() > 2
                 && PASS_CONTEXT.contains(&w.trim_end_matches("pw")))
-    }) || (words.len() == 1 && words[0] == "pass")
+    }) || (words.len() == 1 && matches!(words[0].as_str(), "pass" | "pw"))
         || (words.iter().any(|w| matches!(w.as_str(), "pass" | "pw"))
             && words.iter().any(|w| PASS_CONTEXT.contains(&w.as_str())))
         || (words.len() >= 2
@@ -561,6 +561,15 @@ fn classify_secret_key(name: &str) -> Option<bool> {
         return Some(pw_like);
     }
 
+    if words
+        .windows(2)
+        .any(|pair| pair[0] == "service" && pair[1] == "role")
+    {
+        // `SUPABASE_SERVICE_ROLE` is always a secret credential; generic `service_role`
+        // requires credential-like entropy so `service_role: viewer` stays untouched.
+        return Some(words.iter().any(|w| w == "supabase"));
+    }
+
     None
 }
 
@@ -571,7 +580,7 @@ fn is_bare_pin_key(name: &str) -> bool {
 
 fn is_bare_pass_key(name: &str) -> bool {
     let words = split_key_words(name);
-    words.len() == 1 && words[0] == "pass"
+    words.len() == 1 && matches!(words[0].as_str(), "pass" | "pw")
 }
 
 fn is_auth_value_key(name: &str) -> bool {
@@ -675,7 +684,7 @@ fn named_secret() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|anon|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|gate|door|lock|padlock|safe|desbloqueio)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
+            r#"(?im)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|anon|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|gate|door|lock|padlock|safe|desbloqueio)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|`[^`\n]{4,}(?:`|$)|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
         )
         .expect("valid named secret regex")
     })
@@ -1032,6 +1041,47 @@ fn is_non_secret_word(value: &str) -> bool {
         "provided",
         "passed",
         "sent",
+        "melhor",
+        "pior",
+        "maior",
+        "menor",
+        "better",
+        "worse",
+        "longer",
+        "shorter",
+        "stronger",
+        "weaker",
+        "safer",
+        "cleaner",
+        "simpler",
+        "harder",
+        "easier",
+        "mejor",
+        "peor",
+        "temporaria",
+        "temporario",
+        "temporary",
+        "provisoria",
+        "provisorio",
+        "definitiva",
+        "definitivo",
+        "permanente",
+        "permanent",
+        "aleatoria",
+        "aleatorio",
+        "random",
+        "unica",
+        "unico",
+        "unique",
+        "seguro",
+        "complexa",
+        "complexo",
+        "dificil",
+        "facil",
+        "pronta",
+        "pronto",
+        "salvo",
+        "gravado",
     ];
     let folded = fold_ascii_word(value.trim().trim_end_matches(['.', ',', ';', '!', '?']));
     WORDS.contains(&folded.as_str())
@@ -1291,6 +1341,7 @@ fn is_reference(value: &str) -> bool {
         "http://",
         "https://",
         "file:",
+        "arn:",
         "option<",
         "result<",
         "vec<",
@@ -1396,8 +1447,7 @@ fn redact_named_secrets(input: &str) -> Option<String> {
 
         let mut masked_here = false;
         if let Some(password) = classify {
-            let was_quoted =
-                raw_val.starts_with(['"', '\'', '`']) && raw_val.ends_with(['"', '\'', '`']);
+            let was_quoted_or_unclosed = raw_val.starts_with(['"', '\'', '`']);
             let was_string_quoted =
                 raw_val.starts_with(['"', '\'']) && raw_val.ends_with(['"', '\'']);
             let value = raw_val.trim_matches(['"', '\'', '`', '*']);
@@ -1417,10 +1467,11 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                 && is_type_annotation_in_context(key, value, trailing);
             let bare_pass = is_bare_pass_key(key);
 
-            let skip = ((!was_quoted || python_forward_ref_type)
+            let skip = ((!was_quoted_or_unclosed || python_forward_ref_type)
                 && sep_is_type_like
                 && is_type_annotation_in_context(key, value, trailing))
-                || (!was_quoted && looks_like_code_call_or_path(value, trailing, password))
+                || (!was_quoted_or_unclosed
+                    && looks_like_code_call_or_path(value, trailing, password))
                 || (bare_pass
                     && (is_non_secret_pass_value(value)
                         || preceded_by_non_secret_pass_modifier(input, whole.start)))
@@ -1439,12 +1490,23 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                     && !is_reference(value)
                     && !is_non_secret_word(value)
                     && !is_type_annotation(value);
+                let quoted_pw_assign = password
+                    && was_quoted_or_unclosed
+                    && value.len() >= 4
+                    && !is_reference(value)
+                    && !is_non_secret_word(value)
+                    && !is_passphrase_ui_instruction(value)
+                    && (sep.contains('=') || looks_like_secret_token(value) || value.contains(';'));
                 let should_mask = if bare_pin {
                     numeric_pin || is_credential(value, false)
                 } else if bare_pass || is_arrow {
                     numeric_pin || ssh_key_material || backtick_pw || looks_like_secret_token(value)
                 } else {
-                    is_credential(value, password) || backtick_pw || numeric_pin || ssh_key_material
+                    is_credential(value, password)
+                        || quoted_pw_assign
+                        || backtick_pw
+                        || numeric_pin
+                        || ssh_key_material
                 };
                 if should_mask {
                     step1.push_str(&input[pos..whole.start]);
@@ -1481,7 +1543,7 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     static TYPED_ASSIGN: OnceLock<Regex> = OnceLock::new();
     let typed_assign = TYPED_ASSIGN.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>(?:[fFbBrRuU]{1,2})?"(?:[^"\\\n]|\\.){4,}"|(?:[fFbBrRuU]{1,2})?'(?:[^'\\\n]|\\.){4,}'|`[^`\n]{4,}`)"#,
+            r#"(?m)(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>(?:[fFbBrRuU]{1,2})?"(?:[^"\\\n]|\\.){4,}(?:"|$)|(?:[fFbBrRuU]{1,2})?'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|`[^`\n]{4,}(?:`|$))"#,
         )
         .expect("valid typed assign secret regex")
     });
@@ -1882,7 +1944,7 @@ fn redact_told_passwords(input: &str) -> Option<String> {
     static PHRASE_SEP: OnceLock<Regex> = OnceLock::new();
     let phrase_sep = PHRASE_SEP.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:wifi|cofre|banco|ssh|gpg|pgp)|(?:ssh|gpg|pgp)[ \t_-]?key)|(?P<barepass>pass)|(?P<pin>pin(?:[ \t]+(?:(?:de|do|da|dos|das|del|of|for)[ \t]+)?(?:cofre|acesso|acceso|banco|vault|safe|cart[aã]o|card|conta|app|seguran[cç]a|mestre|master|desbloqueio|unlock|sim|puk))?)|(?P<code>c[oó]digo[ \t]+(?:(?:de|do|da|del)[ \t]+)?(?:acesso|acceso|secreto|seguran[cç]a|seguridad|recupera[cç][aã]o|cofre|2fa|mfa|otp|totp|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|desbloqueio)|(?:access|secret|security|recovery|backup|2fa|mfa|otp|totp|alarm|door|gate|lock|padlock|safe|unlock)[ \t_-]?code)|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:api|anon|service[ \t_-]?role|secreta|privada|acesso|acceso|segredo|mestra|maestra|master)|(?:api|access|secret|private|anon|signing|encryption|master|webhook|deploy|storage|shared|client|admin)[ \t_-]?key|service[ \t_-]?role(?:[ \t_-]?key)?|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[,:;][ \t]+(?:agora[ \t]+(?:é|eh|ficou|virou|ser[aá])|(?:(?:a|o)[ \t]+)?nov[ao](?:[ \t]+(?:senha|chave|pin|c[oó]digo|token))?[ \t]+(?:é|eh|ficou|virou|ser[aá])|(?:(?:la|el)[ \t]+)?nuev[ao](?:[ \t]+(?:clave|contrase[nñ]a))?[ \t]+es|(?:the[ \t]+)?new(?:[ \t]+(?:one|password|key|token|pin|code))?[ \t]+is|ahora[ \t]+es|now[ \t]+(?:it[ \t]+)?is|it[ \t]+is[ \t]+now|ficou|virou|became)[ \t]+|[ \t]+(?:(?:(?:foi|fue)[ \t]+)?(?:trocad[ao]|alterad[ao]|mudad[ao]|atualizad[ao]|definid[ao]|redefinid[ao]|configurad[ao]|cambiad[ao])[ \t]+(?:para|por|pra|a)|(?:(?:was|got|has[ \t]+been)[ \t]+)?(?:changed|updated|reset|set|switched|rotated)[ \t]+to|(?:was[ \t]+)?replaced[ \t]+with|should[ \t]+be|must[ \t]+be|will[ \t]+be|needs[ \t]+to[ \t]+be|has[ \t]+to[ \t]+be|(?:is|was)[ \t]+set[ \t]+to|is[ \t]+still|remains|stays|deve[ \t]+ser|vai[ \t]+ser|precisa[ \t]+ser|tem[ \t]+que[ \t]+ser|passa[ \t]+a[ \t]+ser|passou[ \t]+a[ \t]+ser|continua[ \t]+sendo|continua|segue[ \t]+sendo|permanece|debe[ \t]+ser|va[ \t]+a[ \t]+ser|sigue[ \t]+siendo|agora[ \t]+(?:é|eh)|ahora[ \t]+es|now[ \t]+(?:it[ \t]+)?is|is[ \t]+now|ficou|virou|ser[aá]|became|é|eh|is|es|era|was)[ \t]+|[ \t]*(?:->|→|=>|[:=])[ \t]*|,[ \t]+))(?P<raw>`[^`\n]{4,}`|"(?:[^"\\\n]|\\.){4,}"|'(?:[^'\\\n]|\\.){4,}'|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[0-9]{4,12}\b|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
+            r#"(?im)(?P<prefix>\b(?:(?P<pw>password|passphrase|senha|contrase[nñ]a|credencial|credential|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:wifi|cofre|banco|ssh|gpg|pgp)|(?:ssh|gpg|pgp)[ \t_-]?key)|(?P<barepass>pass)|(?P<pin>pin(?:[ \t]+(?:(?:de|do|da|dos|das|del|of|for)[ \t]+)?(?:cofre|acesso|acceso|banco|vault|safe|cart[aã]o|card|conta|app|seguran[cç]a|mestre|master|desbloqueio|unlock|sim|puk))?)|(?P<code>c[oó]digo[ \t]+(?:(?:de|do|da|del)[ \t]+)?(?:acesso|acceso|secreto|seguran[cç]a|seguridad|recupera[cç][aã]o|cofre|2fa|mfa|otp|totp|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|desbloqueio)|(?:access|secret|security|recovery|backup|2fa|mfa|otp|totp|alarm|door|gate|lock|padlock|safe|unlock)[ \t_-]?code)|(?:chave|clave)[ \t]+(?:(?:de[ \t]+la|del|de|do|da)[ \t]+)?(?:api|anon|service[ \t_-]?role|secreta|privada|acesso|acceso|segredo|mestra|maestra|master)|(?:api|access|secret|private|anon|signing|encryption|master|webhook|deploy|storage|shared|client|admin)[ \t_-]?key|service[ \t_-]?role(?:[ \t_-]?key)?|token)(?:[ \t]+[A-Za-zÀ-ÿ0-9_-]{1,20}){0,5}?(?:[,:;][ \t]+(?:agora[ \t]+(?:é|eh|ficou|virou|ser[aá])|(?:(?:a|o)[ \t]+)?nov[ao](?:[ \t]+(?:senha|chave|pin|c[oó]digo|token))?[ \t]+(?:é|eh|ficou|virou|ser[aá])|(?:(?:la|el)[ \t]+)?nuev[ao](?:[ \t]+(?:clave|contrase[nñ]a))?[ \t]+es|(?:the[ \t]+)?new(?:[ \t]+(?:one|password|key|token|pin|code))?[ \t]+is|ahora[ \t]+es|now[ \t]+(?:it[ \t]+)?is|it[ \t]+is[ \t]+now|ficou|virou|became|entre[ \t]+com|use|usar|utilize|tente|digite|informe|coloque|usa|try|enter|type|provide)[ \t]+|[ \t]+(?:(?:(?:foi|fue)[ \t]+)?(?:trocad[ao]|alterad[ao]|mudad[ao]|atualizad[ao]|definid[ao]|redefinid[ao]|configurad[ao]|cambiad[ao])[ \t]+(?:para|por|pra|a)|(?:(?:was|got|has[ \t]+been)[ \t]+)?(?:changed|updated|reset|set|switched|rotated)[ \t]+to|(?:was[ \t]+)?replaced[ \t]+with|should[ \t]+be|must[ \t]+be|will[ \t]+be|needs[ \t]+to[ \t]+be|has[ \t]+to[ \t]+be|(?:is|was)[ \t]+set[ \t]+to|is[ \t]+still|remains|stays|deve[ \t]+ser|vai[ \t]+ser|precisa[ \t]+ser|tem[ \t]+que[ \t]+ser|passa[ \t]+a[ \t]+ser|passou[ \t]+a[ \t]+ser|continua[ \t]+sendo|continua|segue[ \t]+sendo|permanece|debe[ \t]+ser|va[ \t]+a[ \t]+ser|sigue[ \t]+siendo|agora[ \t]+(?:é|eh)|ahora[ \t]+es|now[ \t]+(?:it[ \t]+)?is|is[ \t]+now|ficou|virou|ser[aá]|became|é|eh|is|es|era|was)[ \t]+|[ \t]*(?:->|→|=>|[:=])[ \t]*|,[ \t]+))(?P<raw>`[^`\n]{4,}(?:`|$)|"(?:[^"\\\n]|\\.){4,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[0-9]{4,12}\b|[*]{0,2}[^\s'"`,;}{)(\]\[|]{6,})"#,
         )
         .expect("valid told secret regex")
     });
@@ -1928,7 +1990,7 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         let prefix = &found["prefix"];
         let raw = &found["raw"];
         let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['"', '\'', '`']) && raw.ends_with(['"', '\'', '`']);
+        let was_quoted = raw.starts_with(['"', '\'', '`']);
         let value = raw
             .trim_matches(['"', '\'', '`', '*'])
             .trim_end_matches(['.', ',', ';']);
@@ -1967,6 +2029,39 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         }
         if !was_quoted && looks_like_code_call_or_path(value, trailing, is_pw) {
             return found[0].to_owned();
+        }
+        if !was_quoted {
+            let folded_val = fold_ascii_word(value);
+            if matches!(
+                folded_val.as_str(),
+                "apenas"
+                    | "somente"
+                    | "sempre"
+                    | "nunca"
+                    | "outro"
+                    | "outra"
+                    | "outros"
+                    | "outras"
+                    | "algum"
+                    | "alguma"
+                    | "qualquer"
+                    | "novamente"
+                    | "always"
+                    | "never"
+                    | "only"
+                    | "another"
+                    | "other"
+                    | "instead"
+                    | "before"
+                    | "after"
+                    | "solo"
+                    | "solamente"
+                    | "siempre"
+                    | "otro"
+                    | "otra"
+            ) {
+                return found[0].to_owned();
+            }
         }
         if (is_bare_pass || is_arrow || is_comma)
             && !was_backticked
@@ -2272,6 +2367,34 @@ fn is_cli_flag_doc_prose(val: &str, was_quoted: bool, trailing: &str) -> bool {
             | "gets"
             | "fetch"
             | "fetches"
+            | "mean"
+            | "means"
+            | "indicate"
+            | "indicates"
+            | "denote"
+            | "denotes"
+            | "need"
+            | "needs"
+            | "create"
+            | "creates"
+            | "add"
+            | "adds"
+            | "change"
+            | "changes"
+            | "update"
+            | "updates"
+            | "hash"
+            | "hashes"
+            | "generate"
+            | "generates"
+            | "force"
+            | "forces"
+            | "test"
+            | "tests"
+            | "try"
+            | "tries"
+            | "run"
+            | "runs"
             | "le"
             | "ler"
             | "definir"
@@ -2292,11 +2415,23 @@ fn is_cli_flag_doc_prose(val: &str, was_quoted: bool, trailing: &str) -> bool {
             | "solicita"
             | "exige"
             | "codifica"
+            | "significa"
+            | "representa"
+            | "indica"
+            | "precisa"
+            | "cria"
+            | "adiciona"
+            | "altera"
+            | "atualiza"
+            | "gera"
+            | "forca"
             | "lee"
             | "leer"
             | "recibe"
             | "acepta"
             | "pide"
+            | "necesita"
+            | "crea"
     );
     if !is_doc_verb {
         return false;
@@ -2328,6 +2463,30 @@ fn is_cli_flag_doc_prose(val: &str, was_quoted: bool, trailing: &str) -> bool {
             | "with"
             | "via"
             | "as"
+            | "one"
+            | "two"
+            | "three"
+            | "four"
+            | "five"
+            | "all"
+            | "any"
+            | "some"
+            | "each"
+            | "multiple"
+            | "new"
+            | "old"
+            | "existing"
+            | "target"
+            | "user"
+            | "users"
+            | "value"
+            | "values"
+            | "arg"
+            | "args"
+            | "argument"
+            | "arguments"
+            | "param"
+            | "params"
             | "password"
             | "passphrase"
             | "secret"
@@ -2339,6 +2498,10 @@ fn is_cli_flag_doc_prose(val: &str, was_quoted: bool, trailing: &str) -> bool {
             | "os"
             | "um"
             | "uma"
+            | "dois"
+            | "duas"
+            | "tres"
+            | "quatro"
             | "de"
             | "do"
             | "da"
@@ -2346,12 +2509,18 @@ fn is_cli_flag_doc_prose(val: &str, was_quoted: bool, trailing: &str) -> bool {
             | "com"
             | "senha"
             | "chave"
+            | "usuario"
+            | "usuarios"
+            | "valor"
+            | "valores"
             | "el"
             | "la"
             | "los"
             | "las"
             | "un"
             | "una"
+            | "dos"
+            | "cuatro"
             | "con"
             | "clave"
             | "contrasena"
@@ -2419,70 +2588,77 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
     let mysql_p = MYSQL_P.get_or_init(|| {
         // In mysql/mariadb/mysqldump, `-pSECRET` has NO space between `-p` and the password.
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:mysql|mariadb|mysqldump)\b[^\n|;&]{0,120}?\s-p)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:mysql|mariadb|mysqldump)\b[^\n|;&]{0,160}?\s-p)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid mysql -p regex")
     });
     static SSHPASS_P: OnceLock<Regex> = OnceLock::new();
     let sshpass_p = SSHPASS_P.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:sshpass|mongo|mongosh)\b[^\n|;&]{0,80}?\s-p(?:=|\s*))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:sshpass|mongo|mongosh|mongodump|mongorestore|mongoexport|mongoimport|mongostat|mongotop|mongofiles)\b[^\n|;&]{0,180}?\s-p(?:=|\s*))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid sshpass/mongo -p regex")
     });
     static DOCKER_LOGIN_P: OnceLock<Regex> = OnceLock::new();
     let docker_login_p = DOCKER_LOGIN_P.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:docker|podman|nerdctl|skopeo|crane|helm|az|cf|oc|oras|twine|gem|cargo|jfrog|ibmcloud)\b[^\n|;&]{0,120}?\blogin\b[^\n|;&]{0,120}?\s(?:-p|--password)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:docker|podman|nerdctl|skopeo|crane|helm|az|cf|oc|oras|twine|gem|cargo|jfrog|ibmcloud)\b[^\n|;&]{0,120}?\blogin\b[^\n|;&]{0,120}?\s(?:-p|--password)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid cli login -p regex")
+    });
+    static AZ_CLI_P: OnceLock<Regex> = OnceLock::new();
+    let az_cli_p = AZ_CLI_P.get_or_init(|| {
+        Regex::new(
+            r#"(?im)(?P<prefix>\baz\s+(?:sql|vm|postgres|mysql|mariadb|acr|ad|aks|container|servicebus|hdinsight)\b[^\n|;&]{0,120}?\b(?:create|update|reset|set)\b[^\n|;&]{0,160}?\s(?:-p|--admin-password|--password)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid az cli -p regex")
     });
     static UNZIP_P: OnceLock<Regex> = OnceLock::new();
     let unzip_p = UNZIP_P.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\b(?:unzip|zip)\b)[^\n|;&]{0,120}?\s-P(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\b(?:unzip|zip)\b)[^\n|;&]{0,120}?\s-P(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid unzip -P regex")
     });
     static SEVENZ_P: OnceLock<Regex> = OnceLock::new();
     let sevenz_p = SEVENZ_P.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:7zz?|7za|unrar|rar)\b[^\n|;&]{0,120}?\s-p)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:7zz?|7za|unrar|rar)\b[^\n|;&]{0,120}?\s-p)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid 7z -p regex")
     });
     static SSH_KEYGEN_N: OnceLock<Regex> = OnceLock::new();
     let ssh_keygen_n = SSH_KEYGEN_N.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bssh-keygen\b[^\n|;&]{0,160}?\s-[NP](?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bssh-keygen\b[^\n|;&]{0,160}?\s-[NP](?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid ssh-keygen -N regex")
     });
     static SMB_U: OnceLock<Regex> = OnceLock::new();
     let smb_u = SMB_U.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:smbclient|mount\.cifs|rpcclient)\b[^\n|;&]{0,140}?\s(?:-U|--user)(?:=|\s+))(?:(?P<q1>'[^%'\n]+%)(?P<v1>[^'\n]{3,})(?P<c1>')|(?P<q2>"[^%"\n]+%)(?P<v2>[^"\n]{3,})(?P<c2>")|(?P<q3>[^%\s'"`]+%)(?P<v3>[^\s'"`;|&]{3,}))"#,
+            r#"(?im)(?P<prefix>\b(?:smbclient|mount\.cifs|rpcclient)\b[^\n|;&]{0,140}?\s(?:-U|--user)(?:=|\s+))(?:(?P<q1>'[^%'\n]+%)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^%"\n]+%)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^%\s'"`]+%)(?P<v3>[^\s'"`;|&]{3,}))"#,
         )
         .expect("valid smbclient -U regex")
     });
     static VAULT_LOGIN: OnceLock<Regex> = OnceLock::new();
     let vault_login = VAULT_LOGIN.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bvault\s+login\b(?:[ \t]+-[A-Za-z0-9-]+(?:=\S+|[ \t]+[^-\s]\S*)?)*[ \t]+)(?P<val>'[^'\n]{4,}'|"[^"\n]{4,}"|[^\s'"`;|&=-]{6,})"#,
+            r#"(?im)(?P<prefix>\bvault\s+login\b(?:[ \t]+-[A-Za-z0-9-]+(?:=\S+|[ \t]+[^-\s]\S*)?)*[ \t]+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|"(?:[^"\\\n]|\\.){4,}(?:"|$)|[^\s'"`;|&=-]{6,})"#,
         )
         .expect("valid vault login regex")
     });
     static NETRC_PASS: OnceLock<Regex> = OnceLock::new();
     let netrc_pass = NETRC_PASS.get_or_init(|| {
         Regex::new(
-            r#"(?is)(?P<prefix>\bmachine[ \t]+(?P<host>\S+)(?:[ \t\r\n]+(?:login|account)[ \t]+\S+){1,2}[ \t\r\n]+password[ \t]+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?ism)(?P<prefix>\bmachine[ \t]+(?P<host>\S+)(?:[ \t\r\n]+(?:login|account)[ \t]+\S+){1,2}[ \t\r\n]+password[ \t]+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid netrc password regex")
     });
     static SQL_IDENTIFIED: OnceLock<Regex> = OnceLock::new();
     let sql_identified = SQL_IDENTIFIED.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:(?:CREATE|ALTER)\s+(?:USER|ROLE|LOGIN)|GRANT\b[^\n;]{0,120}?)\b[^\n;]{0,120}?\b(?:IDENTIFIED\s+(?:WITH\s+\S+\s+)?BY|(?:WITH\s+)?(?:ENCRYPTED\s+|UNENCRYPTED\s+)?PASSWORD)\s+)(?P<val>'(?:[^'\n]|'')+'|"(?:[^"\n]|"")+")"#,
+            r#"(?im)(?P<prefix>\b(?:(?:CREATE|ALTER)\s+(?:USER|ROLE|LOGIN)|GRANT\b[^\n;]{0,120}?)\b[^\n;]{0,120}?\b(?:IDENTIFIED\s+(?:WITH\s+\S+\s+)?BY|(?:WITH\s+)?(?:ENCRYPTED\s+|UNENCRYPTED\s+)?PASSWORD)\s+)(?P<val>'(?:[^'\n]|'')+(?:'|$)|"(?:[^"\n]|"")+(?:"|$))"#,
         )
         .expect("valid sql identified by regex")
     });
@@ -2494,210 +2670,282 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
     static CURL_U: OnceLock<Regex> = OnceLock::new();
     let curl_u = CURL_U.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bcurl\b[^\n|;&]{0,160}?\s(?:-u|--user)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>[^'\n]{3,})(?P<c1>')|(?P<q2>"[^:"\n]+:)(?P<v2>[^"\n]{3,})(?P<c2>")|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
+            r#"(?im)(?P<prefix>\bcurl\b[^\n|;&]{0,160}?\s(?:-u|--user)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^:"\n]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
         )
         .expect("valid curl -u regex")
     });
     static HTTP_AUTH: OnceLock<Regex> = OnceLock::new();
     let http_auth = HTTP_AUTH.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:https?|xh|curlie)\b[^\n|;&]{0,160}?\s(?:-a|--auth)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>[^'\n]{3,})(?P<c1>')|(?P<q2>"[^:"\n]+:)(?P<v2>[^"\n]{3,})(?P<c2>")|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
+            r#"(?im)(?P<prefix>\b(?:https?|xh|curlie)\b[^\n|;&]{0,160}?\s(?:-a|--auth)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^:"\n]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
         )
         .expect("valid http --auth regex")
+    });
+    static ETCDCTL_USER: OnceLock<Regex> = OnceLock::new();
+    let etcdctl_user = ETCDCTL_USER.get_or_init(|| {
+        Regex::new(
+            r#"(?im)(?P<prefix>\betcdctl\b[^\n|;&]{0,180}?\s(?:-u|--user)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^:"\n]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
+        )
+        .expect("valid etcdctl --user regex")
+    });
+    static WFUZZ_AUTH: OnceLock<Regex> = OnceLock::new();
+    let wfuzz_auth = WFUZZ_AUTH.get_or_init(|| {
+        Regex::new(
+            r#"(?im)(?P<prefix>\bwfuzz\b[^\n|;&]{0,200}?\s--(?:basic|ntlm|digest)(?:=|\s+))(?:(?P<q1>'[^:'\n]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^:"\n]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
+        )
+        .expect("valid wfuzz auth regex")
+    });
+    static CHPASSWD_HERESTRING: OnceLock<Regex> = OnceLock::new();
+    let chpasswd_herestring = CHPASSWD_HERESTRING.get_or_init(|| {
+        Regex::new(
+            r#"(?im)(?P<prefix>\bchpasswd\b[^\n<|;&]{0,120}?<<<\s*)(?:(?P<q1>'[^:'\n]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"[^:"\n]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>[^:\s'"`]+:)(?P<v3>[^\s'"`;|&]{3,}))"#,
+        )
+        .expect("valid chpasswd herestring regex")
     });
     static REDIS_A: OnceLock<Regex> = OnceLock::new();
     let redis_a = REDIS_A.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bredis-cli\b[^\n|;&]{0,120}?\s(?:-a|--pass)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bredis-cli\b[^\n|;&]{0,120}?\s(?:-a|--pass)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid redis-cli -a regex")
     });
     static OPENSSL_K: OnceLock<Regex> = OnceLock::new();
     let openssl_k = OPENSSL_K.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bopenssl\b[^\n|;&]{0,160}?\s(?:-k(?:=|\s+)|-(?:pass|passin|passout)(?:=|\s+)pass:))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bopenssl\b[^\n|;&]{0,160}?\s(?:-k(?:=|\s+)|-(?:pass|passin|passout)(?:=|\s+)pass:))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid openssl -k regex")
     });
     static KEYTOOL_CMD: OnceLock<Regex> = OnceLock::new();
     let keytool_cmd = KEYTOOL_CMD.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:keytool|jarsigner)\b[^\n|;&]{0,300}")
-            .expect("valid keytool cmd regex")
+        Regex::new(
+            r#"(?im)\b(?:keytool|jarsigner)\b(?:[^'"\n|;&·]|'(?:[^'\n]|'\\''|'"'"')*(?:'|$)|"(?:[^"\\\n]|\\.)*(?:"|$)"){0,320}"#,
+        )
+        .expect("valid keytool cmd regex")
     });
     static KEYTOOL_FLAG: OnceLock<Regex> = OnceLock::new();
     let keytool_flag = KEYTOOL_FLAG.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\s-(?:storepass|keypass|srcstorepass|srckeypass|deststorepass|destkeypass|new)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\s-(?:storepass|keypass|srcstorepass|srckeypass|deststorepass|destkeypass|new)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid keytool flag regex")
     });
     static SQLCMD_P: OnceLock<Regex> = OnceLock::new();
     let sqlcmd_p = SQLCMD_P.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\b(?:sqlcmd|bcp|osql|tsql)\b)[^\n|;&]{0,200}?\s-P(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\b(?:sqlcmd|bcp|osql|tsql)\b)[^\n|;&]{0,200}?\s-P(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid sqlcmd -P regex")
     });
     static MOSQUITTO_P: OnceLock<Regex> = OnceLock::new();
     let mosquitto_p = MOSQUITTO_P.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\bmosquitto_(?:pub|sub|rr)\b)[^\n|;&]{0,200}?\s(?:-P|--pw)(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\b(?:mosquitto_(?:pub|sub|rr)|ipmitool)\b)[^\n|;&]{0,200}?\s(?:-P|--pw)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
-        .expect("valid mosquitto -P regex")
+        .expect("valid mosquitto/ipmitool -P regex")
+    });
+    static PSQL_W: OnceLock<Regex> = OnceLock::new();
+    let psql_w = PSQL_W.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(?P<prefix>(?i:\bpsql\b)[^\n|;&]{0,200}?\s-W(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^-\s'"`;|&][^\s'"`;|&]{2,})"#,
+        )
+        .expect("valid psql -W regex")
     });
     static LDAP_W: OnceLock<Regex> = OnceLock::new();
     let ldap_w = LDAP_W.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\bldap(?:search|modify|add|delete|whoami|passwd|compare|modrdn)\b)[^\n|;&]{0,200}?\s-w(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\bldap(?:search|modify|add|delete|whoami|compare|modrdn)\b)[^\n|;&]{0,200}?\s-w(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid ldap -w regex")
     });
-    static LDAPPASSWD_S: OnceLock<Regex> = OnceLock::new();
-    let ldappasswd_s = LDAPPASSWD_S.get_or_init(|| {
+    static LDAPPASSWD_CMD: OnceLock<Regex> = OnceLock::new();
+    let ldappasswd_cmd = LDAPPASSWD_CMD.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\bldappasswd\b)[^\n|;&]{0,200}?\s-[sa](?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)\bldappasswd\b(?:[^'"\n|;&·]|'(?:[^'\n]|'\\''|'"'"')*(?:'|$)|"(?:[^"\\\n]|\\.)*(?:"|$)"){0,320}"#,
         )
-        .expect("valid ldappasswd -s regex")
+        .expect("valid ldappasswd cmd regex")
+    });
+    static LDAPPASSWD_FLAG: OnceLock<Regex> = OnceLock::new();
+    let ldappasswd_flag = LDAPPASSWD_FLAG.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(?P<prefix>\s-[saw](?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid ldappasswd flag regex")
+    });
+    static SNMP_CMD: OnceLock<Regex> = OnceLock::new();
+    let snmp_cmd = SNMP_CMD.get_or_init(|| {
+        Regex::new(
+            r#"(?im)\bsnmp(?:walk|get|set|bulkwalk|bulkget|trap|table|status|next|df|netstat)\b(?:[^'"\n|;&·]|'(?:[^'\n]|'\\''|'"'"')*(?:'|$)|"(?:[^"\\\n]|\\.)*(?:"|$)"){0,320}"#,
+        )
+        .expect("valid snmp cmd regex")
+    });
+    static SNMP_FLAG: OnceLock<Regex> = OnceLock::new();
+    let snmp_flag = SNMP_FLAG.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(?P<prefix>\s-[AX](?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid snmp flag regex")
     });
     static CLI_LOWER_P: OnceLock<Regex> = OnceLock::new();
     let cli_lower_p = CLI_LOWER_P.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\b(?:evil-winrm|crackmapexec|cme|nxc|netexec|rdesktop|cqlsh|smbmap|useradd|usermod)\b)[^\n|;&]{0,160}?\s-p(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\b(?:evil-winrm|crackmapexec|cme|nxc|netexec|rdesktop|cqlsh|smbmap|useradd|usermod|hydra|medusa|patator)\b)[^\n|;&]{0,160}?\s-p(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid cli lower -p regex")
+    });
+    static NCRACK_PASS: OnceLock<Regex> = OnceLock::new();
+    let ncrack_pass = NCRACK_PASS.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(?P<prefix>(?i:\bncrack\b)[^\n|;&]{0,180}?\s(?:-p|(?i:--pass))(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
+        )
+        .expect("valid ncrack --pass regex")
     });
     static SECURITY_KEYCHAIN: OnceLock<Regex> = OnceLock::new();
     let security_keychain = SECURITY_KEYCHAIN.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\bsecurity\s+(?:add-(?:generic|internet)-password|unlock-keychain|set-keychain-password)\b)[^\n|;&]{0,200}?\s-[wp](?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\bsecurity\s+(?:add-(?:generic|internet)-password|unlock-keychain|set-keychain-password)\b)[^\n|;&]{0,200}?\s-[wp](?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid macos security keychain regex")
     });
     static RABBITMQCTL_PASS: OnceLock<Regex> = OnceLock::new();
     let rabbitmqctl_pass = RABBITMQCTL_PASS.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\brabbitmqctl\b(?:[ \t]+(?:-[a-z]|--[a-z-]+)(?:=\S+|[ \t]+[^-\s]\S*)?){0,4}[ \t]+(?:add_user|change_password)[ \t]+[^\s'"`;|&-][^\s'"`;|&]*[ \t]+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\brabbitmqctl\b(?:[ \t]+(?:-[a-z]|--[a-z-]+)(?:=\S+|[ \t]+[^-\s]\S*)?){0,4}[ \t]+(?:add_user|change_password)[ \t]+(?P<user>[^\s'"`;|&-][^\s'"`;|&]*)[ \t]+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid rabbitmqctl password regex")
     });
     static NETWORKSETUP_WIFI: OnceLock<Regex> = OnceLock::new();
     let networksetup_wifi = NETWORKSETUP_WIFI.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bnetworksetup[ \t]+-setairportnetwork[ \t]+[^\s'"`;|&]+[ \t]+(?:"[^"\n]+"|'[^'\n]+'|[^\s'"`;|&]+)[ \t]+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bnetworksetup[ \t]+-setairportnetwork[ \t]+[^\s'"`;|&]+[ \t]+(?:"[^"\n]+"|'[^'\n]+'|[^\s'"`;|&]+)[ \t]+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid networksetup wifi regex")
     });
     static FREERDP_P: OnceLock<Regex> = OnceLock::new();
     let freerdp_p = FREERDP_P.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:x|wl|sdl-|w)?freerdp3?\b[^\n|;&]{0,200}?\s/p:)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:x|wl|sdl-|w)?freerdp3?\b[^\n|;&]{0,200}?\s)(?:(?P<q1>'/p:|/p:')(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"/p:|/p:")(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>/p:)(?P<v3>[^\s'"`;|&]{3,}))"#,
         )
         .expect("valid freerdp /p regex")
     });
     static GPG_PASSPHRASE: OnceLock<Regex> = OnceLock::new();
     let gpg_passphrase = GPG_PASSPHRASE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bgpg2?\b[^\n|;&]{0,200}?\s--passphrase(?:=|\s+))(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bgpg2?\b[^\n|;&]{0,200}?\s--passphrase(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid gpg --passphrase regex")
     });
     static PASSWORD_CMD_ECHO: OnceLock<Regex> = OnceLock::new();
     let password_cmd_echo = PASSWORD_CMD_ECHO.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>--(?:password|passphrase|secret)[_-](?:command|cmd)(?:=|\s+))(?:(?P<q1>'(?:echo(?:\s+-[neE]+)*|printf\s+"[^"\n]*")\s+)(?P<v1>[^'\n]{3,})(?P<c1>')|(?P<q2>"(?:echo(?:\s+-[neE]+)*|printf\s+'[^'\n]*")\s+)(?P<v2>[^"\n]{3,})(?P<c2>")|(?P<q3>(?:echo(?:\s+-[neE]+)*|printf\s+(?:'[^'\n]*'|"[^"\n]*"))\s+)(?P<v3>[^\s'"`;|&]{3,}))"#,
+            r#"(?im)(?P<prefix>--(?:password|passphrase|secret)[_-](?:command|cmd)(?:=|\s+))(?:(?P<q1>'(?:echo(?:\s+-[neE]+)*|printf\s+(?:"[^"\n]*"|[^\s'"`]+))\s+)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>'|$)|(?P<q2>"(?:echo(?:\s+-[neE]+)*|printf\s+(?:'[^'\n]*'|[^\s'"`]+))\s+)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>"|$)|(?P<q3>(?:echo(?:\s+-[neE]+)*|printf\s+(?:'[^'\n]*'|"[^"\n]*"|[^\s'"`]+))\s+)(?P<v3>[^\s'"`;|&]{3,}))"#,
         )
         .expect("valid password-command echo regex")
     });
     static IMPACKET_CRED: OnceLock<Regex> = OnceLock::new();
     let impacket_cred = IMPACKET_CRED.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bimpacket-[A-Za-z0-9_-]+\b[^\n|;&]{0,160}?\s)(?:(?P<q1>'(?:[^'@\n:]+/)?[^'@\n:]+:)(?P<v1>[^'@\n]{3,})(?P<c1>@[^'\n]+')|(?P<q2>"(?:[^"@\n:]+/)?[^"@\n:]+:)(?P<v2>[^"@\n]{3,})(?P<c2>@[^"\n]+")|(?P<q3>(?:[^\s'"`@;|:]+/)?[^\s'"`@;|:]+:)(?P<v3>[^\s'"`@;|]{3,})(?P<c3>@[^\s'"`;|&]+))"#,
+            r#"(?im)(?P<prefix>\b(?:impacket-[A-Za-z0-9_-]+|(?:wmiexec|secretsdump|psexec|smbexec|atexec|dcomexec|smbclient|mssqlclient|getTGT|getST|GetNPUsers|GetUserSPNs|dpapi|samrdump|lookupsid|ticketer|addcomputer|findDelegation|rbcd|reg|services|netview)\.py)\b[^\n|;&]{0,160}?\s)(?:(?P<q1>'(?:[^'@\n:]+/)?[^'@\n:]+:)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>@[^'@\s\n]+'|@[^'@\s\n]*$)|(?P<q2>"(?:[^"@\n:]+/)?[^"@\n:]+:)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>@[^"@\s\n]+"|@[^"@\s\n]*$)|(?P<q3>(?:[^\s'"`@;|:]+/)?[^\s'"`@;|:]+:)(?P<v3>[^\s'"`;|]{3,})(?P<c3>@[^\s'"`;|&@]+))"#,
         )
         .expect("valid impacket cred regex")
     });
     static SQLPLUS_CRED: OnceLock<Regex> = OnceLock::new();
     let sqlplus_cred = SQLPLUS_CRED.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bsqlplus\b[^\n|;&]{0,120}?\s)(?:(?P<q1>'[A-Za-z0-9_.$#-]+/)(?P<v1>[^'@\n]{3,})(?P<c1>@[^'\n]+')|(?P<q2>"[A-Za-z0-9_.$#-]+/)(?P<v2>[^"@\n]{3,})(?P<c2>@[^"\n]+")|(?P<q3>[A-Za-z0-9_.$#-]+/)(?P<v3>[^\s'"`@;|/]{3,})(?P<c3>@[^\s'"`;|&]+))"#,
+            r#"(?im)(?P<prefix>\bsqlplus\b[^\n|;&]{0,120}?\s)(?:(?P<q1>'[A-Za-z0-9_.$#-]+/)(?P<v1>(?:[^'\n]|'\\''|'"'"'){3,})(?P<c1>@[^'@\s\n]+'|@[^'@\s\n]*$)|(?P<q2>"[A-Za-z0-9_.$#-]+/)(?P<v2>(?:[^"\\\n]|\\.){3,})(?P<c2>@[^"@\s\n]+"|@[^"@\s\n]*$)|(?P<q3>[A-Za-z0-9_.$#-]+/)(?P<v3>[^\s'"`;|/]{3,})(?P<c3>@[^\s'"`;|&@]+))"#,
         )
         .expect("valid sqlplus cred regex")
     });
     static NET_USER_PASS: OnceLock<Regex> = OnceLock::new();
     let net_user_pass = NET_USER_PASS.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bnet(?:\.exe)?\s+user\s+(?P<user>"[^"\n]+"|[^/\s'"`;|&][^\s'"`;|&]*)\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})(?P<after>[ \t]+/[A-Za-z]+)?"#,
+            r#"(?im)(?P<prefix>\bnet(?:\.exe)?\s+user\s+(?P<user>"[^"\n]+"|[^/\s'"`;|&][^\s'"`;|&]*)\s+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})(?P<after>[ \t]+/[A-Za-z]+)?"#,
         )
         .expect("valid net user password regex")
     });
     static HTPASSWD_NB: OnceLock<Regex> = OnceLock::new();
     let htpasswd_nb = HTPASSWD_NB.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\bhtpasswd\b)(?P<flags>(?:[ \t]+-[A-Za-z]+(?:[ \t]+\d+)?){1,4})[ \t]+[^\s'"`;|&-][^\s'"`;|&]*[ \t]+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\bhtpasswd\b)(?P<flags>(?:[ \t]+-[A-Za-z]+(?:[ \t]+\d+)?){1,4})[ \t]+(?P<arg1>[^\s'"`;|&-][^\s'"`;|&]*)[ \t]+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid htpasswd -nb regex")
     });
     static HTPASSWD_B: OnceLock<Regex> = OnceLock::new();
     let htpasswd_b = HTPASSWD_B.get_or_init(|| {
         Regex::new(
-            r#"(?P<prefix>(?i:\b(?:htpasswd|mosquitto_passwd)\b)(?P<flags>(?:[ \t]+-[A-Za-z]+(?:[ \t]+\d+)?){1,4})[ \t]+[^\s'"`;|&-][^\s'"`;|&]*[ \t]+[^\s'"`;|&-][^\s'"`;|&]*[ \t]+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?m)(?P<prefix>(?i:\b(?:htpasswd|mosquitto_passwd)\b)(?P<flags>(?:[ \t]+-[A-Za-z]+(?:[ \t]+\d+)?){1,4})[ \t]+(?P<arg1>[^\s'"`;|&-][^\s'"`;|&]*)[ \t]+[^\s'"`;|&-][^\s'"`;|&]*[ \t]+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid htpasswd -b regex")
     });
     static RCLONE_OBSCURE: OnceLock<Regex> = OnceLock::new();
     let rclone_obscure = RCLONE_OBSCURE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\brclone\s+(?:-[A-Za-z0-9-]+(?:=\S+)?\s+){0,4}obscure\s+)(?P<val>'[^'\n]{3,}'|"[^"\n]{3,}"|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\brclone\s+(?:-[A-Za-z0-9-]+(?:=\S+)?\s+){0,4}obscure\s+)(?P<val>'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|"(?:[^"\\\n]|\\.){3,}(?:"|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid rclone obscure regex")
     });
     static NET_USE_BEFORE_USER: OnceLock<Regex> = OnceLock::new();
     let net_use_before_user = NET_USE_BEFORE_USER.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid net use before user regex")
     });
     static NET_USE_AFTER_USER: OnceLock<Regex> = OnceLock::new();
     let net_use_after_user = NET_USE_AFTER_USER.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+/user:(?:"[^"\n]+"|\S+)\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bnet(?:\.exe)?\s+use\s+(?:(?:[A-Za-z]:|\*)\s+)?\\\\[^\s'"`;|&]+\s+/user:(?:"[^"\n]+"|\S+)\s+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid net use after user regex")
     });
     static CLI_LONG_FLAG: OnceLock<Regex> = OnceLock::new();
     let cli_long_flag = CLI_LONG_FLAG.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>--(?:master-key|api-key|access-token|auth-token|token|password|passwd|passphrase|secret)(?:=|\s+))(?P<val>'[^'\n]{4,}'|"[^"\n]{4,}"|[^\s'",;]{6,})"#,
+            r#"(?im)(?P<prefix>--(?:master-key|api-key|access-token|auth-token|admin-password|bind-pw|auth-pass|token|password|passwd|passphrase|pass|secret)(?:=|\s+))(?P<val>'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|"(?:[^"\\\n]|\\.){4,}(?:"|$)|[^\s'",;]{6,})"#,
         )
         .expect("valid cli flag regex")
     });
     static SETX_SECRET: OnceLock<Regex> = OnceLock::new();
     let setx_secret = SETX_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\bsetx(?:\.exe)?\s+(?:/[Mm]\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,63})\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\bsetx(?:\.exe)?\s+(?:/[Mm]\s+)?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,63})\s+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid setx secret regex")
     });
     static CLI_CONFIG_SET: OnceLock<Regex> = OnceLock::new();
     let cli_config_set = CLI_CONFIG_SET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>(?:\baws\s+configure\s+(?:--profile(?:=|\s+)\S+\s+)?set|\b(?:npm|yarn|pnpm|poetry|pip|uv|composer|az|gcloud)\s+config\s+set)\s+(?P<key>(?://[^\s'"]+:)?[A-Za-z_][A-Za-z0-9_.:/-]{1,120})(?:=|\s+))(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>(?:\baws\s+configure\s+(?:--profile(?:=|\s+)\S+\s+)?set|\b(?:npm|yarn|pnpm|poetry|pip|uv|composer|az|gcloud)\s+config\s+set)\s+(?P<key>(?://[^\s'"]+:)?[A-Za-z_][A-Za-z0-9_.:/-]{1,120})(?:=|\s+))(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid cli config set secret regex")
     });
     static PIPE_STDIN_SECRET: OnceLock<Regex> = OnceLock::new();
     let pipe_stdin_secret = PIPE_STDIN_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:echo(?:\s+-[neE]+)*|printf\s+(?:'[^'\n]*'|"[^"\n]*"))\s+)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})(?P<suffix>\s*\|\s*(?:(?:docker|podman|nerdctl|skopeo|crane|helm)\b[^\n|;&]{0,160}?--password-stdin|sudo\b[^\n|;&]{0,80}?\s-S\b|gh\s+auth\s+login\b[^\n|;&]{0,120}?--with-token|op\s+signin\b|(?:openssl|gpg|chpasswd|passwd)\b))"#,
+            r#"(?im)(?P<prefix>\b(?:echo(?:\s+-[neE]+)*|printf\s+(?:'[^'\n]*'|"[^"\n]*"|[^\s'"`]+))\s+)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})(?P<suffix>\s*\|\s*(?:(?:docker|podman|nerdctl|skopeo|crane|helm)\b[^\n|;&]{0,160}?--password-stdin|sudo\b[^\n|;&]{0,80}?\s-S\b|gh\s+auth\s+login\b[^\n|;&]{0,120}?--with-token|op\s+signin\b|(?:openssl|gpg|chpasswd|passwd|smbpasswd|kinit|vncpasswd)\b))"#,
         )
         .expect("valid pipe stdin secret regex")
     });
     static HERESTRING_SECRET: OnceLock<Regex> = OnceLock::new();
     let herestring_secret = HERESTRING_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?P<prefix>\b(?:sudo\b[^\n|;&]{0,120}?\s-S\b[^\n<|;&]{0,120}?|(?:docker|podman|nerdctl|skopeo|crane|helm)\b[^\n<|;&]{0,160}?--password-stdin[^\n<|;&]{0,80}?|gh\s+auth\s+login\b[^\n<|;&]{0,120}?--with-token[^\n<|;&]{0,80}?|op\s+signin\b[^\n<|;&]{0,120}?)<<<\s*)(?P<val>"[^"\n]{3,}"|'[^'\n]{3,}'|[^\s'"`;|&]{3,})"#,
+            r#"(?im)(?P<prefix>\b(?:sudo\b[^\n|;&]{0,120}?\s-S\b[^\n<|;&]{0,120}?|(?:docker|podman|nerdctl|skopeo|crane|helm)\b[^\n<|;&]{0,160}?--password-stdin[^\n<|;&]{0,80}?|gh\s+auth\s+login\b[^\n<|;&]{0,120}?--with-token[^\n<|;&]{0,80}?|op\s+signin\b[^\n<|;&]{0,120}?|(?:kinit|passwd|smbpasswd|vncpasswd)\b[^\n<|;&]{0,120}?)<<<\s*)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|'"'"'){3,}(?:'|$)|[^\s'"`;|&]{3,})"#,
         )
         .expect("valid herestring secret regex")
+    });
+    static DBT_VARS_CMD: OnceLock<Regex> = OnceLock::new();
+    let dbt_vars_cmd = DBT_VARS_CMD.get_or_init(|| {
+        Regex::new(
+            r#"(?im)\bdbt\b[^\n|;&·]{0,180}?\s--vars(?:=|\s+)(?:'(?:[^'\n]|'\\''|\\')+(?:'|$)|"(?:[^"\\\n]|\\.)+(?:"|$))"#,
+        )
+        .expect("valid dbt --vars cmd regex")
+    });
+    static DBT_VARS_PAIR: OnceLock<Regex> = OnceLock::new();
+    let dbt_vars_pair = DBT_VARS_PAIR.get_or_init(|| {
+        Regex::new(
+            r#"(?im)(?P<prefix>["']?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,40})["']?[ \t]*:[ \t]*)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|\\'){3,}(?:'|$)|[^\s'",;}{)(\]\[`]{3,})"#,
+        )
+        .expect("valid dbt --vars pair regex")
     });
     static XML_SECRET: OnceLock<Regex> = OnceLock::new();
     let xml_secret = XML_SECRET.get_or_init(|| {
@@ -2735,6 +2983,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         mysql_p,
         sshpass_p,
         docker_login_p,
+        az_cli_p,
         unzip_p,
         sevenz_p,
         ssh_keygen_n,
@@ -2743,13 +2992,12 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         openssl_k,
         sqlcmd_p,
         mosquitto_p,
+        psql_w,
         ldap_w,
-        ldappasswd_s,
         cli_lower_p,
+        ncrack_pass,
         security_keychain,
-        rabbitmqctl_pass,
         networksetup_wifi,
-        freerdp_p,
         gpg_passphrase,
         cli_long_flag,
         herestring_secret,
@@ -2758,17 +3006,20 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
             let whole = found.get(0).map_or(0..0, |m| m.range());
             let trailing = &cur[whole.end..];
             let raw = &found["val"];
-            let was_quoted = (raw.starts_with('"') && raw.ends_with('"'))
-                || (raw.starts_with('\'') && raw.ends_with('\''));
+            let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
             let trimmed = raw.trim_matches(['\'', '"']);
             let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
                 (&trimmed[..trimmed.len() - 1], ",")
             } else {
                 (trimmed, "")
             };
+            let is_long_bare_pass = found["prefix"]
+                .trim_end_matches(['=', ' ', '\t'])
+                .eq_ignore_ascii_case("--pass");
             if !val.is_empty()
                 && !is_reference(val)
                 && !is_non_secret_word(val)
+                && !(is_long_bare_pass && is_non_secret_pass_value(val))
                 && !is_cli_flag_doc_prose(val, was_quoted, trailing)
             {
                 redacted = true;
@@ -2785,7 +3036,11 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
     for re in [
         curl_u,
         http_auth,
+        etcdctl_user,
+        wfuzz_auth,
+        chpasswd_herestring,
         smb_u,
+        freerdp_p,
         password_cmd_echo,
         impacket_cred,
         sqlplus_cred,
@@ -2793,11 +3048,41 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         redact_quoted_pair_cli(&mut cur, &mut redacted, re);
     }
 
+    let rab_next = rabbitmqctl_pass.replace_all(&cur, |found: &Captures<'_>| {
+        let whole = found.get(0).map_or(0..0, |m| m.range());
+        let trailing = &cur[whole.end..];
+        let user_m = found.name("user").expect("rabbitmqctl user");
+        let rest_after_user = &cur[user_m.end()..];
+        if is_cli_flag_doc_prose(user_m.as_str(), false, rest_after_user) {
+            return found[0].to_owned();
+        }
+        let raw = &found["val"];
+        let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
+        let trimmed = raw.trim_matches(['\'', '"']);
+        let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
+            (&trimmed[..trimmed.len() - 1], ",")
+        } else {
+            (trimmed, "")
+        };
+        if !val.is_empty()
+            && !is_reference(val)
+            && !is_non_secret_word(val)
+            && !is_cli_flag_doc_prose(val, was_quoted, trailing)
+        {
+            redacted = true;
+            format!("{}{REDACTED}{trail}", &found["prefix"])
+        } else {
+            found[0].to_owned()
+        }
+    });
+    if let std::borrow::Cow::Owned(s) = rab_next {
+        cur = s;
+    }
+
     let net_user_next = net_user_pass.replace_all(&cur, |found: &Captures<'_>| {
         let user = found["user"].trim_matches(['\'', '"']);
         let raw = &found["val"];
-        let was_quoted = (raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\''));
+        let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
         let trimmed = raw.trim_matches(['\'', '"']);
         let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
             (&trimmed[..trimmed.len() - 1], ",")
@@ -2861,9 +3146,12 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         if !(has_b && has_n) {
             return found[0].to_owned();
         }
+        let arg1_m = found.name("arg1").expect("htpasswd arg1");
+        if is_cli_flag_doc_prose(arg1_m.as_str(), false, &cur[arg1_m.end()..]) {
+            return found[0].to_owned();
+        }
         let raw = &found["val"];
-        let was_quoted = (raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\''));
+        let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
         let trimmed = raw.trim_matches(['\'', '"']);
         let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
             (&trimmed[..trimmed.len() - 1], ",")
@@ -2885,9 +3173,12 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         if !(has_b && !has_n) {
             return found[0].to_owned();
         }
+        let arg1_m = found.name("arg1").expect("htpasswd arg1");
+        if is_cli_flag_doc_prose(arg1_m.as_str(), false, &cur[arg1_m.end()..]) {
+            return found[0].to_owned();
+        }
         let raw = &found["val"];
-        let was_quoted = (raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\''));
+        let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
         let trimmed = raw.trim_matches(['\'', '"']);
         let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
             (&trimmed[..trimmed.len() - 1], ",")
@@ -2905,11 +3196,58 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         cur = s;
     }
 
-    let keytool_next = keytool_cmd.replace_all(&cur, |cmd_found: &Captures<'_>| {
+    for (cmd_re, flag_re) in [
+        (keytool_cmd, keytool_flag),
+        (ldappasswd_cmd, ldappasswd_flag),
+        (snmp_cmd, snmp_flag),
+    ] {
+        let next = cmd_re.replace_all(&cur, |cmd_found: &Captures<'_>| {
+            let cmd_text = &cmd_found[0];
+            let mut cmd_changed = false;
+            let scrubbed = flag_re.replace_all(cmd_text, |found: &Captures<'_>| {
+                let whole = found.get(0).map_or(0..0, |m| m.range());
+                let trailing = &cmd_text[whole.end..];
+                let raw = &found["val"];
+                let was_quoted = raw.starts_with('"') || raw.starts_with('\'');
+                let trimmed = raw.trim_matches(['\'', '"']);
+                let (val, trail) = if !was_quoted && trimmed.ends_with(',') {
+                    (&trimmed[..trimmed.len() - 1], ",")
+                } else {
+                    (trimmed, "")
+                };
+                if !val.is_empty()
+                    && !is_reference(val)
+                    && !is_non_secret_word(val)
+                    && !is_cli_flag_doc_prose(val, was_quoted, trailing)
+                {
+                    cmd_changed = true;
+                    format!("{}{REDACTED}{trail}", &found["prefix"])
+                } else {
+                    found[0].to_owned()
+                }
+            });
+            if cmd_changed {
+                redacted = true;
+                scrubbed.into_owned()
+            } else {
+                cmd_text.to_owned()
+            }
+        });
+        if let std::borrow::Cow::Owned(s) = next {
+            cur = s;
+        }
+    }
+
+    let dbt_next = dbt_vars_cmd.replace_all(&cur, |cmd_found: &Captures<'_>| {
+        let cmd_text = &cmd_found[0];
         let mut cmd_changed = false;
-        let scrubbed = keytool_flag.replace_all(&cmd_found[0], |found: &Captures<'_>| {
-            let val = found["val"].trim_matches(['\'', '"']);
-            if !is_reference(val) && !is_non_secret_word(val) {
+        let scrubbed = dbt_vars_pair.replace_all(cmd_text, |found: &Captures<'_>| {
+            if classify_secret_key(&found["key"]).is_none() {
+                return found[0].to_owned();
+            }
+            let raw = &found["val"];
+            let val = raw.trim_matches(['\'', '"']);
+            if !val.is_empty() && !is_reference(val) && !is_non_secret_word(val) {
                 cmd_changed = true;
                 format!("{}{REDACTED}", &found["prefix"])
             } else {
@@ -2920,10 +3258,10 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
             redacted = true;
             scrubbed.into_owned()
         } else {
-            cmd_found[0].to_owned()
+            cmd_text.to_owned()
         }
     });
-    if let std::borrow::Cow::Owned(s) = keytool_next {
+    if let std::borrow::Cow::Owned(s) = dbt_next {
         cur = s;
     }
 
@@ -4847,6 +5185,381 @@ mod tests {
             assert!(
                 !did && clean == clean_in,
                 "Already redacted text was altered: {clean_in:?} -> {clean:?} (did={did})"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0422_item1_unclosed_quoted_secrets_masked_to_eol() {
+        let cases = [
+            (
+                "DB_PASSWORD='ZxUnclA & ZxUnclB ; ZxUnclC",
+                &["ZxUnclA", "ZxUnclB", "ZxUnclC"][..],
+            ),
+            (
+                "DB_PASSWORD=\"ZxUnclD & ZxUnclE ; ZxUnclF",
+                &["ZxUnclD", "ZxUnclE", "ZxUnclF"][..],
+            ),
+            (
+                "curl -u 'admin:ZxCurlA & ZxCurlB ; ZxCurlC…",
+                &["ZxCurlA", "ZxCurlB", "ZxCurlC"][..],
+            ),
+            (
+                "http --auth \"app:ZxHttpA & ZxHttpB…",
+                &["ZxHttpA", "ZxHttpB"][..],
+            ),
+            (
+                "restic --password-command 'echo ZxRestA;ZxRestB",
+                &["ZxRestA", "ZxRestB"][..],
+            ),
+            ("mysql -u app -p'ZxMyA;ZxMyB", &["ZxMyA", "ZxMyB"][..]),
+            (
+                "sqlcmd -U sa -P \"ZxSqlA & ZxSqlB",
+                &["ZxSqlA", "ZxSqlB"][..],
+            ),
+            ("export API_KEY=\"ZxApiKey123456", &["ZxApiKey123456"][..]),
+        ];
+
+        for (raw, secrets) in cases {
+            for prefix_len in [0usize, 100, 180, 240] {
+                let prefix = if prefix_len == 0 {
+                    String::new()
+                } else {
+                    format!("// {} ", "x".repeat(prefix_len.saturating_sub(4)))
+                };
+                let line = format!("{prefix}{raw}");
+                let (clean, did) = redact_secrets(&line);
+                for sec in secrets {
+                    assert!(
+                        did && !clean.contains(sec) && clean.contains(REDACTED),
+                        "Item 1 unclosed quote leaked {sec:?} (prefix={prefix_len}): {line:?} -> {clean:?}"
+                    );
+                }
+                assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tdd_0422_item2_ldappasswd_both_a_and_s_same_line() {
+        let cases = [
+            (
+                "ldappasswd -D cn=a -a ZxOld01 -s ZxNew02 cn=b",
+                &["ZxOld01", "ZxNew02"][..],
+            ),
+            (
+                "ldappasswd -D cn=a -s ZxNew03 -a ZxOld04 cn=b",
+                &["ZxNew03", "ZxOld04"][..],
+            ),
+            (
+                "ldappasswd -D cn=admin -w ZxBind05 -a ZxOld06 -s ZxNew07 cn=b",
+                &["ZxBind05", "ZxOld06", "ZxNew07"][..],
+            ),
+            (
+                "ldappasswd -D cn=a -a 'ZxOldA;ZxOldB' -s 'ZxNewC & ZxNewD' cn=b",
+                &["ZxOldA", "ZxOldB", "ZxNewC", "ZxNewD"][..],
+            ),
+        ];
+        for (line, secrets) in cases {
+            let (clean, did) = redact_secrets(line);
+            for sec in secrets {
+                assert!(
+                    did && !clean.contains(sec),
+                    "Item 2 ldappasswd leaked {sec:?}: {line:?} -> {clean:?}"
+                );
+            }
+            assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean:?}");
+        }
+        for sep in [" · ", " && ", ", ", "; "] {
+            let dual = format!(
+                "ldappasswd -D cn=a -a ZxOldA1 -s ZxNewA2 cn=b{sep}ldappasswd -D cn=a -a ZxOldB1 -s ZxNewB2 cn=c"
+            );
+            let (clean, did) = redact_secrets(&dual);
+            for sec in ["ZxOldA1", "ZxNewA2", "ZxOldB1", "ZxNewB2"] {
+                assert!(
+                    did && !clean.contains(sec),
+                    "Item 2 ldappasswd dual ({sep:?}) leaked {sec:?}: {clean:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tdd_0422_item3_quotes_other_positions_escaped_at_and_printf() {
+        let cases = [
+            // 3a: whole option quoted
+            ("xfreerdp '/p:ZxFree01' /v:h", &["ZxFree01"][..]),
+            ("xfreerdp \"/p:ZxFree02\" /v:h", &["ZxFree02"][..]),
+            (
+                "xfreerdp '/p:ZxFreeA;ZxFreeB' /v:h",
+                &["ZxFreeA", "ZxFreeB"][..],
+            ),
+            // 3b: escaped quotes inside password
+            (
+                "curl -u \"admin:ZxEscA\\\";ZxEscB\" https://api.local",
+                &["ZxEscA", "ZxEscB"][..],
+            ),
+            (
+                "curl -u 'admin:ZxEscC'\\''ZxEscD' https://api.local",
+                &["ZxEscC", "ZxEscD"][..],
+            ),
+            (
+                "http --auth \"app:ZxEscE\\\" ZxEscF\" https://api.local",
+                &["ZxEscE", "ZxEscF"][..],
+            ),
+            (
+                "http --auth 'app:ZxEscG'\\''ZxEscH' https://api.local",
+                &["ZxEscG", "ZxEscH"][..],
+            ),
+            // 3c: sqlplus password containing '@'
+            ("sqlplus 'app/ZxOraA@ZxOraB@db'", &["ZxOraA", "ZxOraB"][..]),
+            (
+                "sqlplus \"app/ZxOraC@ZxOraD@db\"",
+                &["ZxOraC", "ZxOraD"][..],
+            ),
+            ("sqlplus app/ZxOraE@ZxOraF@db", &["ZxOraE", "ZxOraF"][..]),
+            // 3d: restic --password-command with printf %s
+            (
+                "restic --password-command 'printf %s ZxPr01' snapshots",
+                &["ZxPr01"][..],
+            ),
+            (
+                "restic --password-command \"printf %s ZxPr02\" snapshots",
+                &["ZxPr02"][..],
+            ),
+            (
+                "restic --password-command 'printf %s ZxPrA;ZxPrB' snapshots",
+                &["ZxPrA", "ZxPrB"][..],
+            ),
+        ];
+
+        for (line, secrets) in cases {
+            let (clean, did) = redact_secrets(line);
+            for sec in secrets {
+                assert!(
+                    did && !clean.contains(sec) && clean.contains(REDACTED),
+                    "Item 3 leaked {sec:?}: {line:?} -> {clean:?}"
+                );
+            }
+            assert_eq!(redact_secrets(&clean).0, clean, "not idempotent: {clean:?}");
+        }
+        // Safe controls for 3a-3d
+        for safe in [
+            "xfreerdp '/v:h' '/u:app'",
+            "sqlplus / as sysdba",
+            "sqlplus scripts/migrate.sql",
+            "restic --password-command 'printf %s \"$RESTIC_PW\"' snapshots",
+        ] {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "Item 3 false mask: {safe:?} -> {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0422_item4_five_innocent_phrases_not_masked_and_word_passwords_kept() {
+        let innocent = [
+            "mosquitto_passwd -b needs three values",
+            "rabbitmqctl add_user creates the user",
+            "troquei a senha do banco, a nova é melhor",
+            "htpasswd -b takes the password",
+            "openssl enc -k means the key",
+        ];
+        for safe in innocent {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "Item 4 false mask on innocent phrase: {safe:?} -> {clean:?}"
+            );
+        }
+
+        // Common-word passwords MUST continue to be masked.
+        let word_passwords = [
+            ("ldapsearch -D cn=a -w primavera -b x", "primavera"),
+            ("mosquitto_passwd -b f app primavera", "primavera"),
+            ("htpasswd -b f app primavera", "primavera"),
+            ("rabbitmqctl add_user app primavera", "primavera"),
+            (
+                "openssl enc -aes-256-cbc -k primavera -in a -out b",
+                "primavera",
+            ),
+        ];
+        for (line, sec) in word_passwords {
+            let (clean, did) = redact_secrets(line);
+            assert!(
+                did && !clean.contains(sec) && clean.contains(REDACTED),
+                "Item 4 regressed word password {sec:?}: {line:?} -> {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0422_item5_18_new_formats_controls_repetition_and_prefix_lengths() {
+        let formats: &[(&str, &str)] = &[
+            ("SUPABASE_SERVICE_ROLE={S}", "supabase_service_role"),
+            ("mongodump -u app -p {S} --out /tmp/dump", "mongodump -p"),
+            ("a senha foi trocada, use {S}", "senha trocada use"),
+            ("psql -U app -W {S}", "psql -W"),
+            ("etcdctl --user app:{S} get /cfg", "etcdctl --user"),
+            (
+                "az sql server create -u app -p {S} -n srv -g rg",
+                "az sql server create -p",
+            ),
+            ("hydra -l app -p {S} ssh://10.0.0.5", "hydra -p"),
+            ("ncrack --pass {S} ssh://10.0.0.5", "ncrack --pass"),
+            (
+                "wfuzz --basic app:{S} http://10.0.0.5/FUZZ",
+                "wfuzz --basic",
+            ),
+            ("wmiexec.py dom/app:{S}@10.0.0.5", "wmiexec.py"),
+            ("secretsdump.py app:{S}@10.0.0.5", "secretsdump.py"),
+            ("kinit app <<< {S}", "kinit <<<"),
+            ("passwd app <<< {S}", "passwd <<<"),
+            ("chpasswd <<< app:{S}", "chpasswd <<<"),
+            ("vncpasswd -f <<< {S}", "vncpasswd <<<"),
+            (
+                "ipmitool -H 10.0.0.5 -U admin -P {S} power status",
+                "ipmitool -P",
+            ),
+            (
+                "snmpwalk -v3 -l authNoPriv -u app -A {S} 10.0.0.5",
+                "snmpwalk -A",
+            ),
+            ("dbt run --vars 'pw: {S}'", "dbt --vars pw"),
+        ];
+
+        for (idx, (tmpl, label)) in formats.iter().enumerate() {
+            let s1 = format!("ZxN22A{:02}k!", idx + 1);
+            let s2 = format!("ZxN22B{:02}m!", idx + 1);
+            let base = tmpl.replace("{S}", &s1);
+
+            // 1) Standalone + 0..240 prefix characters before secret
+            for prefix_len in [0usize, 100, 180, 240] {
+                let prefix = if prefix_len == 0 {
+                    String::new()
+                } else {
+                    format!("// {} ", "a".repeat(prefix_len.saturating_sub(4)))
+                };
+                let line = format!("{prefix}{base}");
+                let (clean, did) = redact_secrets(&line);
+                assert!(
+                    did && !clean.contains(&s1) && clean.contains(REDACTED),
+                    "Item 5 [{label}] failed (prefix={prefix_len}): {line:?} -> {clean:?}"
+                );
+                assert_eq!(
+                    redact_secrets(&clean).0,
+                    clean,
+                    "not idempotent [{label}]: {clean:?}"
+                );
+            }
+
+            // 2) Same-line repetition across all 4 separators
+            for sep in [" · ", " && ", ", ", "; "] {
+                let line = format!(
+                    "{}{sep}{}",
+                    tmpl.replace("{S}", &s1),
+                    tmpl.replace("{S}", &s2)
+                );
+                let (clean, did) = redact_secrets(&line);
+                assert!(
+                    did && !clean.contains(&s1) && !clean.contains(&s2),
+                    "Item 5 [{label}] dual ({sep:?}) leaked: {line:?} -> {clean:?}"
+                );
+            }
+        }
+
+        // snmpwalk with BOTH -A and -X on the same line
+        let snmp_both =
+            "snmpwalk -v3 -l authPriv -u app -a SHA -A ZxAuth17 -x AES -X ZxPriv17 10.0.0.5";
+        let (clean_snmp, did_snmp) = redact_secrets(snmp_both);
+        assert!(
+            did_snmp && !clean_snmp.contains("ZxAuth17") && !clean_snmp.contains("ZxPriv17"),
+            "snmpwalk -A + -X leaked: {clean_snmp:?}"
+        );
+
+        // At least 3 innocent controls per new format (54+ controls)
+        let innocent = [
+            // SUPABASE_SERVICE_ROLE
+            "SUPABASE_SERVICE_ROLE=$SUPABASE_SERVICE_ROLE",
+            "SUPABASE_SERVICE_ROLE=optional",
+            "configure SUPABASE_SERVICE_ROLE in backend env",
+            // mongodump
+            "mongodump --db app --out /tmp/dump",
+            "mongodump -u app -p \"$MONGO_PW\" --out /tmp/dump",
+            "mongodump -p sets the password",
+            // a senha foi trocada, use ...
+            "a senha foi trocada, use o gerenciador",
+            "a senha foi trocada, use apenas SSH",
+            "a senha foi trocada, use outro método",
+            // psql -W
+            "psql -U app -W",
+            "psql -U app -W -d mydb -h localhost",
+            "psql -U app -W prompts for password",
+            // etcdctl --user
+            "etcdctl get /config --prefix",
+            "etcdctl --user app get /config",
+            "etcdctl --user app:\"$ETCD_PW\" get /config",
+            // az sql server create
+            "az sql server list -g rg",
+            "az webapp create -g rg -p myplan -n app",
+            "az sql server create -u app -p \"$AZ_SQL_PW\" -n srv -g rg",
+            // hydra
+            "hydra -l app -P /usr/share/wordlists/list.txt ssh://10.0.0.5",
+            "hydra -l app -p \"$HYDRA_PW\" ssh://10.0.0.5",
+            "hydra -p takes the password",
+            // ncrack
+            "ncrack -U users.txt -P pass.txt ssh://10.0.0.5",
+            "ncrack --pass \"$NCRACK_PW\" ssh://10.0.0.5",
+            "ncrack --pass specifies the password",
+            // wfuzz
+            "wfuzz -w wordlist.txt http://10.0.0.5/FUZZ",
+            "wfuzz --basic app:\"$WFUZZ_PW\" http://10.0.0.5/FUZZ",
+            "wfuzz --basic sets the credentials",
+            // wmiexec.py
+            "wmiexec.py -k -no-pass dom/app@10.0.0.5",
+            "wmiexec.py dom/app:\"$WMI_PW\"@10.0.0.5",
+            "python3 wmiexec.py --help",
+            // secretsdump.py
+            "secretsdump.py -k app@10.0.0.5",
+            "secretsdump.py app:\"$SDM_PW\"@10.0.0.5",
+            "python3 secretsdump.py --help",
+            // kinit
+            "kinit app@EXAMPLE.COM",
+            "kinit -R",
+            "kinit app <<< \"$KRB_PW\"",
+            // passwd
+            "passwd -S app",
+            "passwd --status app",
+            "passwd app <<< \"$NEW_PW\"",
+            // chpasswd
+            "chpasswd --help",
+            "chpasswd -e < /etc/shadow.bak",
+            "chpasswd <<< \"app:$CHPASS_PW\"",
+            // vncpasswd
+            "vncpasswd ~/.vnc/passwd",
+            "vncpasswd -f < /run/secrets/vnc",
+            "vncpasswd -f <<< \"$VNC_PW\"",
+            // ipmitool
+            "ipmitool -I lanplus -H 10.0.0.5 -U admin -p 623 power status",
+            "ipmitool -H 10.0.0.5 -U admin -f /etc/ipmi.pw sensor",
+            "ipmitool -H 10.0.0.5 -U admin -P \"$IPMI_PW\" sensor",
+            // snmpwalk
+            "snmpwalk -v2c -c public 10.0.0.5",
+            "snmpwalk -v3 -l authNoPriv -u app -a SHA -A \"$SNMP_PW\" 10.0.0.5",
+            "snmpwalk -A specifies the auth password",
+            // dbt --vars
+            "dbt run --vars 'env: prod'",
+            "dbt run --vars 'pw: \"{{ env_var(\\'DB_PW\\') }}\"'",
+            "dbt run --select my_model",
+        ];
+
+        for safe in innocent {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "Item 5 false mask on innocent control: {safe:?} -> {clean:?}"
             );
         }
     }

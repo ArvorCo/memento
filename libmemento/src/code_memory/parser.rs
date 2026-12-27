@@ -204,13 +204,15 @@ pub fn extract_file_symbols(
     match lang {
         CodeLang::Rust => {
             extract_rust(root, bytes, None, file_is_test, &imports, &mut out);
-            let mod_doc: String = source
+            let raw_mod_doc: String = source
                 .lines()
                 .take(40)
                 .filter_map(|l| l.trim().strip_prefix("//!").map(str::trim))
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            let mod_doc: String = crate::ops_memory::redact_secrets(&raw_mod_doc)
+                .0
                 .chars()
                 .take(360)
                 .collect();
@@ -308,11 +310,16 @@ fn extract_markdown_sections(rel_path: &str, source: &str) -> Vec<ExtractedSymbo
             format!("{doc_title} > {heading}")
         };
         let hashes = "#".repeat(*level);
+        let safe_heading = crate::ops_memory::redact_secrets(heading).0;
+        let safe_qualified = crate::ops_memory::redact_secrets(&qualified).0;
         out.push(ExtractedSymbol {
-            symbol: heading.chars().take(120).collect(),
-            qualified_name: qualified.chars().take(180).collect(),
+            symbol: safe_heading.chars().take(120).collect(),
+            qualified_name: safe_qualified.chars().take(180).collect(),
             kind: "doc".to_owned(),
-            signature: format!("{hashes} {heading}").chars().take(240).collect(),
+            signature: format!("{hashes} {safe_heading}")
+                .chars()
+                .take(240)
+                .collect(),
             doc: summary,
             body: compact_body_digest(&slice.join("\n"), 1200),
             line_start: start_idx + 1,
@@ -372,8 +379,9 @@ fn summarize_markdown_slice(slice: &[&str]) -> (String, Vec<String>) {
         }
     }
 
-    let summary: String = summary_parts
-        .join(" ")
+    let raw_summary: String = summary_parts.join("\n");
+    let clean_summary = crate::ops_memory::redact_secrets(&raw_summary).0;
+    let summary: String = clean_summary
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -462,7 +470,8 @@ fn compact_signature(node: Node<'_>, bytes: &[u8]) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let clean: String = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_clean: String = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::ops_memory::redact_secrets(&raw_clean).0;
     if clean.chars().count() > 240 {
         let mut cut: String = clean.chars().take(239).collect();
         cut.push('…');
@@ -485,7 +494,8 @@ fn compact_python_signature(node: Node<'_>, bytes: &[u8]) -> String {
             break;
         }
     }
-    let clean: String = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_clean: String = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::ops_memory::redact_secrets(&raw_clean).0;
     if clean.chars().count() > 240 {
         let mut cut: String = clean.chars().take(239).collect();
         cut.push('…');
@@ -523,8 +533,13 @@ fn leading_doc_comment(node: Node<'_>, bytes: &[u8]) -> String {
         }
     }
     lines.reverse();
-    let joined = lines.join(" ");
-    joined.chars().take(300).collect()
+    let joined = lines.join("\n");
+    let clean = crate::ops_memory::redact_secrets(&joined)
+        .0
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    clean.chars().take(300).collect()
 }
 
 fn collect_imports(lang: CodeLang, root: Node<'_>, bytes: &[u8]) -> Vec<String> {
@@ -981,15 +996,17 @@ fn python_docstring(node: Node<'_>, bytes: &[u8]) -> String {
     if first.kind() == "expression_statement" {
         let raw = node_text(first, bytes).trim();
         if raw.starts_with("\"\"\"") || raw.starts_with("'''") {
-            let trimmed = raw
+            let unquoted = raw
                 .trim_start_matches("\"\"\"")
                 .trim_end_matches("\"\"\"")
                 .trim_start_matches("'''")
-                .trim_end_matches("'''")
+                .trim_end_matches("'''");
+            let clean = crate::ops_memory::redact_secrets(unquoted)
+                .0
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            return trimmed.chars().take(300).collect();
+            return clean.chars().take(300).collect();
         }
     }
     String::new()
