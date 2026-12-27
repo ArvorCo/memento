@@ -792,7 +792,24 @@ impl TextIndex {
         }
         let had_old = self.dir.exists();
         if had_old {
-            if let Err(err) = fs::rename(&self.dir, &backup_dir) {
+            // Retry briefly so any concurrent reader finishing a query on Windows releases its
+            // mmap handles before swapping the directory.
+            let mut last_err = None;
+            for attempt in 0..10 {
+                match fs::rename(&self.dir, &backup_dir) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt < 9 {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(err).context("swap legacy text index directory");
             }
@@ -1911,16 +1928,19 @@ mod tests {
         let store = tempdir()?;
         let texts_dir = store.path().join("texts");
 
-        // Index both projects, then rewrite `texts_meta.json` to simulate a 0.4.22 store
-        // (`version: 5, redaction_rule_version: 9`).
-        let initial = TextIndex::new(texts_dir.clone(), &[]);
-        initial.refresh(
-            &[
-                ("proj_alpha".to_owned(), alpha.path().to_path_buf()),
-                ("proj_beta".to_owned(), beta.path().to_path_buf()),
-            ],
-            None,
-        )?;
+        // Index both projects, then drop the writer/reader handle (simulating stopping 0.4.22,
+        // required on Windows where open mmap handles block directory rename) and rewrite
+        // `texts_meta.json` to simulate a 0.4.22 store (`version: 5, redaction_rule_version: 9`).
+        {
+            let initial = TextIndex::new(texts_dir.clone(), &[]);
+            initial.refresh(
+                &[
+                    ("proj_alpha".to_owned(), alpha.path().to_path_buf()),
+                    ("proj_beta".to_owned(), beta.path().to_path_buf()),
+                ],
+                None,
+            )?;
+        }
         let meta_path = texts_dir.join(META_FILENAME);
         let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
         meta_val["version"] = serde_json::json!(5);
