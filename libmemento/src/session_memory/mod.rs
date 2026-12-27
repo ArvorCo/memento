@@ -1433,6 +1433,9 @@ impl SessionStore {
                 }
             }
             writer.commit()?;
+            if redaction_outdated {
+                crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
+            }
             writer.wait_merging_threads()?;
         }
 
@@ -1441,6 +1444,13 @@ impl SessionStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
         guard.reader.reload()?;
+        if redaction_outdated {
+            let _ = crate::ops_memory::gc_tantivy_index_dir(
+                &self.dir.join("tantivy"),
+                &guard.index,
+                Duration::ZERO,
+            );
+        }
         for stale_key in &purge_keys {
             guard.meta.fingerprints.remove(stale_key);
             guard.meta.source_counts.remove(stale_key);

@@ -10,18 +10,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use tantivy::schema::Term;
-use tantivy::{IndexWriter, TantivyDocument};
+use tantivy::collector::DocSetCollector;
+use tantivy::query::TermQuery;
+use tantivy::schema::{IndexRecordOption, Term};
+use tantivy::{DocAddress, IndexWriter, TantivyDocument};
 
 use super::doc_extract::{self, DocFormat};
 use super::{create_index, notes, query, Filters, Note, RefreshOptions, VaultIndex};
 use crate::lang_stem;
-use crate::ops_memory::redact::{redact_secrets, REDACTION_RULE_VERSION};
+use crate::ops_memory::redact::{needs_redaction, redact_secrets, REDACTION_RULE_VERSION};
 
 /// Bump when passages must be rebuilt because their content or fields changed.
 const FORMAT_VERSION: u32 = 6;
@@ -39,7 +42,11 @@ const MAX_STEM_TOKENS: usize = 1_536;
 /// Files are read and committed in batches, so memory stays flat and an interrupted run resumes.
 const BATCH_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WORKERS: usize = 4;
+const MAX_SCAN_WORKERS: usize = 8;
 const WRITER_HEAP_BYTES: usize = 64 * 1024 * 1024;
+const MIGRATION_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
+const STREAM_UPGRADE_BATCH_DOCS: usize = 2_000;
+const STREAM_UPGRADE_COMMIT_EVERY: usize = 25_000;
 const RRF_K: f64 = 60.0;
 
 /// Function words missing from the shared English and Portuguese list.
@@ -89,6 +96,23 @@ pub struct TextHit {
     pub score: f64,
 }
 
+/// Live progress snapshot reported by background `code/texts` format upgrades and per-project
+/// redaction migrations so `memento status --json` exposes `active_operation` instead of appearing
+/// idle during multi-gigabyte upgrades.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextMigrationProgress {
+    pub operation: String,
+    pub phase: String,
+    pub current_repo: String,
+    pub total_repos: u64,
+    pub processed_repos: u64,
+    pub total_passages: u64,
+    pub processed_passages: u64,
+    pub updated_files: u64,
+    pub started_unix_ms: u128,
+    pub updated_unix_ms: u128,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct TextMeta {
     version: u32,
@@ -100,6 +124,8 @@ struct TextMeta {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RepoTexts {
     root: String,
+    #[serde(default)]
+    redaction_rule_version: u32,
     fingerprints: HashMap<String, String>,
 }
 
@@ -127,6 +153,7 @@ pub struct TextIndex {
     writing: Mutex<()>,
     redaction_outdated: AtomicBool,
     reindexing: AtomicBool,
+    progress: Mutex<Option<TextMigrationProgress>>,
 }
 
 struct ReindexGuard<'a>(&'a AtomicBool);
@@ -135,6 +162,32 @@ impl Drop for ReindexGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+struct ProgressGuard<'a>(&'a Mutex<Option<TextMigrationProgress>>);
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn unix_now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn repo_needs_redaction_migration(meta: &TextMeta, repo: &RepoTexts) -> bool {
+    if meta.redaction_rule_version == REDACTION_RULE_VERSION && repo.redaction_rule_version == 0 {
+        // Legacy metadata written by an older release that did not yet track per-repo versions
+        // but already finished top-level migration to the current rule version.
+        return false;
+    }
+    repo.redaction_rule_version != REDACTION_RULE_VERSION
 }
 
 impl TextIndex {
@@ -146,6 +199,27 @@ impl TextIndex {
             writing: Mutex::new(()),
             redaction_outdated: AtomicBool::new(false),
             reindexing: AtomicBool::new(false),
+            progress: Mutex::new(None),
+        }
+    }
+
+    /// Snapshot of any currently running `code/texts` upgrade or redaction migration.
+    pub fn migration_progress(&self) -> Option<TextMigrationProgress> {
+        self.progress.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_progress(&self, next: TextMigrationProgress) {
+        if let Ok(mut g) = self.progress.lock() {
+            *g = Some(next);
+        }
+    }
+
+    fn update_progress(&self, f: impl FnOnce(&mut TextMigrationProgress)) {
+        if let Ok(mut g) = self.progress.lock() {
+            if let Some(p) = g.as_mut() {
+                f(p);
+                p.updated_unix_ms = unix_now_ms();
+            }
         }
     }
 
@@ -177,7 +251,7 @@ impl TextIndex {
     }
 
     /// Returns `true` when `texts_meta.json` exists for the current schema version but was
-    /// written by an older `REDACTION_RULE_VERSION`.
+    /// written by an older `REDACTION_RULE_VERSION` (either globally or on any individual repo).
     pub fn is_redaction_outdated(&self) -> bool {
         let path = self.dir.join(META_FILENAME);
         fs::read(&path)
@@ -186,7 +260,11 @@ impl TextIndex {
             .is_some_and(|meta| {
                 meta.version == FORMAT_VERSION
                     && !meta.repos.is_empty()
-                    && meta.redaction_rule_version != REDACTION_RULE_VERSION
+                    && (meta.redaction_rule_version != REDACTION_RULE_VERSION
+                        || meta
+                            .repos
+                            .values()
+                            .any(|repo| repo_needs_redaction_migration(&meta, repo)))
             })
     }
 
@@ -228,25 +306,181 @@ impl TextIndex {
         Ok(true)
     }
 
-    /// Upgrade an existing `code/texts` index in-place when only `REDACTION_RULE_VERSION`
-    /// changed, preserving 100% of already-indexed projects and files without re-parsing
-    /// unaffected documents. Returns the number of files rewritten.
+    /// Upgrade an existing `code/texts` index in-place when `REDACTION_RULE_VERSION` changed:
+    /// - Processes **one project at a time**, skipping repos already stamped with the current
+    ///   `REDACTION_RULE_VERSION` so an interrupted run resumes immediately where it left off.
+    /// - Scans each repo's passages in parallel across up to 8 cores with zero-allocation SIMD
+    ///   `needs_redaction` **without holding `self.writing`** so concurrent `code index` calls
+    ///   never wait behind a full-workspace scan.
+    /// - Acquires `self.writing` only per-repo commit and releases it between projects.
+    /// - Publishes live [`TextMigrationProgress`] for `status --json`.
+    /// - Force-merges any segments with deleted docs at completion and releases idle OS pages.
     pub fn migrate_redaction_if_needed(&self) -> Result<usize> {
-        let _writing = self
-            .writing
-            .lock()
-            .map_err(|_| anyhow!("text index writer lock poisoned"))?;
-        let Some(mut meta) = self.read_meta_readonly()? else {
+        let Some(initial_meta) = self.read_meta_readonly()? else {
             return Ok(0);
         };
-        if meta.redaction_rule_version == REDACTION_RULE_VERSION {
+        if !self.dir.join("meta.json").is_file() || initial_meta.repos.is_empty() {
+            let _writing = self
+                .writing
+                .lock()
+                .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+            if let Some(mut meta) = self.read_meta_readonly()? {
+                meta.redaction_rule_version = REDACTION_RULE_VERSION;
+                for repo_texts in meta.repos.values_mut() {
+                    repo_texts.redaction_rule_version = REDACTION_RULE_VERSION;
+                }
+                self.save_meta(&meta)?;
+            }
             self.redaction_outdated.store(false, Ordering::Release);
             return Ok(0);
         }
-        let rewritten = self.migrate_redaction_locked(&mut meta)?;
-        self.save_meta(&meta)?;
-        self.redaction_outdated.store(false, Ordering::Release);
-        Ok(rewritten)
+
+        let stale_repos: Vec<String> = initial_meta
+            .repos
+            .iter()
+            .filter(|(_, repo)| repo_needs_redaction_migration(&initial_meta, repo))
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        if stale_repos.is_empty() {
+            let _writing = self
+                .writing
+                .lock()
+                .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+            if let Some(mut meta) = self.read_meta_readonly()? {
+                if meta.redaction_rule_version != REDACTION_RULE_VERSION {
+                    meta.redaction_rule_version = REDACTION_RULE_VERSION;
+                    self.save_meta(&meta)?;
+                }
+            }
+            self.redaction_outdated.store(false, Ordering::Release);
+            return Ok(0);
+        }
+
+        let total_passages = self.open()?.map_or(0, |idx| idx.total_docs().unwrap_or(0)) as u64;
+        let now_ms = unix_now_ms();
+        self.set_progress(TextMigrationProgress {
+            operation: "texts_redaction_migration".to_owned(),
+            phase: "scanning".to_owned(),
+            current_repo: stale_repos[0].clone(),
+            total_repos: stale_repos.len() as u64,
+            processed_repos: 0,
+            total_passages,
+            processed_passages: 0,
+            updated_files: 0,
+            started_unix_ms: now_ms,
+            updated_unix_ms: now_ms,
+        });
+        let _progress_guard = ProgressGuard(&self.progress);
+
+        let mut total_rewritten = 0usize;
+        let scanned_passages = Arc::new(AtomicUsize::new(0));
+
+        for (repo_idx, repo_name) in stale_repos.iter().enumerate() {
+            self.update_progress(|p| {
+                p.phase = "scanning".to_owned();
+                p.current_repo = repo_name.clone();
+                p.processed_repos = repo_idx as u64;
+            });
+
+            // Phase 1: Parallel zero-alloc SIMD scan of ONLY this repo's passages WITHOUT holding
+            // `self.writing`, so concurrent `code index` calls proceed immediately!
+            let Some(index) = self.open()? else {
+                break;
+            };
+            let affected_paths =
+                self.scan_repo_affected_paths(&index, repo_name, &scanned_passages)?;
+            self.update_progress(|p| {
+                p.processed_passages = scanned_passages.load(Ordering::Relaxed) as u64;
+            });
+
+            // Phase 2: Acquire `self.writing` ONLY for this single project's rewrite + checkpoint,
+            // then immediately drop it before moving to the next project!
+            let repo_rewritten = {
+                let _writing = self
+                    .writing
+                    .lock()
+                    .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+                let Some(mut meta) = self.read_meta_readonly()? else {
+                    break;
+                };
+                let still_stale = meta
+                    .repos
+                    .get(repo_name)
+                    .is_some_and(|repo| repo_needs_redaction_migration(&meta, repo));
+                if !still_stale {
+                    0
+                } else {
+                    let count = if affected_paths.is_empty() {
+                        0
+                    } else {
+                        self.update_progress(|p| {
+                            p.phase = "rewriting".to_owned();
+                        });
+                        let write_index = self.open_for_writing()?;
+                        self.rewrite_affected_paths_locked(
+                            &write_index,
+                            &mut meta,
+                            &affected_paths,
+                        )?
+                    };
+                    if let Some(repo_texts) = meta.repos.get_mut(repo_name) {
+                        repo_texts.redaction_rule_version = REDACTION_RULE_VERSION;
+                    }
+                    self.save_meta(&meta)?;
+                    count
+                }
+            };
+            total_rewritten += repo_rewritten;
+            self.update_progress(|p| {
+                p.processed_repos = (repo_idx + 1) as u64;
+                p.updated_files = total_rewritten as u64;
+            });
+        }
+
+        // Phase 3: Expunge any segments with deleted docs so zero old unmasked secrets remain on
+        // disk, then promote top-level `meta.redaction_rule_version` once all repos are current.
+        {
+            let _writing = self
+                .writing
+                .lock()
+                .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+            if let Some(mut meta) = self.read_meta_readonly()? {
+                if let Ok(write_index) = self.open_for_writing() {
+                    let has_deleted = write_index
+                        .index
+                        .searchable_segment_metas()
+                        .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
+                    if total_rewritten > 0 || has_deleted {
+                        self.update_progress(|p| {
+                            p.phase = "compacting".to_owned();
+                        });
+                        let mut writer: IndexWriter = write_index
+                            .index
+                            .writer_with_num_threads(1, MIGRATION_WRITER_HEAP_BYTES)?;
+                        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+                        crate::ops_memory::expunge_deleted_segments(
+                            &write_index.index,
+                            &mut writer,
+                        );
+                        writer.wait_merging_threads()?;
+                        write_index.reload()?;
+                        let _ = write_index.garbage_collect_stale_files(std::time::Duration::ZERO);
+                    }
+                }
+                let all_current = meta
+                    .repos
+                    .values()
+                    .all(|repo| !repo_needs_redaction_migration(&meta, repo));
+                if all_current {
+                    meta.redaction_rule_version = REDACTION_RULE_VERSION;
+                    self.save_meta(&meta)?;
+                    self.redaction_outdated.store(false, Ordering::Release);
+                }
+            }
+        }
+        crate::ops_memory::release_os_memory();
+        Ok(total_rewritten)
     }
 
     /// Bring the texts of `repos` up to date. With `workspace`, projects that no longer exist
@@ -270,9 +504,55 @@ impl TextIndex {
         }
         let (mut meta, needs_redaction_migration) = self.load_meta_for_write()?;
         if needs_redaction_migration {
-            let _ = self.migrate_redaction_locked(&mut meta)?;
-            self.save_meta(&meta)?;
-            self.redaction_outdated.store(false, Ordering::Release);
+            // Migrate ONLY the repos requested by this `refresh()` call so `code index <one>`
+            // never stalls behind an entire multi-gigabyte workspace scan; other repos are
+            // handled by the background per-project migrator.
+            let target_names: Vec<String> = repos
+                .iter()
+                .map(|(name, _)| name.clone())
+                .filter(|name| {
+                    meta.repos
+                        .get(name)
+                        .is_some_and(|r| repo_needs_redaction_migration(&meta, r))
+                })
+                .collect();
+            if !target_names.is_empty() && self.dir.join("meta.json").is_file() {
+                let write_index = self.open_for_writing()?;
+                let counter = Arc::new(AtomicUsize::new(0));
+                let mut any_rewritten = false;
+                for name in &target_names {
+                    let affected = self.scan_repo_affected_paths(&write_index, name, &counter)?;
+                    if !affected.is_empty() {
+                        let n =
+                            self.rewrite_affected_paths_locked(&write_index, &mut meta, &affected)?;
+                        if n > 0 {
+                            any_rewritten = true;
+                        }
+                    }
+                    if let Some(repo_texts) = meta.repos.get_mut(name) {
+                        repo_texts.redaction_rule_version = REDACTION_RULE_VERSION;
+                    }
+                }
+                if any_rewritten {
+                    let mut writer: IndexWriter = write_index
+                        .index
+                        .writer_with_num_threads(1, MIGRATION_WRITER_HEAP_BYTES)?;
+                    writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+                    crate::ops_memory::expunge_deleted_segments(&write_index.index, &mut writer);
+                    writer.wait_merging_threads()?;
+                    write_index.reload()?;
+                    let _ = write_index.garbage_collect_stale_files(std::time::Duration::ZERO);
+                }
+                if meta
+                    .repos
+                    .values()
+                    .all(|r| !repo_needs_redaction_migration(&meta, r))
+                {
+                    meta.redaction_rule_version = REDACTION_RULE_VERSION;
+                    self.redaction_outdated.store(false, Ordering::Release);
+                }
+                self.save_meta(&meta)?;
+            }
         }
         let mut stats = TextStats::default();
         let mut pending = Vec::new();
@@ -281,6 +561,7 @@ impl TextIndex {
         for (repo, root) in repos {
             let previous = meta.repos.entry(repo.clone()).or_default();
             previous.root = root.display().to_string();
+            previous.redaction_rule_version = REDACTION_RULE_VERSION;
             let scan = scan_texts(repo, root, previous, self.skip_dirs)?;
             stats.add(scan.stats);
             pending.extend(scan.pending);
@@ -304,6 +585,14 @@ impl TextIndex {
         meta.repos.retain(|repo, texts| {
             !texts.fingerprints.is_empty() || pending.iter().any(|item| &item.repo == repo)
         });
+        if meta
+            .repos
+            .values()
+            .all(|r| r.redaction_rule_version == REDACTION_RULE_VERSION)
+        {
+            meta.redaction_rule_version = REDACTION_RULE_VERSION;
+            self.redaction_outdated.store(false, Ordering::Release);
+        }
         if pending.is_empty() && removed.is_empty() {
             if !self.dir.join(META_FILENAME).is_file() {
                 fs::create_dir_all(&self.dir)?;
@@ -599,6 +888,11 @@ impl TextIndex {
     /// Convert an older format (e.g. v5) or missing `code/texts` directory into a fresh
     /// `FORMAT_VERSION` staging directory and swap it into place atomically without losing
     /// any previously indexed project.
+    ///
+    /// Streams passages in bounded [`STREAM_UPGRADE_BATCH_DOCS`] batches (flat RAM even on
+    /// multi-million-passage indexes), scans/rebuilds in parallel across up to 8 cores,
+    /// publishes live [`TextMigrationProgress`] for `status --json`, and releases idle OS pages
+    /// when done.
     fn upgrade_format_locked(&self, extra_repos: &[(String, PathBuf)]) -> Result<()> {
         use tantivy::schema::Value;
 
@@ -628,7 +922,7 @@ impl TextIndex {
         let staging_index = VaultIndex::open(&staging_dir)?;
         let mut writer: IndexWriter = staging_index
             .index
-            .writer_with_num_threads(2, WRITER_HEAP_BYTES)?;
+            .writer_with_num_threads(2, MIGRATION_WRITER_HEAP_BYTES)?;
         writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
 
         let mut new_meta = TextMeta {
@@ -637,7 +931,34 @@ impl TextIndex {
             repos: BTreeMap::new(),
         };
 
+        let est_repos = old_meta
+            .as_ref()
+            .map_or(extra_repos.len(), |m| m.repos.len().max(extra_repos.len()))
+            as u64;
+        let now_ms = unix_now_ms();
+        self.set_progress(TextMigrationProgress {
+            operation: "texts_upgrade".to_owned(),
+            phase: "upgrading".to_owned(),
+            current_repo: String::new(),
+            total_repos: est_repos,
+            processed_repos: 0,
+            total_passages: 0,
+            processed_passages: 0,
+            updated_files: 0,
+            started_unix_ms: now_ms,
+            updated_unix_ms: now_ms,
+        });
+        let _progress_guard = ProgressGuard(&self.progress);
+
+        struct RawLegacyPassage {
+            path: String,
+            item: PendingText,
+            passage: Passage,
+            excerpt: String,
+        }
+
         let mut copied_from_legacy = false;
+        let mut staging_had_deletes = false;
         if let Some(mut old) = old_meta {
             let old_readable = (MIN_READABLE_FORMAT_VERSION..=FORMAT_VERSION)
                 .contains(&old.version)
@@ -648,9 +969,90 @@ impl TextIndex {
                     let fields = legacy_index.fields;
                     let searcher = legacy_index.reader.searcher();
                     let need_redact_check = old.redaction_rule_version != REDACTION_RULE_VERSION;
+                    let total_legacy_docs = legacy_index.total_docs().unwrap_or(0) as u64;
+                    self.update_progress(|p| {
+                        p.total_passages = total_legacy_docs;
+                        p.total_repos = old.repos.len() as u64;
+                    });
+
                     let mut affected_paths: HashSet<String> = HashSet::new();
-                    let mut docs_by_path: HashMap<String, Vec<(PendingText, Passage)>> =
-                        HashMap::new();
+                    let mut batch_raw: Vec<RawLegacyPassage> =
+                        Vec::with_capacity(STREAM_UPGRADE_BATCH_DOCS);
+                    let mut written_since_commit = 0usize;
+                    let mut processed_total = 0u64;
+
+                    let flush_batch = |batch: &mut Vec<RawLegacyPassage>,
+                                       writer: &mut IndexWriter,
+                                       affected: &mut HashSet<String>,
+                                       written_since_commit: &mut usize,
+                                       processed_total: &mut u64|
+                     -> Result<()> {
+                        if batch.is_empty() {
+                            return Ok(());
+                        }
+                        let taken = std::mem::take(batch);
+                        let count = taken.len();
+                        let workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(1, MAX_SCAN_WORKERS)
+                            .min((count / 64).max(1));
+                        let chunk_size = count.div_ceil(workers);
+                        let staging_ref = &staging_index;
+
+                        let results: Vec<(Vec<TantivyDocument>, Vec<String>)> =
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = taken
+                                    .chunks(chunk_size)
+                                    .map(|chunk| {
+                                        s.spawn(move || {
+                                            let mut docs = Vec::with_capacity(chunk.len());
+                                            let mut hit_paths = Vec::new();
+                                            for raw in chunk {
+                                                let is_affected = need_redact_check
+                                                    && (raw
+                                                        .passage
+                                                        .text
+                                                        .contains("[REDACTED_SECRET]")
+                                                        || raw
+                                                            .excerpt
+                                                            .contains("[REDACTED_SECRET]")
+                                                        || needs_redaction(&raw.passage.text)
+                                                        || needs_redaction(&raw.excerpt));
+                                                if is_affected {
+                                                    hit_paths.push(raw.path.clone());
+                                                } else {
+                                                    docs.push(passage_doc(
+                                                        staging_ref,
+                                                        &raw.item,
+                                                        &raw.path,
+                                                        &raw.passage,
+                                                    ));
+                                                }
+                                            }
+                                            (docs, hit_paths)
+                                        })
+                                    })
+                                    .collect();
+                                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                            });
+
+                        for (docs, hit_paths) in results {
+                            for p in hit_paths {
+                                affected.insert(p);
+                            }
+                            for doc in docs {
+                                writer.add_document(doc)?;
+                                *written_since_commit += 1;
+                            }
+                        }
+                        *processed_total += count as u64;
+                        if *written_since_commit >= STREAM_UPGRADE_COMMIT_EVERY {
+                            writer.commit()?;
+                            *written_since_commit = 0;
+                        }
+                        Ok(())
+                    };
 
                     for segment_reader in searcher.segment_readers() {
                         let Ok(store) = segment_reader.get_store_reader(16) else {
@@ -674,14 +1076,6 @@ impl TextIndex {
                                 .get_first(fields.excerpt)
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default();
-                            if need_redact_check
-                                && (body.contains("[REDACTED_SECRET]")
-                                    || excerpt.contains("[REDACTED_SECRET]")
-                                    || redact_secrets(body).1
-                                    || redact_secrets(excerpt).1)
-                            {
-                                affected_paths.insert(path.to_owned());
-                            }
                             let mtime = doc
                                 .get_first(fields.mtime)
                                 .and_then(|v| v.as_i64())
@@ -704,85 +1098,129 @@ impl TextIndex {
                                     .max(s as i64) as usize;
                                 (s, e)
                             });
-                            let item = PendingText {
-                                repo: repo.to_owned(),
-                                rel: rel.to_owned(),
-                                file: PathBuf::from(path),
-                                stamp: String::new(),
-                                mtime,
-                                size,
-                            };
-                            let passage = Passage {
-                                line_start,
-                                line_end,
-                                text: body.to_owned(),
-                            };
-                            docs_by_path
-                                .entry(path.to_owned())
-                                .or_default()
-                                .push((item, passage));
+                            batch_raw.push(RawLegacyPassage {
+                                path: path.to_owned(),
+                                item: PendingText {
+                                    repo: repo.to_owned(),
+                                    rel: rel.to_owned(),
+                                    file: PathBuf::from(path),
+                                    stamp: String::new(),
+                                    mtime,
+                                    size,
+                                },
+                                passage: Passage {
+                                    line_start,
+                                    line_end,
+                                    text: body.to_owned(),
+                                },
+                                excerpt: excerpt.to_owned(),
+                            });
+                            if batch_raw.len() >= STREAM_UPGRADE_BATCH_DOCS {
+                                let cur_repo = batch_raw
+                                    .last()
+                                    .map(|r| r.item.repo.clone())
+                                    .unwrap_or_default();
+                                flush_batch(
+                                    &mut batch_raw,
+                                    &mut writer,
+                                    &mut affected_paths,
+                                    &mut written_since_commit,
+                                    &mut processed_total,
+                                )?;
+                                self.update_progress(|p| {
+                                    p.current_repo = cur_repo;
+                                    p.processed_passages = processed_total;
+                                });
+                            }
                         }
                     }
+                    flush_batch(
+                        &mut batch_raw,
+                        &mut writer,
+                        &mut affected_paths,
+                        &mut written_since_commit,
+                        &mut processed_total,
+                    )?;
+                    self.update_progress(|p| {
+                        p.processed_passages = processed_total;
+                    });
 
                     new_meta.repos = std::mem::take(&mut old.repos);
-                    let mut disk_reextract: Vec<PendingText> = Vec::new();
-                    let mut reextracted_paths: HashSet<String> = HashSet::new();
-                    for full_key in &affected_paths {
-                        if let Some((repo, rel)) = full_key.split_once('/') {
-                            if let Some(repo_texts) = new_meta.repos.get(repo) {
-                                let disk_file = Path::new(&repo_texts.root).join(rel);
-                                if let Ok(fs_meta) = fs::metadata(&disk_file) {
-                                    if fs_meta.is_file() && fs_meta.len() > 0 {
-                                        if let (Ok(stamp), Ok(mtime)) =
-                                            (notes::fingerprint(&fs_meta), notes::mtime(&fs_meta))
-                                        {
-                                            disk_reextract.push(PendingText {
-                                                repo: repo.to_owned(),
-                                                rel: rel.to_owned(),
-                                                file: disk_file,
-                                                stamp,
-                                                mtime,
-                                                size: fs_meta.len(),
-                                            });
-                                            reextracted_paths.insert(full_key.clone());
+                    for repo_texts in new_meta.repos.values_mut() {
+                        repo_texts.redaction_rule_version = REDACTION_RULE_VERSION;
+                    }
+
+                    // Rewrite ONLY the small set of affected paths (either fresh from disk or
+                    // scrubbed in-place by direct TermQuery lookup on legacy_index).
+                    if !affected_paths.is_empty() {
+                        self.update_progress(|p| {
+                            p.phase = "rewriting".to_owned();
+                        });
+                        let mut disk_reextract: Vec<PendingText> = Vec::new();
+                        let mut in_place_paths: Vec<String> = Vec::new();
+                        for full_key in &affected_paths {
+                            // Remove any sibling clean passages of this file already added above.
+                            writer.delete_term(Term::from_field_text(
+                                staging_index.fields.path_exact,
+                                full_key,
+                            ));
+                            staging_had_deletes = true;
+                            let mut scheduled_disk = false;
+                            if let Some((repo, rel)) = full_key.split_once('/') {
+                                if let Some(repo_texts) = new_meta.repos.get(repo) {
+                                    let disk_file = Path::new(&repo_texts.root).join(rel);
+                                    if let Ok(fs_meta) = fs::metadata(&disk_file) {
+                                        if fs_meta.is_file() && fs_meta.len() > 0 {
+                                            if let (Ok(stamp), Ok(mtime)) = (
+                                                notes::fingerprint(&fs_meta),
+                                                notes::mtime(&fs_meta),
+                                            ) {
+                                                disk_reextract.push(PendingText {
+                                                    repo: repo.to_owned(),
+                                                    rel: rel.to_owned(),
+                                                    file: disk_file,
+                                                    stamp,
+                                                    mtime,
+                                                    size: fs_meta.len(),
+                                                });
+                                                scheduled_disk = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    for (path, entries) in docs_by_path {
-                        if reextracted_paths.contains(&path) {
-                            continue;
-                        }
-                        let scrub = affected_paths.contains(&path);
-                        for (item, mut passage) in entries {
-                            if scrub {
-                                passage.text = redact_secrets(&passage.text).0;
+                            if !scheduled_disk {
+                                in_place_paths.push(full_key.clone());
                             }
-                            writer.add_document(passage_doc(
-                                &staging_index,
-                                &item,
-                                &path,
-                                &passage,
-                            ))?;
                         }
-                    }
 
-                    for batch in batches(disk_reextract) {
-                        for (item, passages) in read_batch(batch)? {
-                            let path = format!("{}/{}", item.repo, item.rel);
-                            for passage in &passages {
+                        for batch in batches(disk_reextract) {
+                            for (item, passages) in read_batch(batch)? {
+                                let path = format!("{}/{}", item.repo, item.rel);
+                                for passage in &passages {
+                                    writer.add_document(passage_doc(
+                                        &staging_index,
+                                        &item,
+                                        &path,
+                                        passage,
+                                    ))?;
+                                }
+                                if let Some(texts) = new_meta.repos.get_mut(&item.repo) {
+                                    texts.fingerprints.insert(item.rel, item.stamp);
+                                }
+                            }
+                        }
+
+                        for full_key in &in_place_paths {
+                            let entries =
+                                Self::load_scrubbed_passages_for_path(&legacy_index, full_key)?;
+                            for (item, passage) in entries {
                                 writer.add_document(passage_doc(
                                     &staging_index,
                                     &item,
-                                    &path,
-                                    passage,
+                                    full_key,
+                                    &passage,
                                 ))?;
-                            }
-                            if let Some(texts) = new_meta.repos.get_mut(&item.repo) {
-                                texts.fingerprints.insert(item.rel, item.stamp);
                             }
                         }
                     }
@@ -799,6 +1237,7 @@ impl TextIndex {
                     if root.is_dir() {
                         new_meta.repos.entry(repo).or_insert_with(|| RepoTexts {
                             root: texts.root,
+                            redaction_rule_version: REDACTION_RULE_VERSION,
                             fingerprints: HashMap::new(),
                         });
                     }
@@ -829,6 +1268,7 @@ impl TextIndex {
         for (repo, root) in scan_targets {
             let entry = new_meta.repos.entry(repo.clone()).or_default();
             entry.root = root.display().to_string();
+            entry.redaction_rule_version = REDACTION_RULE_VERSION;
             if let Ok(scan) = scan_texts(&repo, &root, entry, self.skip_dirs) {
                 pending.extend(scan.pending);
             }
@@ -854,7 +1294,11 @@ impl TextIndex {
             .retain(|_, texts| !texts.fingerprints.is_empty());
 
         writer.commit()?;
+        if staging_had_deletes {
+            crate::ops_memory::expunge_deleted_segments(&staging_index.index, &mut writer);
+        }
         writer.wait_merging_threads()?;
+        let _ = staging_index.garbage_collect_stale_files(std::time::Duration::ZERO);
         let tmp_meta = staging_dir.join(".texts_meta.json.tmp");
         fs::write(&tmp_meta, serde_json::to_vec(&new_meta)?)?;
         fs::rename(&tmp_meta, staging_dir.join(META_FILENAME))?;
@@ -910,6 +1354,7 @@ impl TextIndex {
                 let _ = self.keep(Some(Arc::new(reopened)));
             }
         }
+        crate::ops_memory::release_os_memory();
         Ok(())
     }
 
@@ -920,9 +1365,13 @@ impl TextIndex {
     /// - Incompatible `FORMAT_VERSION` (schema layout changed): discard old directory before rebuild.
     fn load_meta_for_write(&self) -> Result<(TextMeta, bool)> {
         if let Some(meta) = self.read_meta_readonly()? {
-            let needs_migration = meta.redaction_rule_version != REDACTION_RULE_VERSION
-                && self.dir.join("meta.json").is_file()
-                && !meta.repos.is_empty();
+            let needs_migration = self.dir.join("meta.json").is_file()
+                && !meta.repos.is_empty()
+                && (meta.redaction_rule_version != REDACTION_RULE_VERSION
+                    || meta
+                        .repos
+                        .values()
+                        .any(|repo| repo_needs_redaction_migration(&meta, repo)));
             return Ok((meta, needs_migration));
         }
         if self.dir.is_dir() {
@@ -939,60 +1388,195 @@ impl TextIndex {
         ))
     }
 
-    /// Rewrite ONLY stored passages affected by a `REDACTION_RULE_VERSION` change, leaving all
-    /// clean passages untouched so large document collections never require a full rebuild.
-    fn migrate_redaction_locked(&self, meta: &mut TextMeta) -> Result<usize> {
+    /// Parallel zero-allocation SIMD scan of a single project's stored passages to identify the
+    /// exact `repo/rel` file paths whose text changes under the current `REDACTION_RULE_VERSION`
+    /// or previously contained `[REDACTED_SECRET]`. Runs lock-free via `IndexReader::searcher()`.
+    fn scan_repo_affected_paths(
+        &self,
+        index: &VaultIndex,
+        repo_name: &str,
+        scanned_counter: &Arc<AtomicUsize>,
+    ) -> Result<HashSet<String>> {
         use tantivy::schema::Value;
-        if !self.dir.join("meta.json").is_file() {
-            meta.redaction_rule_version = REDACTION_RULE_VERSION;
-            return Ok(0);
-        }
-        let index = self.open_for_writing()?;
+
         let fields = index.fields;
         let searcher = index.reader.searcher();
-
-        // First pass: find file keys (`repo/rel`) where at least one passage changes under the
-        // new redaction rules or previously contained `[REDACTED_SECRET]`.
-        let mut affected_paths: HashSet<String> = HashSet::new();
-        for segment_reader in searcher.segment_readers() {
-            let store = segment_reader.get_store_reader(16)?;
-            for doc_id in segment_reader.doc_ids_alive() {
-                let Ok(doc) = store.get::<TantivyDocument>(doc_id) else {
-                    continue;
-                };
-                let body = doc
-                    .get_first(fields.body)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let excerpt = doc
-                    .get_first(fields.excerpt)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let needs_update = body.contains("[REDACTED_SECRET]")
-                    || excerpt.contains("[REDACTED_SECRET]")
-                    || redact_secrets(body).1
-                    || redact_secrets(excerpt).1;
-                if needs_update {
-                    if let Some(path) = doc.get_first(fields.path_exact).and_then(|v| v.as_str()) {
-                        affected_paths.insert(path.to_owned());
-                    }
-                }
-            }
+        let repo_query = TermQuery::new(
+            Term::from_field_text(fields.dir_ci, &repo_name.to_lowercase()),
+            IndexRecordOption::Basic,
+        );
+        let mut addrs: Vec<DocAddress> = searcher
+            .search(&repo_query, &DocSetCollector)?
+            .into_iter()
+            .collect();
+        if addrs.is_empty() {
+            return Ok(HashSet::new());
         }
+        addrs.sort_unstable_by_key(|a| (a.segment_ord, a.doc_id));
 
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, MAX_SCAN_WORKERS)
+            .min((addrs.len() / 64).max(1));
+        let chunk_size = addrs.len().div_ceil(workers);
+        let searcher_ref = &searcher;
+        let counter_ref = scanned_counter;
+
+        let partials: Vec<HashSet<String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = addrs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut local_affected = HashSet::new();
+                        let mut cached_seg_ord: Option<u32> = None;
+                        let mut cached_store = None;
+                        let mut local_count = 0usize;
+
+                        for &addr in chunk {
+                            if cached_seg_ord != Some(addr.segment_ord) {
+                                cached_store = searcher_ref
+                                    .segment_reader(addr.segment_ord)
+                                    .get_store_reader(16)
+                                    .ok();
+                                cached_seg_ord = Some(addr.segment_ord);
+                            }
+                            let Some(store) = cached_store.as_ref() else {
+                                continue;
+                            };
+                            let Ok(doc) = store.get::<TantivyDocument>(addr.doc_id) else {
+                                continue;
+                            };
+                            local_count += 1;
+                            if local_count & 0xff == 0 {
+                                counter_ref.fetch_add(256, Ordering::Relaxed);
+                            }
+                            let Some(path) =
+                                doc.get_first(fields.path_exact).and_then(|v| v.as_str())
+                            else {
+                                continue;
+                            };
+                            if !path.split_once('/').is_some_and(|(r, _)| r == repo_name) {
+                                continue;
+                            }
+                            if local_affected.contains(path) {
+                                continue;
+                            }
+                            let body = doc
+                                .get_first(fields.body)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let excerpt = doc
+                                .get_first(fields.excerpt)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if body.contains("[REDACTED_SECRET]")
+                                || excerpt.contains("[REDACTED_SECRET]")
+                                || needs_redaction(body)
+                                || needs_redaction(excerpt)
+                            {
+                                local_affected.insert(path.to_owned());
+                            }
+                        }
+                        let rem = local_count & 0xff;
+                        if rem > 0 {
+                            counter_ref.fetch_add(rem, Ordering::Relaxed);
+                        }
+                        local_affected
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        let mut affected = HashSet::new();
+        for set in partials {
+            affected.extend(set);
+        }
+        Ok(affected)
+    }
+
+    /// Fetch and scrub stored passages for a single unavailable file path via direct `TermQuery`
+    /// lookup (O(passages in file), never scanning unrelated segments).
+    fn load_scrubbed_passages_for_path(
+        index: &VaultIndex,
+        full_key: &str,
+    ) -> Result<Vec<(PendingText, Passage)>> {
+        use tantivy::schema::Value;
+
+        let fields = index.fields;
+        let searcher = index.reader.searcher();
+        let q = TermQuery::new(
+            Term::from_field_text(fields.path_exact, full_key),
+            IndexRecordOption::Basic,
+        );
+        let addrs = searcher.search(&q, &DocSetCollector)?;
+        let (repo, rel) = full_key.split_once('/').unwrap_or(("", full_key));
+        let mut out = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let Ok(doc) = searcher.doc::<TantivyDocument>(addr) else {
+                continue;
+            };
+            let body = doc
+                .get_first(fields.body)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mtime = doc
+                .get_first(fields.mtime)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let size = doc
+                .get_first(fields.size)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0) as u64;
+            let (line_start, line_end) = fields.passage.map_or((1, 1), |pf| {
+                let s = doc
+                    .get_first(pf.line_start)
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let e = doc
+                    .get_first(pf.line_end)
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(s as i64)
+                    .max(s as i64) as usize;
+                (s, e)
+            });
+            out.push((
+                PendingText {
+                    repo: repo.to_owned(),
+                    rel: rel.to_owned(),
+                    file: PathBuf::from(full_key),
+                    stamp: String::new(),
+                    mtime,
+                    size,
+                },
+                Passage {
+                    line_start,
+                    line_end,
+                    text: redact_secrets(body).0,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Rewrite ONLY the `affected_paths` of a single project while holding `self.writing`.
+    fn rewrite_affected_paths_locked(
+        &self,
+        index: &VaultIndex,
+        meta: &mut TextMeta,
+        affected_paths: &HashSet<String>,
+    ) -> Result<usize> {
         if affected_paths.is_empty() {
-            meta.redaction_rule_version = REDACTION_RULE_VERSION;
-            let _ = index.garbage_collect_stale_files(std::time::Duration::from_secs(60));
             return Ok(0);
         }
-
-        // Partition affected files into those we can cleanly re-extract from disk (preserves
-        // unredacting previously over-masked false positives) and those whose source file is
-        // currently unavailable (scrub stored passages in-place).
+        let fields = index.fields;
         let mut disk_reextract: Vec<PendingText> = Vec::new();
-        let mut in_place_paths: HashSet<String> = HashSet::new();
+        let mut in_place_paths: Vec<String> = Vec::new();
 
-        for full_key in &affected_paths {
+        for full_key in affected_paths {
             let mut scheduled_disk = false;
             if let Some((repo, rel)) = full_key.split_once('/') {
                 if let Some(repo_texts) = meta.repos.get(repo) {
@@ -1017,75 +1601,23 @@ impl TextIndex {
                 }
             }
             if !scheduled_disk {
-                in_place_paths.insert(full_key.clone());
+                in_place_paths.push(full_key.clone());
             }
         }
 
-        // Collect all stored passages for `in_place_paths` before opening the writer.
-        let mut in_place_docs: HashMap<String, Vec<(PendingText, Passage)>> = HashMap::new();
-        if !in_place_paths.is_empty() {
-            for segment_reader in searcher.segment_readers() {
-                let store = segment_reader.get_store_reader(16)?;
-                for doc_id in segment_reader.doc_ids_alive() {
-                    let Ok(doc) = store.get::<TantivyDocument>(doc_id) else {
-                        continue;
-                    };
-                    let Some(path) = doc.get_first(fields.path_exact).and_then(|v| v.as_str())
-                    else {
-                        continue;
-                    };
-                    if !in_place_paths.contains(path) {
-                        continue;
-                    }
-                    let (repo, rel) = path.split_once('/').unwrap_or(("", path));
-                    let body = doc
-                        .get_first(fields.body)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let mtime = doc
-                        .get_first(fields.mtime)
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let size = doc
-                        .get_first(fields.size)
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0)
-                        .max(0) as u64;
-                    let (line_start, line_end) = fields.passage.map_or((1, 1), |pf| {
-                        let s = doc
-                            .get_first(pf.line_start)
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(1)
-                            .max(1) as usize;
-                        let e = doc
-                            .get_first(pf.line_end)
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(s as i64)
-                            .max(s as i64) as usize;
-                        (s, e)
-                    });
-                    let item = PendingText {
-                        repo: repo.to_owned(),
-                        rel: rel.to_owned(),
-                        file: PathBuf::from(path),
-                        stamp: String::new(),
-                        mtime,
-                        size,
-                    };
-                    let passage = Passage {
-                        line_start,
-                        line_end,
-                        text: redact_secrets(body).0,
-                    };
-                    in_place_docs
-                        .entry(path.to_owned())
-                        .or_default()
-                        .push((item, passage));
-                }
+        // Load scrubbed in-place passages before acquiring the Tantivy writer.
+        let mut in_place_docs: Vec<(String, Vec<(PendingText, Passage)>)> =
+            Vec::with_capacity(in_place_paths.len());
+        for full_key in in_place_paths {
+            let entries = Self::load_scrubbed_passages_for_path(index, &full_key)?;
+            if !entries.is_empty() {
+                in_place_docs.push((full_key, entries));
             }
         }
 
-        let mut writer: IndexWriter = index.index.writer_with_num_threads(2, WRITER_HEAP_BYTES)?;
+        let mut writer: IndexWriter = index
+            .index
+            .writer_with_num_threads(1, MIGRATION_WRITER_HEAP_BYTES)?;
         writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
         let mut rewritten = 0usize;
 
@@ -1094,7 +1626,7 @@ impl TextIndex {
                 let path = format!("{}/{}", item.repo, item.rel);
                 writer.delete_term(Term::from_field_text(fields.path_exact, &path));
                 for passage in &passages {
-                    writer.add_document(passage_doc(&index, &item, &path, passage))?;
+                    writer.add_document(passage_doc(index, &item, &path, passage))?;
                 }
                 if let Some(texts) = meta.repos.get_mut(&item.repo) {
                     texts.fingerprints.insert(item.rel, item.stamp);
@@ -1106,7 +1638,7 @@ impl TextIndex {
         for (path, entries) in in_place_docs {
             writer.delete_term(Term::from_field_text(fields.path_exact, &path));
             for (item, passage) in entries {
-                writer.add_document(passage_doc(&index, &item, &path, &passage))?;
+                writer.add_document(passage_doc(index, &item, &path, &passage))?;
             }
             rewritten += 1;
         }
@@ -1114,8 +1646,6 @@ impl TextIndex {
         writer.commit()?;
         writer.wait_merging_threads()?;
         index.reload()?;
-        let _ = index.garbage_collect_stale_files(std::time::Duration::from_secs(60));
-        meta.redaction_rule_version = REDACTION_RULE_VERSION;
         Ok(rewritten)
     }
 
@@ -1889,6 +2419,13 @@ mod tests {
         let meta_path = texts_dir.join(META_FILENAME);
         let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
         meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
+        if let Some(repos_obj) = meta_val["repos"].as_object_mut() {
+            for repo_val in repos_obj.values_mut() {
+                if let Some(obj) = repo_val.as_object_mut() {
+                    obj.remove("redaction_rule_version");
+                }
+            }
+        }
         fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
 
         // Re-open with a fresh `TextIndex`: reading MUST NOT wipe `code/texts` AND must mask
@@ -2213,6 +2750,181 @@ mod tests {
             dup_hits[0].file_path, "y_identico_novo.md",
             "when two texts are identical, dedup must keep the newer file, not {}",
             dup_hits[0].file_path
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0429_item1_resumable_per_project_redaction_migration_reports_progress_and_expunges_store(
+    ) -> Result<()> {
+        let alpha = project(&[
+            (
+                "docs/clean_a.md",
+                b"Relatorio anual de agricultura familiar sem credenciais.\n",
+            ),
+            (
+                "docs/secret_a.md",
+                b"Acesso: SLACK_SIGNING=ZxItem1AlphaSecret99\n",
+            ),
+        ])?;
+        let beta = project(&[
+            (
+                "docs/clean_b.md",
+                b"Estudo hidrologico da bacia do rio sem credenciais.\n",
+            ),
+            (
+                "docs/secret_b.md",
+                b"Acesso: ngrok config add-authtoken ZxItem1BetaSecret88\n",
+            ),
+        ])?;
+        let store = tempdir()?;
+        let texts_dir = store.path().join("texts");
+
+        {
+            let index = TextIndex::new(texts_dir.clone(), &[]);
+            index.refresh(
+                &[
+                    ("proj_alpha".to_owned(), alpha.path().to_path_buf()),
+                    ("proj_beta".to_owned(), beta.path().to_path_buf()),
+                ],
+                None,
+            )?;
+            // Inject raw unmasked secrets simulating an older redaction_rule_version!
+            index.overwrite_raw_passage_for_test(
+                "proj_alpha",
+                "docs/secret_a.md",
+                "Acesso: SLACK_SIGNING=ZxItem1AlphaSecret99",
+            )?;
+            index.overwrite_raw_passage_for_test(
+                "proj_beta",
+                "docs/secret_b.md",
+                "Acesso: ngrok config add-authtoken ZxItem1BetaSecret88",
+            )?;
+        }
+
+        // Simulate partial resumption: proj_alpha was ALREADY migrated to current version before
+        // a daemon kill, while proj_beta is still on an older version!
+        let meta_path = texts_dir.join(META_FILENAME);
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
+        meta_val["repos"]["proj_alpha"]["redaction_rule_version"] =
+            serde_json::json!(REDACTION_RULE_VERSION);
+        meta_val["repos"]["proj_beta"]["redaction_rule_version"] =
+            serde_json::json!(REDACTION_RULE_VERSION - 1);
+        fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        let reopened = TextIndex::new(texts_dir.clone(), &[]);
+        assert!(reopened.is_redaction_outdated());
+        let rewritten = reopened.migrate_redaction_if_needed()?;
+        // Resumption MUST skip already-migrated proj_alpha and rewrite ONLY proj_beta's 1 secret doc!
+        assert_eq!(
+            rewritten, 1,
+            "resumable migration must skip proj_alpha (already migrated) and rewrite only proj_beta (1 file)"
+        );
+        // After migration, both repos have per-repo redaction_rule_version persisted, and
+        // migration progress is cleared (`None`).
+        let final_meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        assert_eq!(
+            final_meta["redaction_rule_version"].as_u64(),
+            Some(REDACTION_RULE_VERSION as u64)
+        );
+        assert_eq!(
+            final_meta["repos"]["proj_beta"]["redaction_rule_version"].as_u64(),
+            Some(REDACTION_RULE_VERSION as u64),
+            "per-repo redaction_rule_version must be persisted for resumption"
+        );
+        // Deleted docs from proj_beta's rewritten secret must be expunged from `.store` segments!
+        let vidx = VaultIndex::open(&texts_dir)?;
+        let metas = vidx.index.load_metas()?;
+        let total_deleted: u32 = metas.segments.iter().map(|s| s.num_deleted_docs()).sum();
+        assert_eq!(
+            total_deleted, 0,
+            "code/texts migration must expunge deleted docs from segments on disk"
+        );
+        // Progress must be cleared once migration finishes.
+        assert!(reopened.migration_progress().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0429_item1_streaming_v5_upgrade_preserves_projects_expunges_and_stamps_repos(
+    ) -> Result<()> {
+        let p1 = project(&[
+            (
+                "notes/clean.md",
+                b"Guia de arquitetura local e sincronizacao.\n",
+            ),
+            (
+                "notes/leak.md",
+                b"Comando VPN: tailscale up --authkey ZxStreamV5Leak99\n",
+            ),
+        ])?;
+        let p2 = project(&[(
+            "docs/manual.md",
+            b"Manual operacional de manutencao preventiva.\n",
+        )])?;
+        let store = tempdir()?;
+        let texts_dir = store.path().join("texts");
+
+        {
+            let index = TextIndex::new(texts_dir.clone(), &[]);
+            index.refresh(
+                &[
+                    ("p1".to_owned(), p1.path().to_path_buf()),
+                    ("p2".to_owned(), p2.path().to_path_buf()),
+                ],
+                None,
+            )?;
+            // Inject raw unmasked passage and downgrade texts_meta.json to v5 / older redaction.
+            index.overwrite_raw_passage_for_test(
+                "p1",
+                "notes/leak.md",
+                "Comando VPN: tailscale up --authkey ZxStreamV5Leak99",
+            )?;
+            let meta_path = texts_dir.join(META_FILENAME);
+            let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+            meta_val["version"] = serde_json::json!(5);
+            meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
+            fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+        }
+
+        let upgraded = TextIndex::new(texts_dir.clone(), &[]);
+        assert!(upgraded.needs_format_upgrade(&[]));
+        assert!(upgraded.upgrade_format_if_needed(&[])?);
+        assert!(upgraded.migration_progress().is_none());
+
+        let meta_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(texts_dir.join(META_FILENAME))?)?;
+        assert_eq!(meta_val["version"].as_u64(), Some(FORMAT_VERSION as u64));
+        assert_eq!(
+            meta_val["redaction_rule_version"].as_u64(),
+            Some(REDACTION_RULE_VERSION as u64)
+        );
+        assert_eq!(
+            meta_val["repos"]["p1"]["redaction_rule_version"].as_u64(),
+            Some(REDACTION_RULE_VERSION as u64)
+        );
+        assert_eq!(
+            meta_val["repos"]["p2"]["redaction_rule_version"].as_u64(),
+            Some(REDACTION_RULE_VERSION as u64)
+        );
+
+        let hits_p2 = upgraded.search(&["manutencao preventiva"], Some("p2"), 5, true)?;
+        assert_eq!(hits_p2.len(), 1, "p2 must survive streaming v5->v6 upgrade");
+        let hits_p1 = upgraded.search(&["tailscale"], Some("p1"), 5, true)?;
+        assert_eq!(hits_p1.len(), 1);
+        assert!(
+            !hits_p1[0].snippet.contains("ZxStreamV5Leak99"),
+            "upgraded secret leaked: {:?}",
+            hits_p1[0].snippet
+        );
+
+        let vidx = VaultIndex::open(&texts_dir)?;
+        let metas = vidx.index.load_metas()?;
+        let total_deleted: u32 = metas.segments.iter().map(|s| s.num_deleted_docs()).sum();
+        assert_eq!(
+            total_deleted, 0,
+            "streaming v5->v6 upgrade must leave 0 deleted docs on disk"
         );
         Ok(())
     }

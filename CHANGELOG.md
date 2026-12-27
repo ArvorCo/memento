@@ -5,6 +5,50 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.29] - 2026-12-27
+
+### Fixed
+
+- accelerated `code/texts` upgrades and redaction migrations by orders of magnitude while making
+  them resumable, non-blocking, bounded-memory, and observable:
+  - added sound SIMD ASCII-byte prefilters across all redaction stages and a zero-allocation
+    `needs_redaction()` fast path (using `Cow<'_, str>` inside `redact_secrets`), skipping clean
+    prose passages without running the full regex suite
+  - rewrote `TextIndex::migrate_redaction_if_needed()` to scan each project in parallel across up
+    to 8 cores **without holding the writer lock**, acquire the writer lock only per project,
+    persist per-project `redaction_rule_version` in `texts_meta.json` after every project so
+    interrupted runs resume where they left off, and allow concurrent `code index` runs to pass
+    between projects
+  - rewrote `TextIndex::upgrade_format_locked()` (`v5 -> v6`) to stream in bounded 2,000-passage
+    batches with periodic commits and bounded 32 MiB writer heap instead of buffering all passages
+    in RAM
+  - exposed live `code/texts` upgrade/migration progress in `status --json` via `active_operation`
+    (reusing the existing `OperationCheckpoint` schema)
+- expunged deleted Tantivy documents from `.store` segments on disk during redaction upgrades
+  (`ops_memory::expunge_deleted_segments`): force-merges each dirty segment individually in bounded
+  RAM (even below `LogMergePolicy`'s 20% automatic delete threshold), reloads open readers before
+  marking `redaction_rule_version` current, and immediately garbage-collects old segment files
+  across `code/tantivy`, `code/texts`, `vault.tantivy`, and `sessions/tantivy`
+- eliminated 4–51 s stalls on `preflight` and `code search` during multi-project workspace sweeps
+  and returned freed migration heap pages promptly to macOS (`malloc_zone_pressure_relief`):
+  - cross-workspace queries (`repo = None` across `> 1` indexed projects) never walk project
+    directories inline — they hand off immediately to `memento-sweep`
+  - targeted single-repo inline staleness checks enforce a hard deadline inside `scan_repo_files`
+    and never spawn `git` subprocesses inline
+  - background sweeps scan with a single low-impact thread and yield VFS I/O whenever live queries
+    are active (`active_queries` counter)
+- fixed 2 false-positive secret masks (`"mudaram a senha do wifi pra segurança"` and
+  `"gem push --key interno a.gem"`, plus sibling PT/ES/FR/DE policy and profile words)
+- bumped `REDACTION_RULE_VERSION` to `13` and added redaction for 18 additional secret formats
+  (unquoted, single-quoted, double-quoted, 0–240 char prefixes, and 4-separator same-line
+  repetition): `sops set f.yml '["pw"]' '"…"'`, `"anote: … é a senha do cofre"`,
+  `"la clave ahora es …"`, `"mot de passe : …"`, `"Passwort: …"`, `op read --session …`,
+  `az keyvault secret set … --value …`, `aws secretsmanager create-secret … --secret-string …`,
+  `gcloud auth activate-refresh-token <account> …`, `doctl auth init -t …`,
+  `netlify deploy --auth …`, `ngrok config add-authtoken …`, `tailscale up --authkey …`,
+  `wrangler secret put … <<< …`, `kubeseal --raw <<< …`,
+  `zfs create -o keylocation=prompt … <<< …`, `luksAddKey … <<< …`, and `SLACK_SIGNING=…`
+
 ## [0.4.28] - 2026-12-27
 
 ### Fixed

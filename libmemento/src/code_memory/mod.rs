@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -477,8 +478,26 @@ pub struct CodeStore {
     next_sweep: Arc<Mutex<Instant>>,
     /// Projects whose last check took longer than [`SLOW_CHECK`].
     slow_to_check: Arc<Mutex<HashSet<String>>>,
+    /// Number of active live search / preflight queries; background sweeps yield VFS I/O while
+    /// this counter is > 0 so interactive queries never stall on directory walks.
+    active_queries: Arc<AtomicUsize>,
     /// Plain-text and document files of the same projects, searchable as multilingual prose.
     texts: Arc<TextIndex>,
+}
+
+struct ActiveQueryGuard(Arc<AtomicUsize>);
+
+impl ActiveQueryGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// What a background thread needs to bring one repository up to date.
@@ -489,6 +508,7 @@ struct RefreshWorker {
     writer_lock: Arc<Mutex<()>>,
     in_flight: Arc<Mutex<HashMap<String, Vec<String>>>>,
     slow_to_check: Arc<Mutex<HashSet<String>>>,
+    active_queries: Arc<AtomicUsize>,
 }
 
 fn remember_check_time(slow_to_check: &Mutex<HashSet<String>>, repo_key: &str, took: Duration) {
@@ -515,6 +535,7 @@ impl RefreshWorker {
     }
 
     /// Compare a repository with the disk; `None` when it is up to date or no longer indexed.
+    /// Uses a single low-impact thread and yields VFS I/O whenever live queries are active.
     fn scan(
         &self,
         repo: &str,
@@ -527,13 +548,16 @@ impl RefreshWorker {
             (meta.fingerprints.clone(), meta.file_symbol_counts.clone())
         };
         let started = Instant::now();
-        let scanned = scan_repo_files(
+        let scanned = scan_repo_files_with_options(
             repo.to_owned(),
             repo_key.to_owned(),
             root.to_path_buf(),
             prev_fp,
             sym_counts.clone(),
-        );
+            None,
+            1,
+            Some(&self.active_queries),
+        )?;
         remember_check_time(&self.slow_to_check, repo_key, started.elapsed());
         let stale = !scanned.pending.is_empty() || !scanned.deleted_files.is_empty();
         stale.then_some((scanned, sym_counts))
@@ -907,6 +931,7 @@ impl CodeStore {
             backfill_in_flight: Arc::new(Mutex::new(HashSet::new())),
             next_sweep: Arc::new(Mutex::new(Instant::now())),
             slow_to_check: Arc::new(Mutex::new(HashSet::new())),
+            active_queries: Arc::new(AtomicUsize::new(0)),
             texts: Arc::new(TextIndex::new(dir.join("texts"), SKIP_DIRS)),
         };
 
@@ -1000,6 +1025,11 @@ impl CodeStore {
         let mut out: Vec<RepoMeta> = guard.repos.values().cloned().collect();
         out.sort_by(|a, b| a.repo.cmp(&b.repo));
         Ok(out)
+    }
+
+    /// Snapshot of any currently running background `code/texts` upgrade or redaction migration.
+    pub fn texts_migration_progress(&self) -> Option<crate::vault_search::TextMigrationProgress> {
+        self.texts.migration_progress()
     }
 
     /// Return informative per-project file counts and source byte totals across both the
@@ -1822,6 +1852,27 @@ impl CodeStore {
             return Ok(Vec::new());
         }
 
+        // Item 3 (0.4.29): Cross-workspace searches (`repo = None`) with > 1 indexed project
+        // MUST NEVER walk project directories inline (which can stall `preflight` / `code search`
+        // for 4-51 s under APFS VFS contention across 90+ repos). Surface any already-known
+        // in-flight warnings in O(1), offload the workspace scan to `memento-sweep`, and return
+        // immediately (< 0.1 ms, zero `stat`/`open` syscalls).
+        if wanted_raw.is_none() && targets.len() > 1 {
+            let mut stale_warnings: Vec<String> = Vec::new();
+            let mut unchecked: Vec<(String, String, PathBuf)> = Vec::with_capacity(targets.len());
+            for (repo, repo_key, root, _, _) in targets {
+                if let Ok(in_flight) = self.refresh_in_flight.lock() {
+                    if let Some(files) = in_flight.get(&repo_key) {
+                        stale_warnings.push(format_updating_files_warning(files));
+                        continue;
+                    }
+                }
+                unchecked.push((repo, repo_key, root));
+            }
+            self.sweep_in_background(unchecked);
+            return Ok(stale_warnings);
+        }
+
         let mut stale_warnings: Vec<String> = Vec::new();
         let mut any_commit = false;
         let mut deleted_keys: HashSet<String> = HashSet::new();
@@ -1848,13 +1899,24 @@ impl CodeStore {
             }
 
             let check_started = Instant::now();
-            let scanned = scan_repo_files(
+            let Some(scanned) = scan_repo_files_with_options(
                 repo.clone(),
                 repo_key.clone(),
                 root.clone(),
                 prev_fp,
                 sym_counts.clone(),
-            );
+                Some(started + budget),
+                4,
+                None,
+            ) else {
+                // Hard deadline reached inside directory walk: mark slow and offload to sweep
+                // immediately so even a huge targeted project never stalls past `budget`.
+                if let Ok(mut slow) = self.slow_to_check.lock() {
+                    slow.insert(repo_key.clone());
+                }
+                unchecked.push((repo, repo_key, root));
+                continue;
+            };
             remember_check_time(&self.slow_to_check, &repo_key, check_started.elapsed());
             if scanned.pending.is_empty() && scanned.deleted_files.is_empty() {
                 continue;
@@ -2064,6 +2126,7 @@ impl CodeStore {
             writer_lock: Arc::clone(&self.writer_lock),
             in_flight: Arc::clone(&self.refresh_in_flight),
             slow_to_check: Arc::clone(&self.slow_to_check),
+            active_queries: Arc::clone(&self.active_queries),
         }
     }
 
@@ -2115,6 +2178,13 @@ impl CodeStore {
             .spawn(move || {
                 let _finished = finished;
                 for (repo, repo_key, root) in repos {
+                    // Yield to active live queries before touching VFS metadata for the next repo.
+                    for _ in 0..50 {
+                        if worker.active_queries.load(Ordering::Acquire) == 0 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     let Some((scanned, _)) = worker.scan(&repo, &repo_key, &root) else {
                         continue;
                     };
@@ -2213,6 +2283,7 @@ impl CodeStore {
         opts: CodeSearchOptions,
     ) -> Result<CodeSearchOutcome> {
         let texts_only = kind.is_some_and(|k| k.eq_ignore_ascii_case(TEXT_KIND));
+        let _active_query = ActiveQueryGuard::enter(&self.active_queries);
         let mut outcome = if texts_only {
             let translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
             CodeSearchOutcome {
@@ -5232,10 +5303,42 @@ fn scan_repo_files(
     repo: String,
     repo_key: String,
     root: PathBuf,
-    mut prev_fingerprints: HashMap<String, String>,
+    prev_fingerprints: HashMap<String, String>,
     prev_symbol_counts: HashMap<String, usize>,
 ) -> ScannedRepo {
-    let git_head = read_git_head_fast(&root).or_else(|| read_git_head_cmd(&root));
+    scan_repo_files_with_options(
+        repo,
+        repo_key,
+        root,
+        prev_fingerprints,
+        prev_symbol_counts,
+        None,
+        8,
+        None,
+    )
+    .expect("unbounded scan_repo_files never times out")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_repo_files_with_options(
+    repo: String,
+    repo_key: String,
+    root: PathBuf,
+    mut prev_fingerprints: HashMap<String, String>,
+    prev_symbol_counts: HashMap<String, usize>,
+    deadline: Option<Instant>,
+    max_workers: usize,
+    active_queries: Option<&Arc<AtomicUsize>>,
+) -> Option<ScannedRepo> {
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return None;
+    }
+    // Never spawn a `git` subprocess inside a deadline-bounded inline search check.
+    let git_head = if deadline.is_some() {
+        read_git_head_fast(&root)
+    } else {
+        read_git_head_fast(&root).or_else(|| read_git_head_cmd(&root))
+    };
     let mut next_fingerprints = HashMap::new();
     let mut pending = Vec::new();
     let mut unindexed_ext_counts: HashMap<String, usize> = HashMap::new();
@@ -5243,11 +5346,14 @@ fn scan_repo_files(
     let mut files_unchanged = 0usize;
 
     // Partition immediate children of `root` so multi-directory repos (e.g. 4,000+ files)
-    // scan across up to 8 OS threads in parallel via `std::thread::scope` (~4-5x faster).
+    // scan across up to `max_workers` OS threads in parallel via `std::thread::scope`.
     let mut top_files: Vec<PathBuf> = Vec::new();
     let mut top_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
+        for (idx, entry) in entries.flatten().enumerate() {
+            if idx & 31 == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return None;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -5307,33 +5413,45 @@ fn scan_repo_files(
     };
 
     let mut root_batch: WalkBatch = (Vec::new(), HashMap::new());
-    for p in &top_files {
+    for (idx, p) in top_files.iter().enumerate() {
+        if idx & 31 == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return None;
+        }
         inspect_file(p, &root, &mut root_batch);
     }
 
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8)
+        .min(max_workers.max(1))
         .min(top_dirs.len().max(1));
 
     let mut all_batches: Vec<WalkBatch> = Vec::with_capacity(worker_count + 1);
     all_batches.push(root_batch);
 
+    let timed_out = AtomicBool::new(false);
     if !top_dirs.is_empty() {
         let chunk_size = top_dirs.len().div_ceil(worker_count);
         let root_ref = root.as_path();
+        let timed_out_ref = &timed_out;
         let dir_batches: Vec<WalkBatch> = std::thread::scope(|s| {
             let handles: Vec<_> = top_dirs
                 .chunks(chunk_size)
                 .map(|chunk| {
                     s.spawn(move || {
                         let mut batch: WalkBatch = (Vec::new(), HashMap::new());
+                        let mut seen_entries = 0usize;
                         for dir in chunk {
+                            if timed_out_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
                             for entry in walkdir::WalkDir::new(dir)
                                 .follow_links(false)
                                 .into_iter()
                                 .filter_entry(|e| {
+                                    if timed_out_ref.load(Ordering::Relaxed) {
+                                        return false;
+                                    }
                                     if e.depth() == 0 {
                                         return true;
                                     }
@@ -5355,6 +5473,18 @@ fn scan_repo_files(
                                     true
                                 })
                             {
+                                seen_entries += 1;
+                                if seen_entries & 31 == 0 {
+                                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                        timed_out_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    if let Some(aq) = active_queries {
+                                        if aq.load(Ordering::Acquire) > 0 {
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                }
                                 let Ok(entry) = entry else { continue };
                                 if !entry.file_type().is_file() {
                                     continue;
@@ -5397,6 +5527,9 @@ fn scan_repo_files(
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
+        if timed_out.load(Ordering::Relaxed) {
+            return None;
+        }
         all_batches.extend(dir_batches);
     }
 
@@ -5423,7 +5556,7 @@ fn scan_repo_files(
 
     let deleted_files: Vec<String> = prev_fingerprints.into_keys().collect();
 
-    ScannedRepo {
+    Some(ScannedRepo {
         repo,
         repo_key,
         root,
@@ -5435,7 +5568,7 @@ fn scan_repo_files(
         pending,
         deleted_files,
         unindexed_ext_counts,
-    }
+    })
 }
 
 fn query_exact_field(
@@ -5647,6 +5780,7 @@ fn migrate_stale_redaction_repos(
             // `file_lines_opt` is dropped right here -> O(1) file memory!
         }
 
+        let mut did_expunge = false;
         if !updates.is_empty() {
             let _wguard = match writer_lock.lock() {
                 Ok(g) => g,
@@ -5666,8 +5800,53 @@ fn migrate_stale_redaction_repos(
                     let _ = writer.add_document(symbol_to_doc(rec, body, &file_key, fields));
                 }
                 if writer.commit().is_ok() {
-                    if let Ok(guard) = inner.lock() {
-                        let _ = guard.reader.reload();
+                    // Item 2 (0.4.29): Force-merge every segment that now retains deleted (old
+                    // unmasked) docs BEFORE marking `redaction_rule_version` current, so zero
+                    // deleted unmasked docs survive in `.store` files on disk even below the
+                    // 20% automatic merge threshold.
+                    crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
+                    let _ = writer.wait_merging_threads();
+                    did_expunge = true;
+                }
+            }
+            if did_expunge {
+                if let Ok(guard) = inner.lock() {
+                    let _ = guard.reader.reload();
+                }
+                let _ = crate::ops_memory::gc_tantivy_index_dir(
+                    &dir.join("tantivy"),
+                    &index_clone,
+                    Duration::ZERO,
+                );
+            }
+        } else {
+            // Even if this repo had zero new updates under the latest rule version, expunge any
+            // leftover deleted docs from an older partial upgrade before stamping current.
+            let index_clone = inner.lock().ok().map(|guard| guard.index.clone());
+            if let Some(index_clone) = index_clone {
+                let has_deleted = index_clone
+                    .searchable_segment_metas()
+                    .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
+                if has_deleted {
+                    if let Ok(_wguard) = writer_lock.lock() {
+                        if let Ok(mut writer) =
+                            index_clone.writer_with_num_threads(1, 24 * 1024 * 1024)
+                        {
+                            writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+                            crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
+                            let _ = writer.wait_merging_threads();
+                            did_expunge = true;
+                        }
+                    }
+                    if did_expunge {
+                        if let Ok(guard) = inner.lock() {
+                            let _ = guard.reader.reload();
+                        }
+                        let _ = crate::ops_memory::gc_tantivy_index_dir(
+                            &dir.join("tantivy"),
+                            &index_clone,
+                            Duration::ZERO,
+                        );
                     }
                 }
             }
@@ -5680,13 +5859,7 @@ fn migrate_stale_redaction_repos(
             let _ = persist_meta(dir, &guard.repos);
         }
     }
-    if let Ok(guard) = inner.lock() {
-        let _ = crate::ops_memory::gc_tantivy_index_dir(
-            &dir.join("tantivy"),
-            &guard.index,
-            Duration::from_secs(60),
-        );
-    }
+    crate::ops_memory::release_os_memory();
 }
 
 fn to_records(
@@ -12210,6 +12383,184 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0429_item2_large_code_store_expunges_deleted_segments_on_redaction_upgrade() -> Result<()>
+    {
+        // Reproduce Prompt 0.4.28 Item 2: > 3,000 symbols so deleting a handful of secret docs
+        // stays far below LogMergePolicy's 20% threshold (e.g. 10 / 3,200 = 0.3%).
+        // Old segments with deleted unmasked secrets MUST be merged/expunged and deleted from disk!
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_a = tmp.path().join("big_alpha");
+        fs::create_dir_all(&repo_a)?;
+
+        // Write 3,200 clean Rust functions across 16 files (200 each) + 1 markdown file with a secret.
+        for fidx in 0..16 {
+            let mut src = String::with_capacity(8_000);
+            for sidx in 0..200 {
+                src.push_str(&format!(
+                    "pub fn compute_metric_{fidx:02}_{sidx:03}(v: i32) -> i32 {{ v + {} }}\n",
+                    fidx * 200 + sidx
+                ));
+            }
+            fs::write(repo_a.join(format!("mod_{fidx:02}.rs")), src)?;
+        }
+        fs::write(
+            repo_a.join("runbook.md"),
+            "# Runbook\n\nSecret: SLACK_SIGNING=ZxBigStoreLeak99\n",
+        )?;
+
+        {
+            let store = CodeStore::open_or_create(&store_dir)?;
+            store.index_repo(Some("big_alpha"), &repo_a)?;
+            // Inject an UNREDACTED doc into `code/tantivy` and downgrade `redaction_rule_version`,
+            // simulating an index written by 0.4.22 before SLACK_SIGNING was redacted.
+            let mut guard = store.inner.lock().unwrap();
+            let fields = guard.fields;
+            let mut writer = guard.index.writer_with_num_threads(1, 24 * 1024 * 1024)?;
+            let stale_rec = CodeSymbolRecord {
+                id: "big_alpha::runbook.md::Runbook::1".to_owned(),
+                repo: "big_alpha".to_owned(),
+                file_path: "runbook.md".to_owned(),
+                lang: "markdown".to_owned(),
+                symbol: "Runbook".to_owned(),
+                qualified_name: "Runbook".to_owned(),
+                kind: "doc".to_owned(),
+                signature: "# Runbook".to_owned(),
+                doc: "Secret: SLACK_SIGNING=ZxBigStoreLeak99".to_owned(),
+                line_start: 1,
+                line_end: 3,
+                is_test: false,
+                calls: Vec::new(),
+                imports: Vec::new(),
+                body_tokens: "secret slack signing zxbigstoreleak99".to_owned(),
+                string_tokens: "SLACK_SIGNING=ZxBigStoreLeak99".to_owned(),
+            };
+            writer.delete_term(Term::from_field_text(fields.id, &stale_rec.id));
+            writer.add_document(symbol_to_doc(
+                &stale_rec,
+                "# Runbook\n\nSecret: SLACK_SIGNING=ZxBigStoreLeak99",
+                "big_alpha::runbook.md",
+                fields,
+            ))?;
+            writer.commit()?;
+            writer.wait_merging_threads()?;
+            guard.reader.reload()?;
+            if let Some(meta) = guard.repos.get_mut("big_alpha") {
+                meta.redaction_rule_version = 9;
+            }
+            persist_meta(&store_dir, &guard.repos)?;
+        }
+
+        // Reopen: background migration runs for > 1,500 stale symbols, rewrites affected docs,
+        // AND must expunge all segments with deleted docs and delete old `.store` files on disk!
+        let reopened = CodeStore::open_or_create(&store_dir)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(repos) = reopened.repos() {
+                if repos
+                    .iter()
+                    .all(|r| r.redaction_rule_version == crate::ops_memory::REDACTION_RULE_VERSION)
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Give post-migration GC a moment if still finishing.
+        std::thread::sleep(Duration::from_millis(150));
+
+        let tantivy_dir = store_dir.join("tantivy");
+        let live_index = tantivy::Index::open_in_dir(&tantivy_dir)?;
+        let metas = live_index.load_metas()?;
+        let total_deleted: u32 = metas.segments.iter().map(|s| s.num_deleted_docs()).sum();
+        assert_eq!(
+            total_deleted, 0,
+            "Item 2: code/tantivy segments still retain {total_deleted} deleted docs (old unmasked secrets) after redaction upgrade: {:?}",
+            metas
+                .segments
+                .iter()
+                .map(|s| (s.max_doc(), s.num_deleted_docs()))
+                .collect::<Vec<_>>()
+        );
+
+        // Verify NO `.store` file on disk (even untracked orphans!) contains the old secret
+        // when decompressed!
+        let mut store_files = Vec::new();
+        for entry in fs::read_dir(&tantivy_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("store") {
+                store_files.push(path);
+            }
+        }
+        assert_eq!(
+            store_files.len(),
+            metas.segments.len(),
+            "Item 2: orphan .store files left on disk after redaction migration: {store_files:?}"
+        );
+        // Inspect EVERY doc (including checking decompressed raw store blocks via StoreReader)
+        let reader = live_index.reader()?;
+        let searcher = reader.searcher();
+        for seg in searcher.segment_readers() {
+            let store = seg.get_store_reader(16)?;
+            for doc_id in 0..seg.max_doc() {
+                let doc = store.get::<TantivyDocument>(doc_id)?;
+                let rendered = format!("{doc:?}");
+                assert!(
+                    !rendered.contains("ZxBigStoreLeak99"),
+                    "Item 2: old unmasked secret survived inside code/tantivy/*.store doc {doc_id}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0429_item3_multi_repo_workspace_search_never_blocks_on_sweep_or_disk_walk() -> Result<()>
+    {
+        // Reproduce Prompt 0.4.28 Item 3: with multiple repos indexed (e.g. a 91-project workspace),
+        // cross-repo `preflight` / `code search` (repo=None) MUST NOT block synchronously walking
+        // directories on disk — it should offload to `memento-sweep` and return immediately!
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_a = tmp.path().join("repo_a");
+        let repo_b = tmp.path().join("repo_b");
+        fs::create_dir_all(&repo_a)?;
+        fs::create_dir_all(&repo_b)?;
+
+        fs::write(repo_a.join("a.rs"), "pub fn alpha_anchor() -> i32 { 1 }\n")?;
+        fs::write(repo_b.join("b.rs"), "pub fn beta_anchor() -> i32 { 2 }\n")?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("repo_a"), &repo_a)?;
+        store.index_repo(Some("repo_b"), &repo_b)?;
+
+        // Edit a file in repo_a, then call cross-repo refresh_stale_repos(None, ...):
+        // in a multi-repo workspace it MUST NOT block inline scanning — it delegates to
+        // background sweep so search/preflight never stalls on stat/open!
+        fs::write(
+            repo_a.join("a.rs"),
+            "pub fn alpha_anchor() -> i32 { 1 }\npub fn newly_added_after_index() -> i32 { 9 }\n",
+        )?;
+        let started = Instant::now();
+        let warnings = store.refresh_stale_repos(None, Duration::from_millis(150))?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "multi-repo cross-workspace refresh_stale_repos must return immediately without inline FS walk, took {elapsed:?}"
+        );
+        assert!(
+            warnings.is_empty(),
+            "cross-repo sweep offloading must not block inline"
+        );
+        // Verify background sweep actually scheduled (`next_sweep > now`) and picks up the change!
+        assert!(
+            *store.next_sweep.lock().unwrap() > Instant::now(),
+            "multi-repo search must schedule background sweep"
+        );
         Ok(())
     }
 }

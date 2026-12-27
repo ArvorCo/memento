@@ -32,7 +32,7 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use uuid::Uuid;
 
 pub use cache::{ToolCache, ToolCacheEntry, ToolCacheStats};
-pub use redact::{redact_secrets, REDACTION_RULE_VERSION};
+pub use redact::{needs_redaction, redact_secrets, REDACTION_RULE_VERSION};
 
 /// Returns a Tantivy `LogMergePolicy` tuned for long-lived local-first indexes:
 /// merges at 6 segments per level (default 8) and expunges deleted documents once
@@ -56,6 +56,52 @@ fn is_tantivy_orphan_segment_file(fname: &str, live_ids: &HashSet<String>) -> bo
         return false;
     }
     matches!(ext, "fast" | "fieldnorm" | "idx" | "pos" | "store" | "term") || ext.ends_with(".del")
+}
+
+/// Force-merge every Tantivy segment that currently contains deleted documents, rewriting each
+/// dirty segment one at a time in bounded RAM so zero deleted (potentially unmasked) documents
+/// remain inside `.store` blocks on disk — even when the delete ratio is below `LogMergePolicy`'s
+/// 20% automatic merge threshold.
+///
+/// Returns the number of dirty segments compacted. Callers should reload any open `IndexReader`,
+/// drop the writer, and run [`gc_tantivy_index_dir`] with `Duration::ZERO` right afterward so
+/// old segment files are unlinked from disk immediately.
+pub fn expunge_deleted_segments(index: &Index, writer: &mut tantivy::IndexWriter) -> usize {
+    let Ok(metas) = index.searchable_segment_metas() else {
+        return 0;
+    };
+    let dirty_ids: Vec<tantivy::index::SegmentId> = metas
+        .into_iter()
+        .filter(|meta| meta.num_deleted_docs() > 0)
+        .map(|meta| meta.id())
+        .collect();
+    if dirty_ids.is_empty() {
+        return 0;
+    }
+    let mut compacted = 0usize;
+    for seg_id in dirty_ids {
+        if writer.merge(&[seg_id]).wait().is_ok() {
+            compacted += 1;
+        }
+    }
+    let _ = writer.garbage_collect_files().wait();
+    compacted
+}
+
+/// Ask the platform allocator to return unused free heap pages back to the OS promptly
+/// after large background index upgrades or redaction migrations.
+pub fn release_os_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all malloc zones; `goal = 0`
+        // advises the allocator to release as many idle pages as possible safely.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
 }
 
 /// Reclaim both `.managed.json`-tracked and untracked orphaned Tantivy segment files

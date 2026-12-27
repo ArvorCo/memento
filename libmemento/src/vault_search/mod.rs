@@ -38,9 +38,10 @@ use tantivy::{
 use crate::lang_stem::DetectedLang;
 use crate::ops_memory::{redact_secrets, REDACTION_RULE_VERSION};
 
+#[cfg(feature = "code-memory")]
 pub(crate) use notes::fingerprint_size_bytes;
 pub use notes::RefreshOptions;
-pub use passages::{TextHit, TextIndex, TextStats, MAX_TEXT_BYTES};
+pub use passages::{TextHit, TextIndex, TextMigrationProgress, TextStats, MAX_TEXT_BYTES};
 
 const TOKENIZER_NAME: &str = "folded";
 const UNFOLDED_TOKENIZER_NAME: &str = "unfolded";
@@ -812,16 +813,20 @@ impl VaultIndex {
         }
 
         writer.commit()?;
-        if counts.added + counts.updated > 500 {
+        if outdated {
+            crate::ops_memory::expunge_deleted_segments(&index, &mut writer);
+            let _ = writer.wait_merging_threads();
+        } else if counts.added + counts.updated > 500 {
             let _ = writer.wait_merging_threads();
         } else {
             drop(writer);
         }
-        let _ = crate::ops_memory::gc_tantivy_index_dir(
-            database,
-            &index,
-            std::time::Duration::from_secs(60),
-        );
+        let gc_age = if outdated {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs(60)
+        };
+        let _ = crate::ops_memory::gc_tantivy_index_dir(database, &index, gc_age);
 
         meta.version = NOTES_VERSION;
         meta.redaction_rule_version = REDACTION_RULE_VERSION;
