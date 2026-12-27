@@ -33,11 +33,22 @@ if [[ -f "${MARKER}" || ! -f "${FAKE_TARGET}/artifact.bin" ]]; then
 fi
 
 # 2. Above threshold WITH an active matching process -> must SKIP cleaning safely.
-# Launch a harmless background sleep with a unique command tag so pgrep matches it.
+# Launch a harmless background script whose path carries a unique sentinel name so
+# `pgrep -fl` matches it identically on both macOS (BSD pgrep) and Linux (procps).
 SENTINEL="memento_guard_active_build_$$"
-sh -c "exec -a '${SENTINEL}' sleep 30" >/dev/null 2>&1 &
+SENTINEL_SCRIPT="${TMP_ROOT}/${SENTINEL}.sh"
+cat > "${SENTINEL_SCRIPT}" <<'EOF'
+#!/usr/bin/env bash
+sleep 30
+EOF
+chmod +x "${SENTINEL_SCRIPT}"
+"${SENTINEL_SCRIPT}" >/dev/null 2>&1 &
 SLEEPER_PID=$!
 sleep 0.1
+if ! kill -0 "${SLEEPER_PID}" 2>/dev/null; then
+  echo "FAIL: sentinel process failed to start" >&2
+  exit 1
+fi
 
 TARGET_GUARD_PGREP_PATTERN="${SENTINEL}" \
 TARGET_GUARD_CLEAN_CMD="${CLEAN_CMD}" \
