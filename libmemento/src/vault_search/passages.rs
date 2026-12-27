@@ -25,6 +25,9 @@ use crate::ops_memory::redact::{redact_secrets, REDACTION_RULE_VERSION};
 
 /// Bump when passages must be rebuilt because their content or fields changed.
 const FORMAT_VERSION: u32 = 6;
+/// Oldest schema version whose Tantivy segments remain query-compatible while a background
+/// staging rebuild upgrades the index in place to [`FORMAT_VERSION`].
+const MIN_READABLE_FORMAT_VERSION: u32 = 5;
 const META_FILENAME: &str = "texts_meta.json";
 /// Larger plain-text files are data dumps (census microdata, training corpora), not texts someone reads.
 pub const MAX_TEXT_BYTES: u64 = doc_extract::MAX_TEXT_BYTES;
@@ -123,6 +126,15 @@ pub struct TextIndex {
     opened: RwLock<Option<Arc<VaultIndex>>>,
     writing: Mutex<()>,
     redaction_outdated: AtomicBool,
+    reindexing: AtomicBool,
+}
+
+struct ReindexGuard<'a>(&'a AtomicBool);
+
+impl Drop for ReindexGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl TextIndex {
@@ -133,6 +145,34 @@ impl TextIndex {
             opened: RwLock::new(None),
             writing: Mutex::new(()),
             redaction_outdated: AtomicBool::new(false),
+            reindexing: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `true` while a background format upgrade or missing-index rebuild is running.
+    pub fn is_reindexing(&self) -> bool {
+        self.reindexing.load(Ordering::Acquire)
+    }
+
+    /// Mark whether a background rebuild/upgrade is currently scheduled or running.
+    pub fn mark_reindexing(&self, active: bool) {
+        self.reindexing.store(active, Ordering::Release);
+    }
+
+    /// Returns `true` when `code/texts` needs a format upgrade (e.g. v5 -> v6 from 0.4.22)
+    /// or was missing/wiped while `repo_meta.json` still knows indexed projects.
+    pub fn needs_format_upgrade(&self, known_repos: &[(String, PathBuf)]) -> bool {
+        let path = self.dir.join(META_FILENAME);
+        if path.is_file() {
+            match fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<TextMeta>(&bytes).ok())
+            {
+                Some(meta) => meta.version != FORMAT_VERSION,
+                None => !known_repos.is_empty(),
+            }
+        } else {
+            !known_repos.is_empty()
         }
     }
 
@@ -152,17 +192,12 @@ impl TextIndex {
 
     /// Informative per-repo map of indexed relative paths -> file sizes in bytes, computed
     /// directly from `texts_meta.json` fingerprints without walking the filesystem.
+    /// Keeps reporting counts on readable legacy schema versions (e.g. v5) while a background
+    /// upgrade converts the index to [`FORMAT_VERSION`].
     pub fn repo_file_sizes(&self) -> BTreeMap<String, HashMap<String, u64>> {
-        let path = self.dir.join(META_FILENAME);
-        let Ok(bytes) = fs::read(&path) else {
+        let Some(meta) = self.read_meta_readable() else {
             return BTreeMap::new();
         };
-        let Ok(meta) = serde_json::from_slice::<TextMeta>(&bytes) else {
-            return BTreeMap::new();
-        };
-        if meta.version != FORMAT_VERSION {
-            return BTreeMap::new();
-        }
         meta.repos
             .into_iter()
             .map(|(repo, texts)| {
@@ -174,6 +209,23 @@ impl TextIndex {
                 (repo, sizes)
             })
             .collect()
+    }
+
+    /// Upgrade an older schema version (e.g. v5 -> v6) or rebuild a missing `code/texts` store
+    /// from `known_repos` into a sibling staging directory and swap atomically, preserving 100%
+    /// of existing projects with zero downtime on readable legacy indexes.
+    pub fn upgrade_format_if_needed(&self, known_repos: &[(String, PathBuf)]) -> Result<bool> {
+        self.reindexing.store(true, Ordering::Release);
+        let _guard = ReindexGuard(&self.reindexing);
+        let _writing = self
+            .writing
+            .lock()
+            .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+        if !self.needs_format_upgrade(known_repos) {
+            return Ok(false);
+        }
+        self.upgrade_format_locked(known_repos)?;
+        Ok(true)
     }
 
     /// Upgrade an existing `code/texts` index in-place when only `REDACTION_RULE_VERSION`
@@ -208,6 +260,14 @@ impl TextIndex {
             .writing
             .lock()
             .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+        if let Some(existing) = self.read_meta_any() {
+            if existing.version != FORMAT_VERSION {
+                // Convert older format (e.g. v5) to current FORMAT_VERSION FIRST while
+                // preserving every other project already in `texts_meta.json`, so running
+                // `code index` on one project NEVER wipes another project's texts!
+                self.upgrade_format_locked(repos)?;
+            }
+        }
         let (mut meta, needs_redaction_migration) = self.load_meta_for_write()?;
         if needs_redaction_migration {
             let _ = self.migrate_redaction_locked(&mut meta)?;
@@ -245,6 +305,15 @@ impl TextIndex {
             !texts.fingerprints.is_empty() || pending.iter().any(|item| &item.repo == repo)
         });
         if pending.is_empty() && removed.is_empty() {
+            if !self.dir.join(META_FILENAME).is_file() {
+                fs::create_dir_all(&self.dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+                }
+                self.save_meta(&meta)?;
+            }
             if let Ok(index) = VaultIndex::open(&self.dir) {
                 let _ = index.garbage_collect_stale_files(std::time::Duration::from_secs(60));
             }
@@ -368,7 +437,7 @@ impl TextIndex {
         if let Some(index) = self.cached()? {
             return Ok(Some(index));
         }
-        let Some(meta) = self.read_meta_readonly()? else {
+        let Some(meta) = self.read_meta_readable() else {
             return Ok(None);
         };
         if !self.dir.join("meta.json").is_file() || meta.repos.is_empty() {
@@ -378,7 +447,11 @@ impl TextIndex {
             meta.redaction_rule_version != REDACTION_RULE_VERSION,
             Ordering::Release,
         );
-        let index = Arc::new(VaultIndex::open(&self.dir)?);
+        let index = match VaultIndex::open(&self.dir) {
+            Ok(idx) => Arc::new(idx),
+            Err(_) if meta.version < FORMAT_VERSION => return Ok(None),
+            Err(err) => return Err(err),
+        };
         self.keep(Some(Arc::clone(&index)))?;
         Ok(Some(index))
     }
@@ -417,17 +490,330 @@ impl TextIndex {
         Ok(())
     }
 
+    /// Read persisted metadata regardless of `version` (used to collect preserved projects
+    /// before upgrading an older schema layout).
+    fn read_meta_any(&self) -> Option<TextMeta> {
+        let path = self.dir.join(META_FILENAME);
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<TextMeta>(&bytes).ok())
+    }
+
+    /// Read persisted metadata when its schema version is query-compatible with the current
+    /// reader (`MIN_READABLE_FORMAT_VERSION..=FORMAT_VERSION`).
+    fn read_meta_readable(&self) -> Option<TextMeta> {
+        self.read_meta_any()
+            .filter(|meta| (MIN_READABLE_FORMAT_VERSION..=FORMAT_VERSION).contains(&meta.version))
+    }
+
     /// Read persisted metadata without ever mutating or deleting `self.dir`.
     /// Returns `Some(meta)` whenever the schema `FORMAT_VERSION` matches (even when
     /// `redaction_rule_version` is older, so reads continue serving with defense-in-depth
     /// redaction until the background migration updates affected docs in-place).
     fn read_meta_readonly(&self) -> Result<Option<TextMeta>> {
-        let path = self.dir.join(META_FILENAME);
-        let stored = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<TextMeta>(&bytes).ok())
-            .filter(|meta| meta.version == FORMAT_VERSION);
-        Ok(stored)
+        Ok(self
+            .read_meta_any()
+            .filter(|meta| meta.version == FORMAT_VERSION))
+    }
+
+    /// Convert an older format (e.g. v5) or missing `code/texts` directory into a fresh
+    /// `FORMAT_VERSION` staging directory and swap it into place atomically without losing
+    /// any previously indexed project.
+    fn upgrade_format_locked(&self, extra_repos: &[(String, PathBuf)]) -> Result<()> {
+        use tantivy::schema::Value;
+
+        if let Some(current) = self.read_meta_any() {
+            if current.version == FORMAT_VERSION && self.dir.join("meta.json").is_file() {
+                return Ok(());
+            }
+        }
+
+        let old_meta = self.read_meta_any();
+        let staging_dir = self
+            .dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("texts.memento-rebuild");
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        fs::create_dir_all(&staging_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        create_index(&staging_dir, true)?;
+        let staging_index = VaultIndex::open(&staging_dir)?;
+        let mut writer: IndexWriter = staging_index
+            .index
+            .writer_with_num_threads(2, WRITER_HEAP_BYTES)?;
+        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+
+        let mut new_meta = TextMeta {
+            version: FORMAT_VERSION,
+            redaction_rule_version: REDACTION_RULE_VERSION,
+            repos: BTreeMap::new(),
+        };
+
+        let mut copied_from_legacy = false;
+        if let Some(mut old) = old_meta {
+            let old_readable = (MIN_READABLE_FORMAT_VERSION..=FORMAT_VERSION)
+                .contains(&old.version)
+                && self.dir.join("meta.json").is_file()
+                && !old.repos.is_empty();
+            if old_readable {
+                if let Ok(legacy_index) = VaultIndex::open(&self.dir) {
+                    let fields = legacy_index.fields;
+                    let searcher = legacy_index.reader.searcher();
+                    let need_redact_check = old.redaction_rule_version != REDACTION_RULE_VERSION;
+                    let mut affected_paths: HashSet<String> = HashSet::new();
+                    let mut docs_by_path: HashMap<String, Vec<(PendingText, Passage)>> =
+                        HashMap::new();
+
+                    for segment_reader in searcher.segment_readers() {
+                        let Ok(store) = segment_reader.get_store_reader(16) else {
+                            continue;
+                        };
+                        for doc_id in segment_reader.doc_ids_alive() {
+                            let Ok(doc) = store.get::<TantivyDocument>(doc_id) else {
+                                continue;
+                            };
+                            let Some(path) =
+                                doc.get_first(fields.path_exact).and_then(|v| v.as_str())
+                            else {
+                                continue;
+                            };
+                            let (repo, rel) = path.split_once('/').unwrap_or(("", path));
+                            let body = doc
+                                .get_first(fields.body)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let excerpt = doc
+                                .get_first(fields.excerpt)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if need_redact_check
+                                && (body.contains("[REDACTED_SECRET]")
+                                    || excerpt.contains("[REDACTED_SECRET]")
+                                    || redact_secrets(body).1
+                                    || redact_secrets(excerpt).1)
+                            {
+                                affected_paths.insert(path.to_owned());
+                            }
+                            let mtime = doc
+                                .get_first(fields.mtime)
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let size = doc
+                                .get_first(fields.size)
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0)
+                                .max(0) as u64;
+                            let (line_start, line_end) = fields.passage.map_or((1, 1), |pf| {
+                                let s = doc
+                                    .get_first(pf.line_start)
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(1)
+                                    .max(1) as usize;
+                                let e = doc
+                                    .get_first(pf.line_end)
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(s as i64)
+                                    .max(s as i64) as usize;
+                                (s, e)
+                            });
+                            let item = PendingText {
+                                repo: repo.to_owned(),
+                                rel: rel.to_owned(),
+                                file: PathBuf::from(path),
+                                stamp: String::new(),
+                                mtime,
+                                size,
+                            };
+                            let passage = Passage {
+                                line_start,
+                                line_end,
+                                text: body.to_owned(),
+                            };
+                            docs_by_path
+                                .entry(path.to_owned())
+                                .or_default()
+                                .push((item, passage));
+                        }
+                    }
+
+                    new_meta.repos = std::mem::take(&mut old.repos);
+                    let mut disk_reextract: Vec<PendingText> = Vec::new();
+                    let mut reextracted_paths: HashSet<String> = HashSet::new();
+                    for full_key in &affected_paths {
+                        if let Some((repo, rel)) = full_key.split_once('/') {
+                            if let Some(repo_texts) = new_meta.repos.get(repo) {
+                                let disk_file = Path::new(&repo_texts.root).join(rel);
+                                if let Ok(fs_meta) = fs::metadata(&disk_file) {
+                                    if fs_meta.is_file() && fs_meta.len() > 0 {
+                                        if let (Ok(stamp), Ok(mtime)) =
+                                            (notes::fingerprint(&fs_meta), notes::mtime(&fs_meta))
+                                        {
+                                            disk_reextract.push(PendingText {
+                                                repo: repo.to_owned(),
+                                                rel: rel.to_owned(),
+                                                file: disk_file,
+                                                stamp,
+                                                mtime,
+                                                size: fs_meta.len(),
+                                            });
+                                            reextracted_paths.insert(full_key.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (path, entries) in docs_by_path {
+                        if reextracted_paths.contains(&path) {
+                            continue;
+                        }
+                        let scrub = affected_paths.contains(&path);
+                        for (item, mut passage) in entries {
+                            if scrub {
+                                passage.text = redact_secrets(&passage.text).0;
+                            }
+                            writer.add_document(passage_doc(
+                                &staging_index,
+                                &item,
+                                &path,
+                                &passage,
+                            ))?;
+                        }
+                    }
+
+                    for batch in batches(disk_reextract) {
+                        for (item, passages) in read_batch(batch)? {
+                            let path = format!("{}/{}", item.repo, item.rel);
+                            for passage in &passages {
+                                writer.add_document(passage_doc(
+                                    &staging_index,
+                                    &item,
+                                    &path,
+                                    passage,
+                                ))?;
+                            }
+                            if let Some(texts) = new_meta.repos.get_mut(&item.repo) {
+                                texts.fingerprints.insert(item.rel, item.stamp);
+                            }
+                        }
+                    }
+
+                    copied_from_legacy = true;
+                }
+            }
+
+            // If legacy Tantivy segments couldn't be copied directly, rebuild all preserved repos
+            // from disk below.
+            if !copied_from_legacy {
+                for (repo, texts) in old.repos {
+                    let root = PathBuf::from(&texts.root);
+                    if root.is_dir() {
+                        new_meta.repos.entry(repo).or_insert_with(|| RepoTexts {
+                            root: texts.root,
+                            fingerprints: HashMap::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Also index any project known from `repo_meta.json` (or caller) that is missing from
+        // `new_meta.repos` (e.g. recovering from 0.4.23 where `code/texts` was removed) or when
+        // legacy Tantivy docs were unavailable.
+        let mut scan_targets: Vec<(String, PathBuf)> = Vec::new();
+        if !copied_from_legacy {
+            for (repo, texts) in &new_meta.repos {
+                let root = PathBuf::from(&texts.root);
+                if root.is_dir() {
+                    scan_targets.push((repo.clone(), root));
+                }
+            }
+        }
+        let mut seen_repos: HashSet<String> = new_meta.repos.keys().cloned().collect();
+        for (repo, root) in extra_repos {
+            if seen_repos.insert(repo.clone()) && root.is_dir() {
+                scan_targets.push((repo.clone(), root.clone()));
+            }
+        }
+
+        let mut pending = Vec::new();
+        for (repo, root) in scan_targets {
+            let entry = new_meta.repos.entry(repo.clone()).or_default();
+            entry.root = root.display().to_string();
+            if let Ok(scan) = scan_texts(&repo, &root, entry, self.skip_dirs) {
+                pending.extend(scan.pending);
+            }
+        }
+        for batch in batches(pending) {
+            for (item, passages) in read_batch(batch)? {
+                let path = format!("{}/{}", item.repo, item.rel);
+                writer.delete_term(Term::from_field_text(
+                    staging_index.fields.path_exact,
+                    &path,
+                ));
+                for passage in &passages {
+                    writer.add_document(passage_doc(&staging_index, &item, &path, passage))?;
+                }
+                if let Some(texts) = new_meta.repos.get_mut(&item.repo) {
+                    texts.fingerprints.insert(item.rel, item.stamp);
+                }
+            }
+            writer.commit()?;
+        }
+        new_meta
+            .repos
+            .retain(|_, texts| !texts.fingerprints.is_empty());
+
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        let tmp_meta = staging_dir.join(".texts_meta.json.tmp");
+        fs::write(&tmp_meta, serde_json::to_vec(&new_meta)?)?;
+        fs::rename(&tmp_meta, staging_dir.join(META_FILENAME))?;
+        drop(staging_index);
+
+        // Atomically swap staging directory into `self.dir` while holding `self.writing`.
+        self.keep(None)?;
+        let backup_dir = self
+            .dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("texts.memento-old");
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        let had_old = self.dir.exists();
+        if had_old {
+            if let Err(err) = fs::rename(&self.dir, &backup_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err).context("swap legacy text index directory");
+            }
+        }
+        if let Err(err) = fs::rename(&staging_dir, &self.dir) {
+            if had_old && backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &self.dir);
+            }
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err).context("promote upgraded text index directory");
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
+        self.redaction_outdated.store(false, Ordering::Release);
+        if self.dir.join("meta.json").is_file() && !new_meta.repos.is_empty() {
+            if let Ok(reopened) = VaultIndex::open(&self.dir) {
+                let _ = self.keep(Some(Arc::new(reopened)));
+            }
+        }
+        Ok(())
     }
 
     /// Load metadata for a write operation (`refresh`).
@@ -842,7 +1228,7 @@ fn read_batch(batch: Vec<PendingText>) -> Result<Vec<ReadText>> {
                 scope.spawn(move || {
                     share
                         .into_iter()
-                        .filter_map(|item| {
+                        .filter_map(|mut item| {
                             // A file that vanished or cannot be read is tried again next time.
                             let bytes = fs::read(&item.file).ok()?;
                             let extracted = std::panic::catch_unwind(|| {
@@ -851,7 +1237,17 @@ fn read_batch(batch: Vec<PendingText>) -> Result<Vec<ReadText>> {
                             .ok()
                             .flatten();
                             let passages = extracted
-                                .map(|text| split_passages(&redact_secrets(&text).0))
+                                .map(|text| {
+                                    if let Some(fm_ts) =
+                                        crate::freshness::extract_frontmatter_date_unix_at(
+                                            &text,
+                                            crate::freshness::now_unix_secs(),
+                                        )
+                                    {
+                                        item.mtime = fm_ts;
+                                    }
+                                    split_passages(&redact_secrets(&text).0)
+                                })
                                 .unwrap_or_default();
                             Some((item, passages))
                         })
@@ -1494,6 +1890,105 @@ mod tests {
             "fresher passage must have strictly higher score: top={} second={}",
             hits[0].score,
             hits[1].score
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0427_item1_v5_upgrade_preserves_both_projects_and_single_repo_refresh_never_wipes_other(
+    ) -> Result<()> {
+        let alpha = project(&[
+            ("docs/arquitetura.md", PT.as_bytes()),
+            (
+                "docs/nota_segredo.md",
+                b"Deploy config: poetry config http-basic.r app ZxLegacyV5Secret99\n",
+            ),
+        ])?;
+        let beta = project(&[
+            ("guias/operacao.md", ES.as_bytes()),
+            ("guias/manual.md", EN.as_bytes()),
+        ])?;
+        let store = tempdir()?;
+        let texts_dir = store.path().join("texts");
+
+        // Index both projects, then rewrite `texts_meta.json` to simulate a 0.4.22 store
+        // (`version: 5, redaction_rule_version: 9`).
+        let initial = TextIndex::new(texts_dir.clone(), &[]);
+        initial.refresh(
+            &[
+                ("proj_alpha".to_owned(), alpha.path().to_path_buf()),
+                ("proj_beta".to_owned(), beta.path().to_path_buf()),
+            ],
+            None,
+        )?;
+        let meta_path = texts_dir.join(META_FILENAME);
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        meta_val["version"] = serde_json::json!(5);
+        meta_val["redaction_rule_version"] = serde_json::json!(9);
+        fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        // 1. Opening a 0.4.22 (v5) store MUST still report both projects' text_files and return
+        //    hits immediately instead of empty / text_files: 0.
+        let reopened = TextIndex::new(texts_dir.clone(), &[]);
+        let sizes = reopened.repo_file_sizes();
+        assert_eq!(
+            sizes.get("proj_alpha").map(|m| m.len()),
+            Some(2),
+            "v5 store must keep reporting proj_alpha text_files in status"
+        );
+        assert_eq!(
+            sizes.get("proj_beta").map(|m| m.len()),
+            Some(2),
+            "v5 store must keep reporting proj_beta text_files in status"
+        );
+        let hits_alpha = reopened.search(&["polícia civil"], Some("proj_alpha"), 5, true)?;
+        assert_eq!(
+            hits_alpha.len(),
+            1,
+            "v5 store must remain searchable for proj_alpha before upgrade finishes"
+        );
+        let hits_beta =
+            reopened.search(&["fiscales acuerdo criminal"], Some("proj_beta"), 5, true)?;
+        assert_eq!(
+            hits_beta.len(),
+            1,
+            "v5 store must remain searchable for proj_beta before upgrade finishes"
+        );
+        // Secret in stale v5 store MUST be scrubbed on read even before upgrade completes!
+        let secret_hits =
+            reopened.search(&["deploy config poetry"], Some("proj_alpha"), 5, true)?;
+        assert!(
+            secret_hits
+                .iter()
+                .all(|h| !h.snippet.contains("ZxLegacyV5Secret99")),
+            "v5 store must scrub newly added secret formats on read: {secret_hits:?}"
+        );
+
+        // 2. Refreshing ONLY proj_alpha on a v5 store MUST upgrade to v6 WITHOUT deleting proj_beta!
+        reopened.refresh(
+            &[("proj_alpha".to_owned(), alpha.path().to_path_buf())],
+            None,
+        )?;
+        let upgraded_meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        assert_eq!(
+            upgraded_meta["version"].as_u64(),
+            Some(FORMAT_VERSION as u64),
+            "texts_meta.json must upgrade to FORMAT_VERSION={FORMAT_VERSION}"
+        );
+        assert!(
+            upgraded_meta["repos"].get("proj_alpha").is_some(),
+            "proj_alpha must be present after single-repo refresh"
+        );
+        assert!(
+            upgraded_meta["repos"].get("proj_beta").is_some(),
+            "proj_beta MUST NOT be wiped when refreshing only proj_alpha on a v5 store"
+        );
+        let hits_beta_after =
+            reopened.search(&["fiscales acuerdo criminal"], Some("proj_beta"), 5, true)?;
+        assert_eq!(
+            hits_beta_after.len(),
+            1,
+            "proj_beta texts must remain searchable after single-repo refresh of proj_alpha"
         );
         Ok(())
     }

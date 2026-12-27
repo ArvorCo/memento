@@ -75,119 +75,287 @@ pub fn blend_freshness(
     base * ((1.0 - w) + w * decay)
 }
 
-/// Extract the most recent explicit calendar date (`YYYY-MM-DD`, `YYYY_MM_DD`, `YYYY/MM/DD`,
-/// `YYYY-MM-Wnn`, or `YYYY-MM`) from a path or title, returning noon UTC Unix seconds.
-pub fn extract_explicit_date_unix(text: &str) -> Option<i64> {
+/// Tolerance above `now_secs` (1 day) for UTC vs local timezone differences before treating
+/// an explicit calendar date as a future date to be ignored in favor of filesystem `mtime`.
+pub const FUTURE_DATE_TOLERANCE_SECS: i64 = 86_400;
+
+/// Extract the most recent non-future explicit calendar date from a path, title, or YAML value,
+/// returning noon UTC Unix seconds.
+///
+/// Recognizes:
+/// - `YYYY-MM-DD`, `YYYY_MM_DD`, `YYYY/MM/DD`, `YYYY.MM.DD`, `YYYY-MM DD`
+/// - `YYYYMMDD` (8 consecutive digits bounded by non-digits)
+/// - `DD-MM-YYYY`, `DD_MM_YYYY`, `DD.MM.YYYY`, `DD/MM/YYYY`
+/// - `YYYY-MM-Wnn` (ISO week)
+/// - `YYYY-MM`, `YYYY_MM`, `YYYY/MM`
+///
+/// Any candidate date later than `now_secs + FUTURE_DATE_TOLERANCE_SECS` is ignored so future
+/// dates (e.g. `"2099-01-01"` in a roadmap title) never masquerade as freshly modified notes.
+pub fn extract_explicit_date_unix_at(text: &str, now_secs: i64) -> Option<i64> {
+    let max_secs = now_secs.saturating_add(FUTURE_DATE_TOLERANCE_SECS);
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut best: Option<NaiveDate> = None;
+    let mut best: Option<i64> = None;
+
+    let mut consider = |d: NaiveDate| {
+        if let Some(dt) = d.and_hms_opt(12, 0, 0) {
+            let ts = Utc.from_utc_datetime(&dt).timestamp();
+            if ts <= max_secs {
+                best = Some(best.map_or(ts, |cur| cur.max(ts)));
+            }
+        }
+    };
 
     let mut i = 0usize;
     while i + 6 < len {
-        // Require a non-digit boundary before the 4-digit year.
+        // Require a non-digit boundary before the date token.
         if i > 0 && bytes[i - 1].is_ascii_digit() {
             i += 1;
             continue;
         }
-        if !(bytes[i].is_ascii_digit()
+
+        // Case 1: 4-digit year first (`YYYYMMDD`, `YYYY.MM.DD`, `YYYY-MM-DD`, `YYYY-MM-Wnn`, `YYYY-MM`).
+        if bytes[i].is_ascii_digit()
             && bytes[i + 1].is_ascii_digit()
             && bytes[i + 2].is_ascii_digit()
-            && bytes[i + 3].is_ascii_digit())
+            && bytes[i + 3].is_ascii_digit()
         {
-            i += 1;
-            continue;
-        }
-        let year: i32 = match text[i..i + 4].parse() {
-            Ok(y) if (1990..=2100).contains(&y) => y,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let sep1 = bytes[i + 4];
-        if !matches!(sep1, b'-' | b'_' | b'/') {
-            i += 1;
-            continue;
-        }
-        if !(bytes[i + 5].is_ascii_digit() && bytes[i + 6].is_ascii_digit()) {
-            i += 1;
-            continue;
-        }
-        let month: u32 = match text[i + 5..i + 7].parse() {
-            Ok(m) if (1..=12).contains(&m) => m,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
+            if let Ok(year) = text[i..i + 4].parse::<i32>() {
+                if (1990..=2100).contains(&year) {
+                    // 1a. Compact `YYYYMMDD` (8 digits bounded by non-digits on both sides).
+                    if i + 8 <= len
+                        && bytes[i + 4].is_ascii_digit()
+                        && bytes[i + 5].is_ascii_digit()
+                        && bytes[i + 6].is_ascii_digit()
+                        && bytes[i + 7].is_ascii_digit()
+                        && (i + 8 == len || !bytes[i + 8].is_ascii_digit())
+                    {
+                        if let (Ok(month), Ok(day)) = (
+                            text[i + 4..i + 6].parse::<u32>(),
+                            text[i + 6..i + 8].parse::<u32>(),
+                        ) {
+                            if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+                                consider(d);
+                                i += 8;
+                                continue;
+                            }
+                        }
+                    }
 
-        // Full date: YYYY-MM-DD (or YYYY-MM DD as seen in some archive titles).
-        if i + 9 < len
-            && matches!(bytes[i + 7], b'-' | b'_' | b'/' | b' ')
+                    // 1b. Separated `YYYY[-_/.]MM...`.
+                    let sep1 = bytes[i + 4];
+                    if matches!(sep1, b'-' | b'_' | b'/' | b'.')
+                        && bytes[i + 5].is_ascii_digit()
+                        && bytes[i + 6].is_ascii_digit()
+                    {
+                        if let Ok(month) = text[i + 5..i + 7].parse::<u32>() {
+                            if (1..=12).contains(&month) {
+                                // Full date: YYYY-MM-DD, YYYY_MM_DD, YYYY/MM/DD, YYYY.MM.DD, YYYY-MM DD
+                                let sep2_ok = i + 9 < len
+                                    && if sep1 == b'.' {
+                                        bytes[i + 7] == b'.'
+                                    } else {
+                                        matches!(bytes[i + 7], b'-' | b'_' | b'/' | b' ')
+                                    };
+                                if sep2_ok
+                                    && bytes[i + 8].is_ascii_digit()
+                                    && bytes[i + 9].is_ascii_digit()
+                                    && (i + 10 == len || !bytes[i + 10].is_ascii_digit())
+                                {
+                                    if let Ok(day) = text[i + 8..i + 10].parse::<u32>() {
+                                        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+                                            consider(d);
+                                            i += 10;
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                // ISO week path: YYYY-MM-Wnn -> Monday of that ISO week.
+                                if sep1 != b'.'
+                                    && i + 10 < len
+                                    && matches!(bytes[i + 7], b'-' | b'_')
+                                    && matches!(bytes[i + 8], b'W' | b'w')
+                                    && bytes[i + 9].is_ascii_digit()
+                                    && bytes[i + 10].is_ascii_digit()
+                                {
+                                    if let Ok(week) = text[i + 9..i + 11].parse::<u32>() {
+                                        if let Some(d) = NaiveDate::from_isoywd_opt(
+                                            year,
+                                            week,
+                                            chrono::Weekday::Mon,
+                                        ) {
+                                            consider(d);
+                                            i += 11;
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                // Year-month boundary (e.g., 2024-05/note.md or 2024-05.md).
+                                // Skip dot-separated `YYYY.MM` to avoid treating version numbers as dates.
+                                if sep1 != b'.' && (i + 7 == len || !bytes[i + 7].is_ascii_digit())
+                                {
+                                    if let Some(d) = NaiveDate::from_ymd_opt(year, month, 15) {
+                                        consider(d);
+                                        i += 7;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Case 2: Day-first (`DD-MM-YYYY`, `DD_MM_YYYY`, `DD.MM.YYYY`, `DD/MM/YYYY`)
+        // or unambiguous month-first (`MM-DD-YYYY` when day > 12).
+        if i + 10 <= len
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && matches!(bytes[i + 2], b'-' | b'_' | b'.' | b'/')
+            && bytes[i + 3].is_ascii_digit()
+            && bytes[i + 4].is_ascii_digit()
+            && bytes[i + 5] == bytes[i + 2]
+            && bytes[i + 6].is_ascii_digit()
+            && bytes[i + 7].is_ascii_digit()
             && bytes[i + 8].is_ascii_digit()
             && bytes[i + 9].is_ascii_digit()
             && (i + 10 == len || !bytes[i + 10].is_ascii_digit())
         {
-            if let Ok(day) = text[i + 8..i + 10].parse::<u32>() {
-                if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
-                    best = Some(best.map_or(d, |cur| cur.max(d)));
-                    i += 10;
-                    continue;
+            if let (Ok(first), Ok(second), Ok(year)) = (
+                text[i..i + 2].parse::<u32>(),
+                text[i + 3..i + 5].parse::<u32>(),
+                text[i + 6..i + 10].parse::<i32>(),
+            ) {
+                if (1990..=2100).contains(&year) {
+                    let parsed = if (1..=31).contains(&first) && (1..=12).contains(&second) {
+                        NaiveDate::from_ymd_opt(year, second, first)
+                    } else if (1..=12).contains(&first) && (13..=31).contains(&second) {
+                        NaiveDate::from_ymd_opt(year, first, second)
+                    } else {
+                        None
+                    };
+                    if let Some(d) = parsed {
+                        consider(d);
+                        i += 10;
+                        continue;
+                    }
                 }
-            }
-        }
-
-        // ISO week path: YYYY-MM-Wnn (e.g., 2024-12-W51.md) -> map to Monday of that ISO week.
-        if i + 10 < len
-            && matches!(bytes[i + 7], b'-' | b'_')
-            && matches!(bytes[i + 8], b'W' | b'w')
-            && bytes[i + 9].is_ascii_digit()
-            && bytes[i + 10].is_ascii_digit()
-        {
-            if let Ok(week) = text[i + 9..i + 11].parse::<u32>() {
-                if let Some(d) = NaiveDate::from_isoywd_opt(year, week, chrono::Weekday::Mon) {
-                    best = Some(best.map_or(d, |cur| cur.max(d)));
-                    i += 11;
-                    continue;
-                }
-            }
-        }
-
-        // Year-month boundary (e.g., 2024-05/note.md or 2024-05.md) when no exact day follows.
-        if i + 7 == len || !bytes[i + 7].is_ascii_digit() {
-            if let Some(d) = NaiveDate::from_ymd_opt(year, month, 15) {
-                best = Some(best.map_or(d, |cur| cur.max(d)));
-                i += 7;
-                continue;
             }
         }
 
         i += 1;
     }
 
-    best.and_then(|d| {
-        d.and_hms_opt(12, 0, 0)
-            .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
-    })
+    best
 }
 
-/// Resolve the most trustworthy timestamp for a document:
-/// 1. Explicit date in `path` or `title` (protects dated archives such as `2021-04-16.md` from
-///    having their freshness inflated when a sync or restore updates filesystem `mtime`).
-/// 2. Filesystem `fallback_mtime_secs` for undated living documents (`architecture.md`, `plan.md`).
+/// Extract the most recent non-future explicit calendar date from a path or title using the
+/// current system clock.
+pub fn extract_explicit_date_unix(text: &str) -> Option<i64> {
+    extract_explicit_date_unix_at(text, now_unix_secs())
+}
+
+/// Extract the most recent non-future date from YAML frontmatter fields (`date`, `updated`,
+/// `modified`, `created`, etc.) given the raw frontmatter block (without surrounding `---`).
+pub fn extract_frontmatter_date_unix_from_yaml_at(frontmatter: &str, now_secs: i64) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for line in frontmatter.lines() {
+        // Ignore indented nested YAML keys and comments.
+        if line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let is_date_key = matches!(
+            key.as_str(),
+            "date"
+                | "data"
+                | "fecha"
+                | "updated"
+                | "updated_at"
+                | "modified"
+                | "modified_at"
+                | "last_modified"
+                | "lastmod"
+                | "created"
+                | "created_at"
+                | "date_created"
+                | "criado"
+                | "criado_em"
+                | "published"
+                | "published_at"
+                | "publish_date"
+                | "date_published"
+        );
+        if !is_date_key {
+            continue;
+        }
+        let val = raw_val.trim().trim_matches(['"', '\'', '[', ']']).trim();
+        if let Some(ts) = extract_explicit_date_unix_at(val, now_secs) {
+            best = Some(best.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+    best
+}
+
+/// Extract the most recent non-future YAML frontmatter date (`date:`, `updated:`, `created:`,
+/// etc.) from a raw Markdown document starting with `---`.
+pub fn extract_frontmatter_date_unix_at(raw_markdown: &str, now_secs: i64) -> Option<i64> {
+    let trimmed = raw_markdown.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let mut offset = first.len();
+    for line in lines {
+        if line.trim_end() == "---" {
+            return extract_frontmatter_date_unix_from_yaml_at(
+                &trimmed[first.len()..offset],
+                now_secs,
+            );
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Resolve the most trustworthy non-future timestamp for a document:
+/// 1. Explicit non-future calendar date in `path`, `title`, or YAML frontmatter (`doc_date`),
+///    protecting dated archives (e.g. `2021-04-16.md` or `date: 2023-05-17`) from having their
+///    freshness inflated when a sync or restore touches filesystem `mtime`.
+/// 2. Filesystem `fallback_mtime_secs` for undated living documents (or when all explicit dates
+///    are in the future, such as `"2099-01-01"`).
+pub fn effective_document_timestamp_at(
+    path: &str,
+    title: Option<&str>,
+    frontmatter_date_unix: Option<i64>,
+    fallback_mtime_secs: i64,
+    now_secs: i64,
+) -> i64 {
+    let max_secs = now_secs.saturating_add(FUTURE_DATE_TOLERANCE_SECS);
+    let from_path = extract_explicit_date_unix_at(path, now_secs);
+    let from_title = title.and_then(|t| extract_explicit_date_unix_at(t, now_secs));
+    let from_fm = frontmatter_date_unix.filter(|&ts| ts > 0 && ts <= max_secs);
+    [from_path, from_title, from_fm]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(fallback_mtime_secs)
+}
+
+/// Resolve the most trustworthy timestamp for a document using the current system clock.
 pub fn effective_document_timestamp(
     path: &str,
     title: Option<&str>,
     fallback_mtime_secs: i64,
 ) -> i64 {
-    let from_path = extract_explicit_date_unix(path);
-    let from_title = title.and_then(extract_explicit_date_unix);
-    match (from_path, from_title) {
-        (Some(a), Some(b)) => a.max(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => fallback_mtime_secs,
-    }
+    effective_document_timestamp_at(path, title, None, fallback_mtime_secs, now_unix_secs())
 }
 
 /// Convert a Unix timestamp (seconds) into a sortable calendar ordinal (`year*372 + month*31 + day`).
@@ -270,6 +438,64 @@ mod tests {
         assert_eq!(
             fingerprint_mtime_secs("v2:SystemTime { tv_sec: 1791457283, tv_nsec: 941 }:3598:1:2:3"),
             Some(1_791_457_283)
+        );
+    }
+
+    #[test]
+    fn tdd_0427_item3_extended_date_formats_frontmatter_and_future_date_ignored() {
+        // Target date: 2023-05-17 12:00:00 UTC
+        let expected = NaiveDate::from_ymd_opt(2023, 5, 17)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let expected_ts = Utc.from_utc_datetime(&expected).timestamp();
+        let now = 1_800_000_000i64; // 2027-01-15
+
+        // Newly required formats from Prompt 0.4.26 item 3:
+        assert_eq!(
+            extract_explicit_date_unix("20230517 nota.md"),
+            Some(expected_ts),
+            "compact YYYYMMDD must be recognized"
+        );
+        assert_eq!(
+            extract_explicit_date_unix("17-05-2023 nota.md"),
+            Some(expected_ts),
+            "DD-MM-YYYY must be recognized"
+        );
+        assert_eq!(
+            extract_explicit_date_unix("2023.05.17 nota.md"),
+            Some(expected_ts),
+            "YYYY.MM.DD must be recognized"
+        );
+
+        // Existing formats MUST keep working:
+        for existing in ["2023-05-17 nota.md", "2023_05_17 nota.md", "2023/05/17.md"] {
+            assert_eq!(
+                extract_explicit_date_unix(existing),
+                Some(expected_ts),
+                "existing format {existing:?} must keep working"
+            );
+        }
+        assert!(extract_explicit_date_unix("2023-05 nota.md").is_some());
+        assert!(extract_explicit_date_unix("2023/05/nota.md").is_some());
+
+        // Future date in title/path MUST be ignored and fall back to mtime!
+        let mtime_900d_ago = now - 900 * 86_400;
+        let mtime_5d_ago = now - 5 * 86_400;
+        let future_eff = effective_document_timestamp(
+            "notes/roadmap.md",
+            Some("Plano 2099-01-01"),
+            mtime_900d_ago,
+        );
+        let recent_eff =
+            effective_document_timestamp("notes/atual.md", Some("Nota atual"), mtime_5d_ago);
+        assert_eq!(
+            future_eff, mtime_900d_ago,
+            "future date 2099-01-01 must be ignored in favor of filesystem mtime"
+        );
+        assert!(
+            recent_eff > future_eff,
+            "5-day-old note must beat 900-day-old note carrying future date 2099-01-01"
         );
     }
 }

@@ -519,6 +519,7 @@ pub fn search_vault_root(
     let std_root = canonical_or_existing(vault_root)?;
     let (walked, _) = walk_vault_markdown_files(&std_root);
     let limit = limit.clamp(1, 100);
+    let now_secs = crate::freshness::now_unix_secs();
 
     let mut scored: Vec<(f64, VaultSearchHit)> = Vec::new();
     for wf in walked {
@@ -567,10 +568,33 @@ pub fn search_vault_root(
         }
         let coverage = matched_terms as f64 / q_terms.len() as f64;
         let total = raw_score * (0.6 + 0.4 * coverage);
-        let norm_score = (total / (total + 6.0)).clamp(0.01, 1.0);
+        let fm_date = crate::freshness::extract_frontmatter_date_unix_at(&raw_text, now_secs);
+        let eff_ts = crate::freshness::effective_document_timestamp_at(
+            &note.relative_path,
+            Some(&note.title),
+            fm_date,
+            wf.mtime_secs,
+            now_secs,
+        );
+        let blended_total = crate::freshness::blend_freshness(
+            total,
+            eff_ts,
+            now_secs,
+            crate::freshness::VAULT_HALF_LIFE_DAYS,
+            crate::freshness::VAULT_FRESHNESS_WEIGHT,
+        );
+        let base_norm = (total / (total + 6.0)).clamp(0.01, 1.0);
+        let norm_score = crate::freshness::blend_freshness(
+            base_norm,
+            eff_ts,
+            now_secs,
+            crate::freshness::VAULT_HALF_LIFE_DAYS,
+            crate::freshness::VAULT_FRESHNESS_WEIGHT,
+        )
+        .clamp(0.01, 1.0);
         let snippet = extract_best_snippet(&scrub_text(&raw_text), &q_terms);
         scored.push((
-            total,
+            blended_total,
             VaultSearchHit {
                 node_id: note.id,
                 title: note.title,
@@ -3107,6 +3131,86 @@ mod tests {
             snap.nodes[0].title.contains("[REDACTED_SECRET]"),
             "Item 1a: refreshed title must contain [REDACTED_SECRET]: {:?}",
             snap.nodes[0].title
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0427_item2_search_vault_root_applies_freshness_frontmatter_and_ignores_future_dates(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path();
+        let body = "Relatório consolidado de arquitetura distribuída para sincronização local.";
+
+        // 1. Alphabetically FIRST, old mtime (2024 / 700 days ago)
+        let old_note = vault.join("a_2024_relatorio.md");
+        fs::write(&old_note, format!("# Relatório\n\n{body}\n"))?;
+        let old_700d = std::time::SystemTime::now() - std::time::Duration::from_secs(700 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&old_note)?
+            .set_modified(old_700d)?;
+
+        // 2. Alphabetically SECOND, dated 2023-05-17 via Obsidian frontmatter `date:` but touched TODAY by sync!
+        let fm_old = vault.join("b_frontmatter_antigo.md");
+        fs::write(
+            &fm_old,
+            format!("---\ntitle: Relatório\ndate: 2023-05-17\n---\n\n{body}\n"),
+        )?;
+
+        // 3. Alphabetically THIRD, 900 days old with a FUTURE date `2099-01-01` in its title!
+        let future_old = vault.join("c_futuro_antigo.md");
+        fs::write(&future_old, format!("# Relatório 2099-01-01\n\n{body}\n"))?;
+        let old_900d = std::time::SystemTime::now() - std::time::Duration::from_secs(900 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&future_old)?
+            .set_modified(old_900d)?;
+
+        // 4. Alphabetically LAST, modified yesterday (1 day ago) — MUST WIN #1 with strictly higher score!
+        let fresh_note = vault.join("z_ontem_relatorio.md");
+        fs::write(&fresh_note, format!("# Relatório\n\n{body}\n"))?;
+        let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&fresh_note)?
+            .set_modified(yesterday)?;
+
+        let hits = search_vault_root(vault, "arquitetura distribuída sincronização", 10)?;
+        assert_eq!(hits.len(), 4);
+        let paths: Vec<&str> = hits.iter().map(|h| h.relative_path.as_str()).collect();
+        assert_eq!(
+            paths[0],
+            "z_ontem_relatorio.md",
+            "search_vault_root (--path / --vault) must rank yesterday's note #1 over older/sync-touched/future-dated notes: {paths:?}"
+        );
+        let fresh_score = hits[0].score;
+        let old_2024_score = hits
+            .iter()
+            .find(|h| h.relative_path == "a_2024_relatorio.md")
+            .unwrap()
+            .score;
+        let fm_score = hits
+            .iter()
+            .find(|h| h.relative_path == "b_frontmatter_antigo.md")
+            .unwrap()
+            .score;
+        let future_score = hits
+            .iter()
+            .find(|h| h.relative_path == "c_futuro_antigo.md")
+            .unwrap()
+            .score;
+        assert!(
+            fresh_score > old_2024_score,
+            "yesterday's note ({fresh_score}) must strictly outscore 2024 note ({old_2024_score})"
+        );
+        assert!(
+            fresh_score > fm_score,
+            "yesterday's note ({fresh_score}) must strictly outscore sync-touched frontmatter 2023-05-17 note ({fm_score})"
+        );
+        assert!(
+            fresh_score > future_score,
+            "yesterday's note ({fresh_score}) must strictly outscore 900d-old note with future date 2099-01-01 ({future_score})"
         );
         Ok(())
     }

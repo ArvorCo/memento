@@ -49,7 +49,7 @@ const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 /// Raise it when the index schema/layout changes, so that every note is read again.
-const NOTES_VERSION: u32 = 6;
+const NOTES_VERSION: u32 = 7;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Refresh {
@@ -90,6 +90,10 @@ struct VaultFields {
     links_target_ci: Field,
     links: Field,
     mtime: Field,
+    /// Optional explicit frontmatter document date (`date:`, `updated:`, `created:`, etc.)
+    /// stored on vault notes so freshness scoring honors Obsidian frontmatter dates without
+    /// altering raw filesystem `mtime` sorting.
+    doc_date: Option<Field>,
     links_count: Field,
     size: Field,
     excerpt: Field,
@@ -201,6 +205,7 @@ fn build_schema(passages: bool) -> (Schema, VaultFields) {
     let links_target_ci = builder.add_text_field("links_target_ci", STRING);
     let links = builder.add_text_field("links", STORED);
     let mtime = builder.add_i64_field("mtime", INDEXED | FAST | STORED);
+    let doc_date = (!passages).then(|| builder.add_i64_field("doc_date", STORED));
     let links_count = builder.add_i64_field("links_count", INDEXED | FAST | STORED);
     let size = builder.add_i64_field("size", INDEXED | FAST | STORED);
     let excerpt = builder.add_text_field("excerpt", STORED);
@@ -231,6 +236,7 @@ fn build_schema(passages: bool) -> (Schema, VaultFields) {
         links_target_ci,
         links,
         mtime,
+        doc_date,
         links_count,
         size,
         excerpt,
@@ -265,6 +271,7 @@ fn fields_from_schema(schema: &Schema) -> Result<VaultFields> {
         links_target_ci: f("links_target_ci")?,
         links: f("links")?,
         mtime: f("mtime")?,
+        doc_date: schema.get_field("doc_date").ok(),
         links_count: f("links_count")?,
         size: f("size")?,
         excerpt: f("excerpt")?,
@@ -325,6 +332,7 @@ pub struct Note {
     pub tags: Vec<String>,
     pub links: Vec<String>,
     pub mtime: i64,
+    doc_date: Option<i64>,
     pub size: i64,
     pub excerpt: String,
     pub title_match: Option<String>,
@@ -766,6 +774,9 @@ impl VaultIndex {
                 doc.add_text(fields.links_target_ci, target.to_lowercase());
             }
             doc.add_i64(fields.mtime, parsed.mtime);
+            if let (Some(field), Some(ts)) = (fields.doc_date, parsed.doc_date) {
+                doc.add_i64(field, ts);
+            }
             doc.add_i64(fields.links_count, parsed.links_count as i64);
             doc.add_i64(fields.size, parsed.size as i64);
             doc.add_text(fields.excerpt, &parsed.excerpt);
@@ -1001,6 +1012,7 @@ impl VaultIndex {
         .ok()?;
         note.title = parsed.title;
         note.excerpt = parsed.excerpt;
+        note.doc_date = parsed.doc_date;
         Some(parsed.body)
     }
 
@@ -1359,10 +1371,12 @@ impl VaultIndex {
                 + exact_bonus
                 + link_bonus)
                 .clamp(0.0, 1.0);
-            let eff_ts = crate::freshness::effective_document_timestamp(
+            let eff_ts = crate::freshness::effective_document_timestamp_at(
                 &note.path,
                 Some(&note.title),
+                note.doc_date,
                 note.mtime,
+                now_secs,
             );
             let final_score = crate::freshness::blend_freshness(
                 base_score,
@@ -2352,6 +2366,11 @@ impl VaultIndex {
             tags: all_str(self.fields.tags_exact),
             links: all_str(self.fields.links),
             mtime: first_i64(self.fields.mtime),
+            doc_date: self
+                .fields
+                .doc_date
+                .and_then(|f| doc.get_first(f).and_then(|v| v.as_i64()))
+                .filter(|&ts| ts > 0),
             size: first_i64(self.fields.size),
             excerpt: redact_secrets(&first_str(self.fields.excerpt)).0,
             title_match: None,
@@ -2526,10 +2545,12 @@ fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::T
             bonus += 0.08 * (matched as f64 / content_terms.len() as f64);
         }
         let boosted = (base + bonus).min(1.0);
-        let eff_ts = crate::freshness::effective_document_timestamp(
+        let eff_ts = crate::freshness::effective_document_timestamp_at(
             &note.path,
             Some(&note.title),
+            note.doc_date,
             note.mtime,
+            now_secs,
         );
         let scored = crate::freshness::blend_freshness(
             boosted,
@@ -3270,6 +3291,79 @@ mod tests {
         assert!(
             hybrid[0].score.unwrap_or(0.0) > hybrid[1].score.unwrap_or(0.0),
             "fresher note must have strictly higher hybrid score than older equal"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0427_item3_indexed_vault_uses_frontmatter_date_and_ignores_future_date() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("db");
+        fs::create_dir_all(vault.join("notes"))?;
+
+        let body = "Procedimento operacional de contingência para falha de replicação primária.";
+
+        // Alphabetically FIRST, Obsidian frontmatter `date: 2023-05-17`, touched TODAY by sync!
+        fs::write(
+            vault.join("notes/a_frontmatter_2023.md"),
+            format!(
+                "---\ntitle: Contingência\ndate: 2023-05-17\n---\n\n# Contingência\n\n{body}\n"
+            ),
+        )?;
+
+        // Alphabetically SECOND, compact YYYYMMDD filename touched today by sync!
+        fs::write(
+            vault.join("notes/20230517 nota.md"),
+            format!("# Contingência\n\n{body}\n"),
+        )?;
+
+        // Alphabetically THIRD, 900d old file with future date `2099-01-01` in title!
+        let future_path = vault.join("notes/c_futuro.md");
+        fs::write(
+            &future_path,
+            format!("# Contingência 2099-01-01\n\n{body}\n"),
+        )?;
+        let old_900d = std::time::SystemTime::now() - std::time::Duration::from_secs(900 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&future_path)?
+            .set_modified(old_900d)?;
+
+        // Alphabetically LAST, 5 days old (real recent note) — MUST beat all three above!
+        let recent_path = vault.join("notes/z_recente.md");
+        fs::write(&recent_path, format!("# Contingência\n\n{body}\n"))?;
+        let old_5d = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&recent_path)?
+            .set_modified(old_5d)?;
+
+        VaultIndex::refresh(&db, &vault)?;
+        let index = VaultIndex::open(&db)?;
+
+        let page = index.search_paged(
+            "contingência falha replicação primária",
+            &Filters::default(),
+            None,
+            None,
+            0,
+            Some(10),
+            false,
+        )?;
+        let paths: Vec<&str> = page.notes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            paths.first().copied(),
+            Some("notes/z_recente.md"),
+            "indexed vault search must beat sync-touched frontmatter 2023-05-17, YYYYMMDD, and future-dated notes: {paths:?}"
+        );
+        let hybrid =
+            index.search_hybrid_question("contingência falha replicação primária", &[], 10)?;
+        let hpaths: Vec<&str> = hybrid.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            hpaths.first().copied(),
+            Some("notes/z_recente.md"),
+            "hybrid vault search must beat sync-touched frontmatter 2023-05-17, YYYYMMDD, and future-dated notes: {hpaths:?}"
         );
         Ok(())
     }

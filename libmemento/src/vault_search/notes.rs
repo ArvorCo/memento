@@ -243,6 +243,7 @@ pub(super) struct ParsedNoteOwned {
     pub body: String,
     pub excerpt: String,
     pub mtime: i64,
+    pub doc_date: Option<i64>,
     pub stamp: String,
     pub size: u64,
 }
@@ -259,6 +260,7 @@ pub(super) fn parse_owned(
     let tags_text = parsed.tags.join(" ");
     let links_json = serde_json::to_string(&parsed.links)?;
     let links_count = parsed.links.len();
+    let doc_date = parsed.doc_date;
     Ok(ParsedNoteOwned {
         title: parsed.title,
         dir: parsed.dir.to_owned(),
@@ -271,6 +273,7 @@ pub(super) fn parse_owned(
         excerpt: parsed.excerpt,
         path,
         mtime,
+        doc_date,
         stamp,
         size,
     })
@@ -284,15 +287,28 @@ pub(super) struct ParsedNote<'a> {
     pub links: Vec<String>,
     pub body: &'a str,
     pub excerpt: String,
+    pub doc_date: Option<i64>,
 }
 
 pub(super) fn parse<'a>(path: &'a str, content: &'a str) -> ParsedNote<'a> {
     let content = content.trim_start_matches('\u{feff}');
     let (frontmatter, body) = split_frontmatter(content);
     let mut tags = BTreeSet::new();
+    let mut fm_title: Option<&str> = None;
     let mut in_tags = false;
     for line in frontmatter.lines() {
         let trimmed = line.trim();
+        if !line.starts_with([' ', '\t']) {
+            if let Some(raw_title) = trimmed
+                .strip_prefix("title:")
+                .or_else(|| trimmed.strip_prefix("Title:"))
+            {
+                let t = raw_title.trim().trim_matches(['"', '\'']).trim();
+                if !t.is_empty() && fm_title.is_none() {
+                    fm_title = Some(t);
+                }
+            }
+        }
         let value = if let Some(value) = trimmed.strip_prefix("tags:") {
             in_tags = true;
             value
@@ -309,6 +325,14 @@ pub(super) fn parse<'a>(path: &'a str, content: &'a str) -> ParsedNote<'a> {
                 .map(str::to_owned),
         );
     }
+    let doc_date = if frontmatter.is_empty() {
+        None
+    } else {
+        crate::freshness::extract_frontmatter_date_unix_from_yaml_at(
+            frontmatter,
+            crate::freshness::now_unix_secs(),
+        )
+    };
     let links: BTreeSet<_> = extract_wikilinks(path, body)
         .into_iter()
         .map(|link| link.target)
@@ -320,7 +344,7 @@ pub(super) fn parse<'a>(path: &'a str, content: &'a str) -> ParsedNote<'a> {
             .map(str::trim)
             .filter(|title| !title.is_empty())
     });
-    let title = title.unwrap_or_else(|| {
+    let title = title.or(fm_title).unwrap_or_else(|| {
         Path::new(path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -345,6 +369,7 @@ pub(super) fn parse<'a>(path: &'a str, content: &'a str) -> ParsedNote<'a> {
             .chars()
             .take(500)
             .collect(),
+        doc_date,
     }
 }
 

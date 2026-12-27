@@ -153,6 +153,13 @@ fn ensure_http_auth_token(data_dir: &std::path::Path) -> Result<String> {
     Ok(token)
 }
 
+fn rotate_external_daemon_logs(dir: &Path, max_bytes: u64, max_backups: usize) {
+    for filename in ["launchd.log", "mementod.log"] {
+        let log_path = dir.join(filename);
+        let _ = log_rotate::rotate_in_place_if_needed(&log_path, max_bytes, max_backups);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -173,9 +180,8 @@ async fn main() -> Result<()> {
             .with_writer(writer)
             .init();
     } else {
-        // Rotate externally-attached launchd.log (if present and over cap) before emitting startup logs.
-        let launchd_log = dir.join("launchd.log");
-        let _ = log_rotate::rotate_in_place_if_needed(&launchd_log, log_max_bytes, log_max_backups);
+        // Rotate externally-attached daemon logs (if present and over cap) before emitting startup logs.
+        rotate_external_daemon_logs(&dir, log_max_bytes, log_max_backups);
         tracing_subscriber::fmt()
             .with_env_filter(log_rotate::env_filter_from_env())
             .init();
@@ -297,17 +303,18 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Periodically rotate launchd.log if mementod runs under launchd without --log-file.
+    // Periodically rotate externally-attached daemon logs (`launchd.log`, `mementod.log`) when
+    // mementod runs without `--log-file` (e.g. under launchd or manual shell redirection).
     if explicit_log_file.is_none() {
-        let launchd_log = dir.join("launchd.log");
+        let log_dir = dir.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let path = launchd_log.clone();
+                let dir_bg = log_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    log_rotate::rotate_in_place_if_needed(&path, log_max_bytes, log_max_backups)
+                    rotate_external_daemon_logs(&dir_bg, log_max_bytes, log_max_backups);
                 })
                 .await;
             }
@@ -394,5 +401,29 @@ mod tests {
 
         assert!(!socket_path.exists());
         assert!(!pid_path.exists());
+    }
+
+    #[test]
+    fn tdd_0427_item6_external_log_rotation_rotates_both_launchd_and_mementod_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let launchd_log = temp.path().join("launchd.log");
+        let mementod_log = temp.path().join("mementod.log");
+        let payload = vec![b'X'; 4096];
+        fs::write(&launchd_log, &payload).unwrap();
+        fs::write(&mementod_log, &payload).unwrap();
+
+        rotate_external_daemon_logs(temp.path(), 2048, 3);
+
+        assert_eq!(fs::metadata(&launchd_log).unwrap().len(), 0);
+        assert!(temp.path().join("launchd.log.1").is_file());
+        assert_eq!(
+            fs::metadata(&mementod_log).unwrap().len(),
+            0,
+            "mementod.log over cap must be truncated during external log rotation"
+        );
+        assert!(
+            temp.path().join("mementod.log.1").is_file(),
+            "mementod.log.1 backup must be created on rotation"
+        );
     }
 }

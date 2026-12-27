@@ -179,7 +179,15 @@ impl RotatingState {
             let first = backup_path(&self.path, 1);
             if self.current_len > self.max_bytes {
                 copy_tail_capped(&self.path, &first, self.max_bytes)?;
-                let _ = fs::remove_file(&self.path);
+                let trunc = OpenOptions::new().write(true).open(&self.path)?;
+                trunc.set_len(0)?;
+                drop(trunc);
+                self.file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                self.current_len = 0;
+                return Ok(());
             } else {
                 fs::rename(&self.path, &first)?;
             }

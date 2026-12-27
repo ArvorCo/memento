@@ -52,11 +52,7 @@ pub fn start_daemon() -> Result<()> {
 
     #[cfg(unix)]
     {
-        let command = format!(
-            "nohup {} --foreground >> {} 2>&1 &",
-            shell_quote(exe.to_string_lossy().as_ref()),
-            shell_quote(log_path.to_string_lossy().as_ref())
-        );
+        let command = build_unix_daemon_launch_command(&exe, &log_path);
         std::process::Command::new("sh")
             .arg("-lc")
             .arg(command)
@@ -69,26 +65,18 @@ pub fn start_daemon() -> Result<()> {
 
     #[cfg(windows)]
     {
-        use std::fs::OpenOptions;
         use std::os::windows::process::CommandExt;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-        let stdout = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("Failed to open daemon log {}", log_path.display()))?;
-        let stderr = stdout
-            .try_clone()
-            .context("Failed to clone daemon log handle")?;
         let mut command = std::process::Command::new(exe);
         command
             .arg("--foreground")
+            .env("MEMENTO_LOG_FILE", &log_path)
             .stdin(std::process::Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .spawn()
             .context("Failed to start mementod")?;
@@ -244,6 +232,16 @@ fn which_mementod() -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
+fn build_unix_daemon_launch_command(exe: &std::path::Path, log_path: &std::path::Path) -> String {
+    let exe_q = shell_quote(exe.to_string_lossy().as_ref());
+    let log_q = shell_quote(log_path.to_string_lossy().as_ref());
+    // Pass `MEMENTO_LOG_FILE` (instead of a CLI flag) so mementod 0.4.24+ activates
+    // RotatingLogWriter immediately on startup and on every write while remaining 100%
+    // backward-compatible if an older mementod binary is invoked.
+    format!("MEMENTO_LOG_FILE={log_q} nohup {exe_q} --foreground >> {log_q} 2>&1 &")
+}
+
+#[cfg(unix)]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -321,5 +319,18 @@ mod tests {
     #[test]
     fn current_process_is_reported_alive() {
         assert!(process_is_alive(std::process::id() as i32));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tdd_0427_item6_cli_daemon_launcher_passes_log_file_for_rotation() {
+        let cmd = super::build_unix_daemon_launch_command(
+            std::path::Path::new("/usr/local/bin/mementod"),
+            std::path::Path::new("/tmp/memento-data/mementod.log"),
+        );
+        assert!(
+            cmd.contains("MEMENTO_LOG_FILE='/tmp/memento-data/mementod.log'"),
+            "CLI daemon launcher must set MEMENTO_LOG_FILE so mementod rotates mementod.log: {cmd}"
+        );
     }
 }

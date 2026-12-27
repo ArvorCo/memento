@@ -919,12 +919,26 @@ impl CodeStore {
             );
         }
 
-        let texts_needs_redact_upgrade = store.texts.is_redaction_outdated();
-        if !stale_redact_keys.is_empty() || texts_needs_redact_upgrade {
-            if !stale_redact_keys.is_empty()
-                && total_stale_syms <= 1_500
-                && !texts_needs_redact_upgrade
-            {
+        let known_repos: Vec<(String, PathBuf)> = store
+            .inner
+            .lock()
+            .map(|guard| {
+                guard
+                    .repos
+                    .values()
+                    .map(|r| (r.repo.clone(), PathBuf::from(&r.root)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let texts_needs_format_upgrade = store.texts.needs_format_upgrade(&known_repos);
+        let texts_needs_redact_upgrade =
+            !texts_needs_format_upgrade && store.texts.is_redaction_outdated();
+        if texts_needs_format_upgrade {
+            store.texts.mark_reindexing(true);
+        }
+        let mut bg_stale_redact_keys = Vec::new();
+        if !stale_redact_keys.is_empty() {
+            if total_stale_syms <= 1_500 {
                 migrate_stale_redaction_repos(
                     &store.dir,
                     &store.inner,
@@ -932,25 +946,37 @@ impl CodeStore {
                     stale_redact_keys,
                 );
             } else {
-                let dir_bg = store.dir.clone();
-                let inner_bg = Arc::clone(&store.inner);
-                let writer_bg = Arc::clone(&store.writer_lock);
-                let texts_bg = Arc::clone(&store.texts);
-                let _ = std::thread::Builder::new()
-                    .name("memento-code-redact-migrate".into())
-                    .spawn(move || {
-                        if !stale_redact_keys.is_empty() {
-                            migrate_stale_redaction_repos(
-                                &dir_bg,
-                                &inner_bg,
-                                &writer_bg,
-                                stale_redact_keys,
-                            );
-                        }
-                        if texts_needs_redact_upgrade {
-                            let _ = texts_bg.migrate_redaction_if_needed();
-                        }
-                    });
+                bg_stale_redact_keys = stale_redact_keys;
+            }
+        }
+        if !bg_stale_redact_keys.is_empty()
+            || texts_needs_format_upgrade
+            || texts_needs_redact_upgrade
+        {
+            let dir_bg = store.dir.clone();
+            let inner_bg = Arc::clone(&store.inner);
+            let writer_bg = Arc::clone(&store.writer_lock);
+            let texts_bg = Arc::clone(&store.texts);
+            if std::thread::Builder::new()
+                .name("memento-code-redact-migrate".into())
+                .spawn(move || {
+                    if !bg_stale_redact_keys.is_empty() {
+                        migrate_stale_redaction_repos(
+                            &dir_bg,
+                            &inner_bg,
+                            &writer_bg,
+                            bg_stale_redact_keys,
+                        );
+                    }
+                    if texts_needs_format_upgrade {
+                        let _ = texts_bg.upgrade_format_if_needed(&known_repos);
+                    } else if texts_needs_redact_upgrade {
+                        let _ = texts_bg.migrate_redaction_if_needed();
+                    }
+                })
+                .is_err()
+            {
+                store.texts.mark_reindexing(false);
             }
         }
 
@@ -2227,7 +2253,11 @@ impl CodeStore {
             .texts
             .search(&wordings, repo_name.as_deref(), count, relaxed)?;
         if texts_only && outcome.texts.is_empty() {
-            outcome.notice = Some("nenhum texto encontrado".to_owned());
+            outcome.notice = Some(if self.texts.is_reindexing() {
+                "textos sendo reindexados".to_owned()
+            } else {
+                "nenhum texto encontrado".to_owned()
+            });
         }
         if let Some(timings) = outcome.timings.as_mut() {
             timings.texts_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -11909,6 +11939,170 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
                 .map(|h| (&h.file_path, h.score))
                 .collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0427_item1_codestore_upgrade_from_v5_and_missing_texts_auto_recovers_both_projects(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_a = tmp.path().join("alpha");
+        let repo_b = tmp.path().join("beta");
+        fs::create_dir_all(&repo_a)?;
+        fs::create_dir_all(&repo_b)?;
+
+        fs::write(repo_a.join("lib.rs"), "pub fn alpha_fn() -> i32 { 1 }\n")?;
+        fs::write(
+            repo_a.join("guia_alpha.md"),
+            "# Alpha\n\nManual de calibração térmica das turbinas hidráulicas.\n",
+        )?;
+        fs::write(repo_b.join("lib.rs"), "pub fn beta_fn() -> i32 { 2 }\n")?;
+        fs::write(
+            repo_b.join("guia_beta.md"),
+            "# Beta\n\nProtocolo de auditoria ferroviária no corredor sul.\n",
+        )?;
+
+        {
+            let store = CodeStore::open_or_create(&store_dir)?;
+            store.index_repo(Some("alpha"), &repo_a)?;
+            store.index_repo(Some("beta"), &repo_b)?;
+        }
+
+        // Simulate a 0.4.22 store (`texts_meta.json` at version 5, redaction_rule_version 9).
+        let texts_meta_path = store_dir.join("texts").join("texts_meta.json");
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&texts_meta_path)?)?;
+        meta_val["version"] = serde_json::json!(5);
+        meta_val["redaction_rule_version"] = serde_json::json!(9);
+        fs::write(&texts_meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        // Re-open on 0.4.27: BOTH projects must report text_files > 0 immediately AND be
+        // searchable immediately, then automatically upgrade to version 6 in the background!
+        let reopened = CodeStore::open_or_create(&store_dir)?;
+        let disk_stats = reopened.project_disk_stats()?;
+        let alpha_stat = disk_stats
+            .iter()
+            .find(|s| s.repo == "alpha")
+            .expect("alpha stat");
+        let beta_stat = disk_stats
+            .iter()
+            .find(|s| s.repo == "beta")
+            .expect("beta stat");
+        assert_eq!(
+            alpha_stat.text_files, 1,
+            "alpha text_files must not drop to 0 on v5 upgrade"
+        );
+        assert_eq!(
+            beta_stat.text_files, 1,
+            "beta text_files must not drop to 0 on v5 upgrade"
+        );
+
+        let opts = CodeSearchOptions {
+            include_texts: true,
+            ..Default::default()
+        };
+        let alpha_hits = reopened.search_rich_with_options(
+            "calibração térmica turbinas",
+            Some("alpha"),
+            Some("text"),
+            false,
+            &[],
+            5,
+            3,
+            opts,
+        )?;
+        assert_eq!(
+            alpha_hits.texts.len(),
+            1,
+            "alpha text search must succeed immediately on v5 upgrade"
+        );
+        let beta_hits = reopened.search_rich_with_options(
+            "auditoria ferroviária corredor",
+            Some("beta"),
+            Some("text"),
+            false,
+            &[],
+            5,
+            3,
+            opts,
+        )?;
+        assert_eq!(
+            beta_hits.texts.len(),
+            1,
+            "beta text search must succeed immediately on v5 upgrade"
+        );
+
+        // Wait up to 5s for automatic background v5->v6 upgrade to finish completely.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !reopened.texts.is_reindexing() {
+                if let Ok(bytes) = fs::read(&texts_meta_path) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if v["version"].as_u64() == Some(6) {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&texts_meta_path)?)?;
+        assert_eq!(
+            upgraded["version"].as_u64(),
+            Some(6),
+            "background upgrade must convert v5 -> v6 automatically"
+        );
+        assert!(upgraded["repos"].get("alpha").is_some());
+        assert!(upgraded["repos"].get("beta").is_some());
+        drop(reopened);
+
+        // Also simulate a 0.4.23 store where `code/texts` was removed completely while
+        // `repo_meta.json` still holds both projects: opening must rebuild both projects
+        // automatically in the background!
+        fs::remove_dir_all(store_dir.join("texts"))?;
+        let recovered = CodeStore::open_or_create(&store_dir)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if texts_meta_path.is_file() && !recovered.texts.is_reindexing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let beta_recovered = recovered.search_rich_with_options(
+            "auditoria ferroviária corredor",
+            Some("beta"),
+            Some("text"),
+            false,
+            &[],
+            5,
+            3,
+            opts,
+        )?;
+        assert_eq!(
+            beta_recovered.texts.len(),
+            1,
+            "missing code/texts must auto-rebuild all projects from repo_meta.json"
+        );
+
+        // Verify notice says "textos sendo reindexados" (not "nenhum texto encontrado") when a
+        // query returns empty while a background reindex is active.
+        recovered.texts.mark_reindexing(true);
+        let in_flight = recovered.search_rich_with_options(
+            "termo inexistente xyz987654",
+            Some("beta"),
+            Some("text"),
+            false,
+            &[],
+            5,
+            3,
+            opts,
+        )?;
+        assert_eq!(
+            in_flight.notice.as_deref(),
+            Some("textos sendo reindexados"),
+            "empty text search during active reindex must emit 'textos sendo reindexados'"
+        );
+        recovered.texts.mark_reindexing(false);
         Ok(())
     }
 }

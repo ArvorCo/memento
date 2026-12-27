@@ -5,6 +5,50 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.27] - 2026-12-27
+
+### Fixed
+
+- preserved all indexed project documents across `code/texts` schema upgrades (`v5 -> v6`, e.g.
+  `0.4.22 -> 0.4.27`) and missing-text recovery (`0.4.23 -> 0.4.27`):
+  - readable legacy v5 indexes remain searchable with live defense-in-depth secret redaction and
+    accurate per-project `text_files` counts in `status --json` while a background staging rebuild
+    converts all projects atomically to v6
+  - running `code index` on a single project upgrades v5 -> v6 while preserving every other
+    indexed project instead of wiping `texts_meta.json`
+  - missing `code/texts` stores auto-rebuild all projects from `repo_meta.json` in the background
+    and emit `"textos sendo reindexados"` instead of `"nenhum texto encontrado"` while rebuilding
+- added freshness / recency ranking and score blending to direct vault search (`search --path` and
+  `search --vault` via `libmemento::vault_graph::search_vault_root`) so fresher notes consistently
+  beat older equal notes in both rank and emitted score
+- expanded calendar date recognition in `libmemento::freshness` and `vault_search` (`NOTES_VERSION`
+  bumped to `7` with automatic zero-downtime staging migration):
+  - added Obsidian YAML frontmatter date extraction (`date:`, `updated:`, `modified:`, `created:`,
+    etc.) across `search --path`, `search --vault`, indexed `search` / `--semantic`, and project
+    texts
+  - added `YYYYMMDD`, `DD-MM-YYYY` / `DD.MM.YYYY` / `DD/MM/YYYY`, and `YYYY.MM.DD` date formats
+  - ignored future dates (`> now + 1 day`, e.g. `2099-01-01`) so old notes with future dates fall
+    back to real filesystem `mtime` instead of masquerading as brand new
+- fixed 4 false-positive secret masks (`"a senha voltou a ser pedida"`, `"a senha voltou a ser
+  exigida no login"`, `"ansible-vault encrypt_string reads stdin"`, and
+  `"gh auth login --with-token reads stdin"`) by filtering passive password-state participles and
+  expanding CLI documentation-prose detection (`stdin`, `stdout`, `stderr`, etc.)
+- bumped `REDACTION_RULE_VERSION` to `11` and closed all remaining reported secret leaks:
+  - `expect -c` scripts containing earlier `expect "..."` statements separated by `;` before `send`
+  - unquoted common-word values assigned to named secret env keys (`STRIPE_TOKEN=…`,
+    `API_KEY_PROD=…`, `SECRET_KEY_2=…`, `JWT_SIGNING_KEY=…`) while keeping code types and
+    placeholders intact
+  - 12 additional secret formats across unquoted, single-quoted, double-quoted, 0–240 char prefix,
+    and same-line dual-occurrence forms (`"troca a senha pra …"`, `"voltei a senha para …"`,
+    `"the password was changed back to …"`, `"cambié la contraseña a …"`,
+    `poetry config http-basic.<repo> <user> …`, `cargo login …`, `gem push --key …`,
+    `wpa_passphrase <ssid> …`, `pdftk … input_pw …`, `AGE-SECRET-KEY-…`,
+    `pulumi config set --secret <key> …`, and `TWILIO_SID_AUTH=…`)
+- enabled automatic `mementod.log` rotation (`3 × 20 MiB` default cap): `memento-cli` now passes
+  `MEMENTO_LOG_FILE` when auto-starting `mementod` (backward-compatible with older daemon
+  binaries), and `mementod` also rotates both `launchd.log` and `mementod.log` at startup and
+  every 60 seconds when run without `--log-file`
+
 ## [0.4.26] - 2026-12-27
 
 ### Added
