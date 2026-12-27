@@ -5,6 +5,16 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.21] - 2026-12-27
+
+### Fixed
+
+- closed a first-call upgrade edge case where quoted credentials partially masked by older
+  versions (e.g. `curl -u 'admin:[REDACTED_SECRET];tail'`, `http --auth 'app:[REDACTED_SECRET] & tail'`,
+  or `restic --password-command 'echo [REDACTED_SECRET];tail'` stored by `0.4.19`) were skipped
+  during read-time re-redaction because `is_reference` matched any string starting with `[redacted`;
+  now only complete `[REDACTED...]` placeholders are treated as already masked
+
 ## [0.4.20] - 2026-12-27
 
 ### Fixed

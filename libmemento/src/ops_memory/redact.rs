@@ -1282,7 +1282,6 @@ fn looks_like_code_call_or_path(
 /// Whether a setting holds a type, a path, or the place where its credential is kept.
 fn is_reference(value: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "[redacted",
         "<",
         "%",
         "{{",
@@ -1333,6 +1332,13 @@ fn is_reference(value: &str) -> bool {
         "false",
     ];
     let lower = value.to_lowercase();
+    if lower.starts_with("[redacted") {
+        // Only treat a value as already redacted when the entire value is a single
+        // `[REDACTED...]` placeholder — NOT when a prior version partially redacted the
+        // prefix and left an unmasked suffix (e.g. `[REDACTED_SECRET];tail`).
+        let core = lower.trim_end_matches(['?', '!', ',', ';', '.']);
+        return core.ends_with(']') && core.find(']') == Some(core.len() - 1);
+    }
     if let Some(variable) = value.strip_prefix('$') {
         // `$DB_PASSWORD` and `${DB_PASSWORD}`, but not the hash `$2b$12$...`.
         let named = variable.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
@@ -4789,6 +4795,58 @@ mod tests {
             assert!(
                 !did && clean == safe,
                 "Item 3 false mask on innocent text: {safe:?} -> {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0421_partial_redacted_prior_version_quoted_secrets_re_redacted() {
+        // Simulates stored text already partially redacted by 0.4.19 (before quote-aware rules),
+        // which 0.4.21 reads on first call during an upgrade before background re-index finishes.
+        let stale_cases = [
+            (
+                "curl -u 'admin:[REDACTED_SECRET];ZxCurlB' https://api.local",
+                "ZxCurlB",
+                "curl -u 'admin:[REDACTED_SECRET]' https://api.local",
+            ),
+            (
+                "http --auth 'app:[REDACTED_SECRET] & ZxHttpB' https://x",
+                "ZxHttpB",
+                "http --auth 'app:[REDACTED_SECRET]' https://x",
+            ),
+            (
+                "restic --password-command 'echo [REDACTED_SECRET];ZxRestB' snapshots",
+                "ZxRestB",
+                "restic --password-command 'echo [REDACTED_SECRET]' snapshots",
+            ),
+            (
+                "curl -u \"admin:[REDACTED_SECRET] tail99\" https://api.local",
+                "tail99",
+                "curl -u \"admin:[REDACTED_SECRET]\" https://api.local",
+            ),
+        ];
+
+        for (raw, leaked_tail, expected) in stale_cases {
+            let (clean, did) = redact_secrets(raw);
+            assert!(
+                did && !clean.contains(leaked_tail) && clean == expected,
+                "Prior-version partial redaction leaked tail {leaked_tail:?}: {raw:?} -> {clean:?} (expected {expected:?})"
+            );
+        }
+
+        // Already fully redacted values must remain idempotent (no double-masking, did=false).
+        let already_clean = [
+            "curl -u 'admin:[REDACTED_SECRET]' https://api.local",
+            "http --auth 'app:[REDACTED_SECRET]' https://x",
+            "restic --password-command 'echo [REDACTED_SECRET]' snapshots",
+            "password: [REDACTED_SECRET]",
+            "token: [REDACTED]",
+        ];
+        for clean_in in already_clean {
+            let (clean, did) = redact_secrets(clean_in);
+            assert!(
+                !did && clean == clean_in,
+                "Already redacted text was altered: {clean_in:?} -> {clean:?} (did={did})"
             );
         }
     }
