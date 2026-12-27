@@ -142,6 +142,10 @@ impl MementoManager {
         self.recovery_snapshot_store().clear()
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub async fn status(&self) -> StatusResponse {
         let state = self.state.read().await;
         let mut scheduler = self.scheduler.read().await.clone();
@@ -207,6 +211,8 @@ impl MementoManager {
             active_operation,
             scheduler_enabled: scheduler.enabled,
             scheduled_jobs: scheduler.jobs,
+            indexed_projects: Vec::new(),
+            index_storage: None,
         }
     }
 

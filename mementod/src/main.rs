@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod api;
 mod lexical_semantics;
+mod log_rotate;
 mod manager;
 mod memory_classification;
 mod morphology;
@@ -56,6 +57,10 @@ struct Cli {
     /// Run in foreground (don't daemonize)
     #[arg(long, short)]
     foreground: bool,
+
+    /// Optional log file path with automatic size-based rotation (default 3 × 20 MiB)
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 fn data_dir(cli_override: Option<&PathBuf>) -> PathBuf {
@@ -150,15 +155,31 @@ fn ensure_http_auth_token(data_dir: &std::path::Path) -> Result<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
     let dir = data_dir(cli.data_dir.as_ref());
+    let (log_max_bytes, log_max_backups) = log_rotate::rotation_config_from_env();
+    let explicit_log_file = cli.log_file.clone().or_else(|| {
+        std::env::var_os("MEMENTO_LOG_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    if let Some(ref log_path) = explicit_log_file {
+        let writer =
+            log_rotate::RotatingLogWriter::open(log_path.clone(), log_max_bytes, log_max_backups)?;
+        tracing_subscriber::fmt()
+            .with_env_filter(log_rotate::env_filter_from_env())
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+    } else {
+        // Rotate externally-attached launchd.log (if present and over cap) before emitting startup logs.
+        let launchd_log = dir.join("launchd.log");
+        let _ = log_rotate::rotate_in_place_if_needed(&launchd_log, log_max_bytes, log_max_backups);
+        tracing_subscriber::fmt()
+            .with_env_filter(log_rotate::env_filter_from_env())
+            .init();
+    }
 
     if cli.http_port.is_some() && !cli.allow_remote_http && !is_loopback_http_host(&cli.http_host) {
         anyhow::bail!(
@@ -275,6 +296,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // Periodically rotate launchd.log if mementod runs under launchd without --log-file.
+    if explicit_log_file.is_none() {
+        let launchd_log = dir.join("launchd.log");
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let path = launchd_log.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    log_rotate::rotate_in_place_if_needed(&path, log_max_bytes, log_max_backups)
+                })
+                .await;
+            }
+        });
+    }
 
     // Start servers
     let local_handle = server::serve_local(app, local_listener);

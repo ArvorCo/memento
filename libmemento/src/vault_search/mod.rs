@@ -38,6 +38,7 @@ use tantivy::{
 use crate::lang_stem::DetectedLang;
 use crate::ops_memory::{redact_secrets, REDACTION_RULE_VERSION};
 
+pub(crate) use notes::fingerprint_size_bytes;
 pub use notes::RefreshOptions;
 pub use passages::{TextHit, TextIndex, TextStats, MAX_TEXT_BYTES};
 
@@ -48,7 +49,7 @@ const META_FILENAME: &str = "vault_meta.json";
 const ROOT_FILENAME: &str = "vault_root.txt";
 const MAX_PREFIX_EXPANSIONS: usize = 64;
 /// Raise it when the index schema/layout changes, so that every note is read again.
-const NOTES_VERSION: u32 = 5;
+const NOTES_VERSION: u32 = 6;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Refresh {
@@ -92,9 +93,10 @@ struct VaultFields {
     links_count: Field,
     size: Field,
     excerpt: Field,
-    /// Accent-preserving (NO AsciiFoldingFilter, NFC lowercase) `copyField` queried at HIGHER
-    /// weight than ASCII-folded fields so exact accented matches (`ação`, `configuración`)
-    /// rank strictly above unaccented folded matches (`acao`, `configuracion`).
+    /// Accent-preserving (NO AsciiFoldingFilter, NFC lowercase, non-ASCII tokens only,
+    /// `WithFreqs` — zero `.pos` overhead) `copyField` queried at HIGHER weight than ASCII-folded
+    /// fields so exact accented matches (`ação`, `configuración`) rank strictly above unaccented
+    /// folded matches (`acao`, `configuracion`) without duplicating ASCII postings or positions.
     unfolded_copy: Option<Field>,
     /// Language-detected Snowball-stemmed + CJK-bigram `copyField` queried at lower weight
     /// than primary exact/folded fields (`Option` for seamless backwards-compat on existing indexes).
@@ -169,9 +171,13 @@ fn build_schema(passages: bool) -> (Schema, VaultFields) {
         .set_indexing_options(text_indexing.clone())
         .set_stored();
     let text_only = TextOptions::default().set_indexing_options(text_indexing);
+    let tags_indexing = TextFieldIndexing::default()
+        .set_tokenizer(TOKENIZER_NAME)
+        .set_index_option(IndexRecordOption::WithFreqs);
+    let tags_only = TextOptions::default().set_indexing_options(tags_indexing);
     let unfolded_indexing = TextFieldIndexing::default()
         .set_tokenizer(UNFOLDED_TOKENIZER_NAME)
-        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        .set_index_option(IndexRecordOption::WithFreqs);
     let unfolded_only = TextOptions::default().set_indexing_options(unfolded_indexing);
     let stem_indexing = TextFieldIndexing::default()
         .set_tokenizer(STEM_TOKENIZER_NAME)
@@ -183,8 +189,8 @@ fn build_schema(passages: bool) -> (Schema, VaultFields) {
     let title = builder.add_text_field("title", text_stored.clone());
     let title_ci = builder.add_text_field("title_ci", STRING);
     let body = builder.add_text_field("body", text_stored);
-    let path_text = builder.add_text_field("path_text", text_only.clone());
-    let tags_text = builder.add_text_field("tags_text", text_only);
+    let path_text = builder.add_text_field("path_text", text_only);
+    let tags_text = builder.add_text_field("tags_text", tags_only);
     let dir_ci = builder.add_text_field("dir_ci", STRING | FAST);
     let dir_exact = builder.add_text_field("dir_exact", STRING | FAST | STORED);
     let subdir_ci = builder.add_text_field("subdir_ci", STRING | FAST);
@@ -766,7 +772,7 @@ impl VaultIndex {
             if fields.unfolded_copy.is_some() || fields.stemmed_copy.is_some() {
                 let copy_src = format!("{}\n{}", parsed.title, parsed.body);
                 if let Some(unfolded_field) = fields.unfolded_copy {
-                    let unfolded = crate::lang_stem::normalize_unfolded(&copy_src);
+                    let unfolded = extract_accented_tokens(&copy_src);
                     if !unfolded.is_empty() {
                         doc.add_text(unfolded_field, unfolded);
                     }
@@ -1351,12 +1357,20 @@ impl VaultIndex {
 
     /// Populate highlighted title/body snippets directly from Tantivy's SnippetGenerator.
     pub fn excerpts(&self, page: &mut [Note]) -> Result<()> {
+        self.excerpts_with_redaction(page, false)
+    }
+
+    pub(crate) fn excerpts_with_redaction(
+        &self,
+        page: &mut [Note],
+        force_redact_body: bool,
+    ) -> Result<()> {
         if page.is_empty() {
             return Ok(());
         }
         let searcher = self.reader.searcher();
         let outdated_root = Self::outdated_refresh_plan(&self.dir).map(|(r, _, _)| r);
-        let outdated = outdated_root.is_some() || self.is_outdated();
+        let outdated = force_redact_body || outdated_root.is_some() || self.is_outdated();
         // Cache generators by query pointer since all notes on a page share one query.
         let mut cached_ptr: Option<*const dyn Query> = None;
         let mut title_gen: Option<SnippetGenerator> = None;
@@ -1484,6 +1498,39 @@ impl VaultIndex {
             make(self.fields.path_text, 2.0),
             make(self.fields.body, 1.0),
         ]))
+    }
+
+    /// Accent-preserving phrase match built by intersecting the folded positional phrase on
+    /// primary fields (`title`/`path_text`/`body`) with `WithFreqs` exact accented term matches
+    /// in `unfolded_copy`. Preserves exact-accent > folded-phrase ranking with zero `.pos` bytes
+    /// stored on `unfolded_copy`.
+    fn accented_phrase_boost(
+        &self,
+        folded_words: &[String],
+        raw_unfolded_words: &[String],
+        slop: u32,
+    ) -> Option<Box<dyn Query>> {
+        let unfolded_field = self.fields.unfolded_copy?;
+        if folded_words.len() < 2 {
+            return None;
+        }
+        let mut accented_terms: Vec<Box<dyn Query>> = Vec::new();
+        let mut seen = HashSet::new();
+        for w in raw_unfolded_words {
+            if !w.is_empty() && !w.is_ascii() && seen.insert(w.as_str()) {
+                accented_terms.push(Box::new(TermQuery::new(
+                    Term::from_field_text(unfolded_field, w),
+                    IndexRecordOption::WithFreqs,
+                )));
+            }
+        }
+        if accented_terms.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<Box<dyn Query>> = Vec::with_capacity(1 + accented_terms.len());
+        parts.push(self.multi_field_phrase(folded_words, slop));
+        parts.extend(accented_terms);
+        Some(Box::new(BooleanQuery::intersection(parts)))
     }
 
     fn multi_field_prefix(&self, searcher: &Searcher, prefix: &str) -> Box<dyn Query> {
@@ -1673,24 +1720,14 @@ impl VaultIndex {
             if item.phrase {
                 clauses.push((Occur::Must, Box::new(BoostQuery::new(primary_q, 34.0))));
                 if use_accent_tiers {
-                    if let Some(unfolded_field) = self.fields.unfolded_copy {
-                        let raw_words: Vec<String> =
-                            crate::lang_stem::normalize_unfolded(&item.raw)
-                                .split_whitespace()
-                                .map(str::to_owned)
-                                .collect();
-                        if raw_words.len() >= 2 {
-                            let pterms: Vec<(usize, Term)> = raw_words
-                                .iter()
-                                .enumerate()
-                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
-                                .collect();
-                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 0);
-                            clauses.push((
-                                Occur::Should,
-                                Box::new(BoostQuery::new(Box::new(pq), 55.0)),
-                            ));
-                        }
+                    let folded_words: Vec<String> =
+                        item.folded.split_whitespace().map(str::to_owned).collect();
+                    let raw_words: Vec<String> = crate::lang_stem::normalize_unfolded(&item.raw)
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    if let Some(aq) = self.accented_phrase_boost(&folded_words, &raw_words, 0) {
+                        clauses.push((Occur::Should, Box::new(BoostQuery::new(aq, 55.0))));
                     }
                 }
                 continue;
@@ -1699,11 +1736,11 @@ impl VaultIndex {
             // Tier ^3: Exact token WITH accent folding (primary fields)
             let mut term_or: Vec<Box<dyn Query>> = vec![Box::new(BoostQuery::new(primary_q, 3.0))];
 
-            // Tier ^5: Exact token WITHOUT accent folding (`unfolded_copy` — only for accented langs)
+            // Tier ^5: Exact token WITHOUT accent folding (`unfolded_copy` — non-ASCII tokens only)
             if use_accent_tiers {
                 if let Some(unfolded_field) = self.fields.unfolded_copy {
                     let unfolded_tok = crate::lang_stem::normalize_unfolded(&item.raw);
-                    if !unfolded_tok.is_empty() {
+                    if !unfolded_tok.is_empty() && !unfolded_tok.is_ascii() {
                         term_or.push(Box::new(BoostQuery::new(
                             Box::new(TermQuery::new(
                                 Term::from_field_text(unfolded_field, &unfolded_tok),
@@ -1833,20 +1870,9 @@ impl VaultIndex {
                     .collect();
 
                 // ^55: Full phrase WITH stopwords, NO accent folding (slop=0 — accented langs)
-                if use_accent_tiers {
-                    if let Some(unfolded_field) = self.fields.unfolded_copy {
-                        if (2..=6).contains(&raw_unfolded.len()) {
-                            let pterms: Vec<(usize, Term)> = raw_unfolded
-                                .iter()
-                                .enumerate()
-                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
-                                .collect();
-                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 0);
-                            clauses.push((
-                                Occur::Should,
-                                Box::new(BoostQuery::new(Box::new(pq), 55.0)),
-                            ));
-                        }
+                if use_accent_tiers && (2..=6).contains(&raw_folded.len()) {
+                    if let Some(aq) = self.accented_phrase_boost(&raw_folded, &raw_unfolded, 0) {
+                        clauses.push((Occur::Should, Box::new(BoostQuery::new(aq, 55.0))));
                     }
                 }
                 // ^34: Full phrase WITH stopwords, WITH accent folding (slop=0)
@@ -1862,30 +1888,21 @@ impl VaultIndex {
 
                 // ^21: Stopword-stripped phrase, NO accent folding (`slop = 2` — accented langs)
                 if use_accent_tiers {
-                    if let Some(unfolded_field) = self.fields.unfolded_copy {
-                        if (2..=4).contains(&content_unfolded.len()) {
-                            let pterms: Vec<(usize, Term)> = content_unfolded
-                                .iter()
-                                .enumerate()
-                                .map(|(i, w)| (i, Term::from_field_text(unfolded_field, w)))
-                                .collect();
-                            let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
-                            clauses.push((
-                                Occur::Should,
-                                Box::new(BoostQuery::new(Box::new(pq), 21.0)),
-                            ));
+                    if (2..=4).contains(&content_folded.len()) {
+                        if let Some(aq) =
+                            self.accented_phrase_boost(&content_folded, &content_unfolded, 2)
+                        {
+                            clauses.push((Occur::Should, Box::new(BoostQuery::new(aq, 21.0))));
                         }
-                        if content_unfolded.len() >= 3 {
-                            for pair in content_unfolded.windows(2).take(6) {
-                                let pterms = vec![
-                                    (0, Term::from_field_text(unfolded_field, &pair[0])),
-                                    (1, Term::from_field_text(unfolded_field, &pair[1])),
-                                ];
-                                let pq = PhraseQuery::new_with_offset_and_slop(pterms, 2);
-                                clauses.push((
-                                    Occur::Should,
-                                    Box::new(BoostQuery::new(Box::new(pq), 13.0)),
-                                ));
+                    }
+                    if content_folded.len() >= 3 && content_folded.len() == content_unfolded.len() {
+                        for (folded_pair, raw_pair) in content_folded
+                            .windows(2)
+                            .zip(content_unfolded.windows(2))
+                            .take(6)
+                        {
+                            if let Some(aq) = self.accented_phrase_boost(folded_pair, raw_pair, 2) {
+                                clauses.push((Occur::Should, Box::new(BoostQuery::new(aq, 13.0))));
                             }
                         }
                     }
@@ -2486,6 +2503,27 @@ fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::T
     });
 }
 
+/// Extract only non-ASCII alphanumeric tokens (NFC lowercase) for `unfolded_copy`.
+/// Pure-ASCII tokens are already indexed identically (with positions) in `body`/`title`, so
+/// omitting them from `unfolded_copy` eliminates ~95% of `unfolded_copy` disk usage while
+/// preserving exact-accent ranking for Portuguese, Spanish, French, German, etc.
+pub(super) fn extract_accented_tokens(text: &str) -> String {
+    if text.is_ascii() {
+        return String::new();
+    }
+    let unfolded = crate::lang_stem::normalize_unfolded(text);
+    let mut out = String::new();
+    for tok in unfolded.split(|ch: char| !ch.is_alphanumeric()) {
+        if !tok.is_empty() && !tok.is_ascii() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 fn read_and_parse_file(
     item: &ChangedFile,
     filter: &notes::VaultFilter,
@@ -2828,8 +2866,8 @@ mod tests {
                 "notes/t1_exact_phrase.md",
                 "notes/t2_folded_phrase.md",
                 "notes/t3_slop2_phrase.md",
-                "notes/t5_scattered_accent.md",
                 "notes/t4_stemmed_phrase.md",
+                "notes/t5_scattered_accent.md",
                 "notes/t6_scattered_folded.md",
                 "notes/t7_scattered_stemmed.md",
             ],
@@ -3076,6 +3114,120 @@ mod tests {
             orphans.is_empty(),
             "Tantivy GC left orphaned segment files behind: {orphans:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0424_unfolded_copy_has_zero_positions_and_skips_ascii_duplication() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(&vault)?;
+        fs::write(
+            vault.join("ascii_only.md"),
+            "# Server Config\n\nPlain English ASCII configuration notes for testing.\n".repeat(20),
+        )?;
+        fs::write(
+            vault.join("accented.md"),
+            "# Configuração\n\nO modelo da ádvia resolve a autenticação com precisão.\n".repeat(10),
+        )?;
+        VaultIndex::refresh(&db, &vault)?;
+        let index = VaultIndex::open(&db)?;
+        let searcher = index.reader.searcher();
+        let usage = searcher.space_usage()?;
+        let unfolded_pos: u64 = usage
+            .segments()
+            .iter()
+            .flat_map(|seg| seg.positions().fields())
+            .filter(|f| f.field_name() == "unfolded_copy")
+            .map(|f| f.total().get_bytes())
+            .sum();
+        assert_eq!(
+            unfolded_pos, 0,
+            "unfolded_copy must store WithFreqs only (0 position bytes)"
+        );
+        // Verify accented term still hits accented.md while pure ASCII doc is not polluted.
+        let hits = index.search("configuração", &Filters::default(), None, None)?;
+        assert_eq!(hits.first().map(|n| n.path.as_str()), Some("accented.md"));
+        let ascii_hits = index.search("plain english", &Filters::default(), None, None)?;
+        assert_eq!(
+            ascii_hits.first().map(|n| n.path.as_str()),
+            Some("ascii_only.md")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "diagnostic audit helper invoked with MEMENTO_AUDIT_INDEX_DIR"]
+    fn audit_tantivy_space_usage() -> Result<()> {
+        let dir = PathBuf::from(
+            std::env::var("MEMENTO_AUDIT_INDEX_DIR")
+                .context("set MEMENTO_AUDIT_INDEX_DIR to inspect an index")?,
+        );
+        let index = Index::open_in_dir(&dir)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        let searcher = reader.searcher();
+        let usage = searcher.space_usage()?;
+        let mut pos_by_field: BTreeMap<String, u64> = BTreeMap::new();
+        let mut idx_by_field: BTreeMap<String, u64> = BTreeMap::new();
+        let mut term_by_field: BTreeMap<String, u64> = BTreeMap::new();
+        let mut store_total = 0u64;
+        for seg in usage.segments() {
+            store_total += seg.store().total().get_bytes();
+            for fu in seg.positions().fields() {
+                *pos_by_field.entry(fu.field_name().to_owned()).or_default() +=
+                    fu.total().get_bytes();
+            }
+            for fu in seg.postings().fields() {
+                *idx_by_field.entry(fu.field_name().to_owned()).or_default() +=
+                    fu.total().get_bytes();
+            }
+            for fu in seg.termdict().fields() {
+                *term_by_field.entry(fu.field_name().to_owned()).or_default() +=
+                    fu.total().get_bytes();
+            }
+        }
+        eprintln!(
+            "INDEX {} total={:.1} MB store={:.1} MB",
+            dir.display(),
+            usage.total().get_bytes() as f64 / 1e6,
+            store_total as f64 / 1e6
+        );
+        let mut fields: Vec<String> = pos_by_field
+            .keys()
+            .chain(idx_by_field.keys())
+            .chain(term_by_field.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        fields.sort_by(|a, b| {
+            let ta = pos_by_field.get(a).copied().unwrap_or(0)
+                + idx_by_field.get(a).copied().unwrap_or(0)
+                + term_by_field.get(a).copied().unwrap_or(0);
+            let tb = pos_by_field.get(b).copied().unwrap_or(0)
+                + idx_by_field.get(b).copied().unwrap_or(0)
+                + term_by_field.get(b).copied().unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        for f in fields {
+            let p = pos_by_field.get(&f).copied().unwrap_or(0);
+            let i = idx_by_field.get(&f).copied().unwrap_or(0);
+            let t = term_by_field.get(&f).copied().unwrap_or(0);
+            if p + i + t > 100_000 {
+                eprintln!(
+                    "  {:<18} pos={:6.1} MB  idx={:5.1} MB  term={:5.1} MB  sum={:6.1} MB",
+                    f,
+                    p as f64 / 1e6,
+                    i as f64 / 1e6,
+                    t as f64 / 1e6,
+                    (p + i + t) as f64 / 1e6
+                );
+            }
+        }
         Ok(())
     }
 }

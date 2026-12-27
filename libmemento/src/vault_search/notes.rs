@@ -397,6 +397,19 @@ pub(super) fn fingerprint(meta: &Metadata) -> Result<String> {
     Ok(format!("v2:{modified:?}:{size}"))
 }
 
+/// Extract the persisted byte length from either a vault/text `v2:SystemTime { ... }:<size>:...`
+/// fingerprint or a code-memory `<mtime_ns>:<size>` fingerprint.
+pub(crate) fn fingerprint_size_bytes(stamp: &str) -> u64 {
+    if let Some(after_brace) = stamp.split_once("}:").map(|(_, rest)| rest) {
+        let size_token = after_brace.split(':').next().unwrap_or("");
+        return size_token.parse::<u64>().unwrap_or(0);
+    }
+    stamp
+        .rsplit_once(':')
+        .and_then(|(_, size_str)| size_str.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 pub(super) fn link_candidates(target: &str, out: &mut HashSet<String>) {
     let target = target.trim();
     let filename = target.rsplit('/').next().unwrap_or(target);

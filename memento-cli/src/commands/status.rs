@@ -313,6 +313,82 @@ pub async fn run(json_output: bool) -> Result<()> {
         println!("{}", "-".repeat(40));
     }
 
+    if let Some(storage) = data["index_storage"].as_object() {
+        let total_files = storage
+            .get("total_project_files")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total_bytes = storage
+            .get("total_project_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let code_idx = storage
+            .get("code_index_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let texts_idx = storage
+            .get("texts_index_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let vault_idx = storage
+            .get("vault_index_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let sessions_idx = storage
+            .get("sessions_index_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let projects = data["indexed_projects"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+
+        println!("{}", "Indexed Storage".bold().green());
+        println!(
+            "  {:<20} vault {} · code {} · texts {} · sessions {}",
+            "Indexes:".dimmed(),
+            format_size_bytes(vault_idx).bold(),
+            format_size_bytes(code_idx).bold(),
+            format_size_bytes(texts_idx).bold(),
+            format_size_bytes(sessions_idx).bold()
+        );
+        if !projects.is_empty() {
+            println!(
+                "  {:<20} {} projects · {} files · {}",
+                "Projects Total:".dimmed(),
+                projects.len().to_string().bold(),
+                total_files.to_string().bold(),
+                format_size_bytes(total_bytes).bold()
+            );
+            for project in projects.iter().take(10) {
+                let name = project["repo"].as_str().unwrap_or("?");
+                let files = project["files"].as_u64().unwrap_or(0);
+                let bytes = project["bytes"].as_u64().unwrap_or(0);
+                let code_files = project["code_files"].as_u64().unwrap_or(0);
+                let text_files = project["text_files"].as_u64().unwrap_or(0);
+                println!(
+                    "    {:<22} {:>9}  ({} files: {} code, {} texts)",
+                    name.bold(),
+                    format_size_bytes(bytes),
+                    files,
+                    code_files,
+                    text_files
+                );
+            }
+            if projects.len() > 10 {
+                println!(
+                    "    {}",
+                    format!(
+                        "... and {} more projects (use --json for full list)",
+                        projects.len() - 10
+                    )
+                    .dimmed()
+                );
+            }
+        }
+        println!("{}", "-".repeat(40));
+    }
+
     if chunks == 0 {
         println!(
             "\n  Run {} if you have not configured Memento yet.",

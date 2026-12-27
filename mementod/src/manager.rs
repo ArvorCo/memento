@@ -202,6 +202,16 @@ pub struct ImportResponse {
     pub source_type: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexStorageSummary {
+    pub total_project_files: usize,
+    pub total_project_bytes: u64,
+    pub code_index_bytes: u64,
+    pub texts_index_bytes: u64,
+    pub vault_index_bytes: u64,
+    pub sessions_index_bytes: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub vocabulary_size: usize,
@@ -220,6 +230,10 @@ pub struct StatusResponse {
     pub active_operation: Option<OperationCheckpoint>,
     pub scheduler_enabled: bool,
     pub scheduled_jobs: Vec<ScheduledJobState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indexed_projects: Vec<libmemento::code_memory::ProjectDiskStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_storage: Option<IndexStorageSummary>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

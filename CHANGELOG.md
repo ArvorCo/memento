@@ -5,6 +5,42 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.24] - 2026-12-27
+
+### Added
+
+- added `scripts/target-guard.sh` (+ `make target-guard` / `make target-guard-test`, invoked at the
+  end of `make release-check`) to prevent unbounded Cargo `target/` growth by cleaning only when
+  size exceeds 30 GiB and no active `cargo`/`rustc` process is running
+- added informative per-project file counts, source byte totals, and Tantivy index storage
+  summaries to `/status` and `memento status` (`indexed_projects` and `index_storage`, additive
+  optional JSON fields; deduplicates files shared between code and text indexes)
+- added bounded log rotation (`3 × 20 MiB` by default, configurable via `MEMENTO_LOG_MAX_BYTES`
+  and `MEMENTO_LOG_BACKUPS`) and optional `--log-file` / `MEMENTO_LOG_FILE` output in `mementod`,
+  including safe in-place copy-truncate rotation for `launchd.log`
+
+### Changed
+
+- configured `[profile.dev]` with `debug = "line-tables-only"` and `[profile.dev.package."*"]`
+  with `debug = false`, and set `CARGO_INCREMENTAL ?= 0` in `Makefile` to curb dev build disk
+  growth while preserving file/line backtraces
+- changed the default `mementod` tracing filter from `info` to `info,lopdf=error,pdf_extract=error`
+  (preserving `RUST_LOG` as top priority) to eliminate multi-million-line PDF parser warning spam
+- switched `unfolded_copy` and `tags_text` in the vault and passage indexes to `WithFreqs` (zero
+  `.pos` overhead) and restricted `unfolded_copy` to non-ASCII tokens (avoiding ASCII duplication
+  with `body`), intersecting folded positional phrases with `unfolded_copy` terms to preserve exact
+  accent-sensitive ranking with zero retrieval loss; bumped `NOTES_VERSION` and passage
+  `FORMAT_VERSION` to `6` for automatic migration via `replace_older_layout`
+
+### Fixed
+
+- prevented `TextIndex::open()` (`code/texts`) from discarding existing project document indexes on
+  reads when `REDACTION_RULE_VERSION` advances; reads now keep serving all indexed projects with
+  full defense-in-depth redaction while targeted in-place migration rewrites only affected
+  documents and runs Tantivy orphan GC
+- applied `compact_merge_policy()` and post-migration orphan GC in `migrate_stale_redaction_repos`,
+  and logged background vault upgrade errors instead of silently ignoring them
+
 ## [0.4.23] - 2026-12-27
 
 ### Fixed

@@ -230,6 +230,18 @@ pub struct WorkspaceIndexStats {
     pub repos: Vec<CodeIndexStats>,
 }
 
+/// Informative per-project disk & file-count summary combining code and text/document files
+/// without double-counting files indexed in both stores.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDiskStat {
+    pub repo: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub code_files: usize,
+    pub text_files: usize,
+    pub symbols: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeHit {
     pub repo: String,
@@ -465,8 +477,8 @@ pub struct CodeStore {
     next_sweep: Arc<Mutex<Instant>>,
     /// Projects whose last check took longer than [`SLOW_CHECK`].
     slow_to_check: Arc<Mutex<HashSet<String>>>,
-    /// Plain-text files (`.txt`) of the same projects, searchable as multilingual prose.
-    texts: TextIndex,
+    /// Plain-text and document files of the same projects, searchable as multilingual prose.
+    texts: Arc<TextIndex>,
 }
 
 /// What a background thread needs to bring one repository up to date.
@@ -895,7 +907,7 @@ impl CodeStore {
             backfill_in_flight: Arc::new(Mutex::new(HashSet::new())),
             next_sweep: Arc::new(Mutex::new(Instant::now())),
             slow_to_check: Arc::new(Mutex::new(HashSet::new())),
-            texts: TextIndex::new(dir.join("texts"), SKIP_DIRS),
+            texts: Arc::new(TextIndex::new(dir.join("texts"), SKIP_DIRS)),
         };
 
         // Reclaim any orphaned Tantivy segment files left by previous restarts (<0.1 ms when clean).
@@ -907,8 +919,12 @@ impl CodeStore {
             );
         }
 
-        if !stale_redact_keys.is_empty() {
-            if total_stale_syms <= 1_500 {
+        let texts_needs_redact_upgrade = store.texts.is_redaction_outdated();
+        if !stale_redact_keys.is_empty() || texts_needs_redact_upgrade {
+            if !stale_redact_keys.is_empty()
+                && total_stale_syms <= 1_500
+                && !texts_needs_redact_upgrade
+            {
                 migrate_stale_redaction_repos(
                     &store.dir,
                     &store.inner,
@@ -919,15 +935,21 @@ impl CodeStore {
                 let dir_bg = store.dir.clone();
                 let inner_bg = Arc::clone(&store.inner);
                 let writer_bg = Arc::clone(&store.writer_lock);
+                let texts_bg = Arc::clone(&store.texts);
                 let _ = std::thread::Builder::new()
                     .name("memento-code-redact-migrate".into())
                     .spawn(move || {
-                        migrate_stale_redaction_repos(
-                            &dir_bg,
-                            &inner_bg,
-                            &writer_bg,
-                            stale_redact_keys,
-                        );
+                        if !stale_redact_keys.is_empty() {
+                            migrate_stale_redaction_repos(
+                                &dir_bg,
+                                &inner_bg,
+                                &writer_bg,
+                                stale_redact_keys,
+                            );
+                        }
+                        if texts_needs_redact_upgrade {
+                            let _ = texts_bg.migrate_redaction_if_needed();
+                        }
                     });
             }
         }
@@ -942,6 +964,66 @@ impl CodeStore {
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
         let mut out: Vec<RepoMeta> = guard.repos.values().cloned().collect();
         out.sort_by(|a, b| a.repo.cmp(&b.repo));
+        Ok(out)
+    }
+
+    /// Return informative per-project file counts and source byte totals across both the
+    /// structural code index and the project text/document index (`code/texts`), deduplicating
+    /// paths present in both stores and sorting largest projects first.
+    pub fn project_disk_stats(&self) -> Result<Vec<ProjectDiskStat>> {
+        let code_repos: Vec<RepoMeta> = self.repos()?;
+        let mut text_repos = self.texts.repo_file_sizes();
+        let mut merged: std::collections::BTreeMap<String, ProjectDiskStat> =
+            std::collections::BTreeMap::new();
+
+        for meta in code_repos {
+            let mut combined: HashMap<String, u64> =
+                HashMap::with_capacity(meta.fingerprints.len());
+            for (rel, stamp) in &meta.fingerprints {
+                combined.insert(
+                    rel.clone(),
+                    crate::vault_search::fingerprint_size_bytes(stamp),
+                );
+            }
+            let code_files = combined.len();
+            let text_map = text_repos.remove(&meta.repo).unwrap_or_default();
+            let text_files = text_map.len();
+            for (rel, size) in text_map {
+                combined.entry(rel).or_insert(size);
+            }
+            let bytes: u64 = combined.values().copied().sum();
+            merged.insert(
+                meta.repo.clone(),
+                ProjectDiskStat {
+                    repo: meta.repo,
+                    files: combined.len(),
+                    bytes,
+                    code_files,
+                    text_files,
+                    symbols: meta.symbol_count,
+                },
+            );
+        }
+
+        // Include projects that only have text/document files (no parsed code symbols).
+        for (repo, text_map) in text_repos {
+            let files = text_map.len();
+            let bytes: u64 = text_map.values().copied().sum();
+            merged.insert(
+                repo.clone(),
+                ProjectDiskStat {
+                    repo,
+                    files,
+                    bytes,
+                    code_files: 0,
+                    text_files: files,
+                    symbols: 0,
+                },
+            );
+        }
+
+        let mut out: Vec<ProjectDiskStat> = merged.into_values().collect();
+        out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.repo.cmp(&b.repo)));
         Ok(out)
     }
 
@@ -5492,6 +5574,7 @@ fn migrate_stale_redaction_repos(
                 guard.index.clone()
             };
             if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 24 * 1024 * 1024) {
+                writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
                 for (rec, body) in &updates {
                     let file_key = format!("{repo_ci}::{}", rec.file_path);
                     writer.delete_term(Term::from_field_text(fields.id, &rec.id));
@@ -5511,6 +5594,13 @@ fn migrate_stale_redaction_repos(
             }
             let _ = persist_meta(dir, &guard.repos);
         }
+    }
+    if let Ok(guard) = inner.lock() {
+        let _ = crate::ops_memory::gc_tantivy_index_dir(
+            &dir.join("tantivy"),
+            &guard.index,
+            Duration::from_secs(60),
+        );
     }
 }
 
@@ -11677,6 +11767,49 @@ fn getpass() -> String { String::new() }
             snip.contains("[REDACTED_SECRET]"),
             "expected redacted placeholder in snippet:\n{snip}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0424_project_disk_stats_reports_deduplicated_files_and_bytes_per_project() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_a = tmp.path().join("alpha");
+        let repo_b = tmp.path().join("beta");
+        fs::create_dir_all(&repo_a)?;
+        fs::create_dir_all(&repo_b)?;
+
+        let rs_src = "pub fn compute_total(a: i32, b: i32) -> i32 { a + b }\n";
+        let md_src = "# Guide\n\nShared markdown file indexed by both code and text stores.\n";
+        let txt_src = "Data notes for alpha project.\n".repeat(40);
+        let csv_src = "col_a,col_b\n1,2\n3,4\n".repeat(100);
+
+        fs::write(repo_a.join("lib.rs"), rs_src)?;
+        fs::write(repo_a.join("README.md"), md_src)?;
+        fs::write(repo_a.join("notes.txt"), &txt_src)?;
+        fs::write(repo_b.join("table.csv"), &csv_src)?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("alpha"), &repo_a)?;
+        store.index_repo(Some("beta"), &repo_b)?;
+
+        let stats = store.project_disk_stats()?;
+        assert_eq!(stats.len(), 2);
+        // Sorted by bytes descending -> beta (csv_src ~2000 B) > alpha (~1320 B)
+        assert_eq!(stats[0].repo, "beta");
+        assert_eq!(stats[0].files, 1);
+        assert_eq!(stats[0].text_files, 1);
+        assert_eq!(stats[0].bytes, csv_src.len() as u64);
+
+        assert_eq!(stats[1].repo, "alpha");
+        // 3 unique files (lib.rs, README.md, notes.txt) — README.md must NOT be double-counted!
+        assert_eq!(stats[1].files, 3);
+        assert_eq!(
+            stats[1].bytes,
+            (rs_src.len() + md_src.len() + txt_src.len()) as u64
+        );
+        assert!(stats[1].symbols >= 1);
         Ok(())
     }
 }

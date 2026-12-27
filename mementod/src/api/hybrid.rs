@@ -241,7 +241,12 @@ fn spawn_vault_upgrade(
     let _ = std::thread::Builder::new()
         .name("memento-vault-redact-migrate".into())
         .spawn(move || {
-            let _ = VaultIndex::refresh_with_options(&index_dir, &root, &opts);
+            if let Err(err) = VaultIndex::refresh_with_options(&index_dir, &root, &opts) {
+                tracing::warn!(
+                    "Background vault upgrade skipped/failed for {}: {err}",
+                    index_dir.display()
+                );
+            }
             in_flight.store(false, Ordering::Release);
         });
 }

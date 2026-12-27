@@ -11,12 +11,18 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.23"
+version = "0.4.24"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 authors = ["Arvor <hello@arvor.co>"]
 repository = "https://github.com/ArvorCo/memento"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3
