@@ -156,12 +156,33 @@ pub(crate) fn metadata_exactness_score(
     (coverage + filename_bonus).clamp(0.0, 1.0)
 }
 
+fn file_mtime_day_ordinal(path: &str) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let secs = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    libmemento::freshness::unix_to_day_ordinal(secs)
+}
+
 pub(crate) fn recency_ordinal(
     chunk: &StoredChunk,
     documents: &HashMap<DocId, &StoredDocument>,
 ) -> Option<i64> {
     let (_, date) = source_profile(chunk, documents);
-    date.map(|(year, month, day)| (year as i64 * 372) + (month as i64 * 31) + day as i64)
+    if let Some((year, month, day)) = date {
+        return Some((year as i64 * 372) + (month as i64 * 31) + day as i64);
+    }
+    let path = documents
+        .get(&chunk.doc_id)
+        .map(|doc| doc.source_path.as_str())
+        .unwrap_or(chunk.source_path.as_str());
+    file_mtime_day_ordinal(path)
 }
 
 pub(crate) fn contextual_freshness_score(
@@ -359,5 +380,70 @@ mod tests {
         assert!(ambiguous < strong, "{ambiguous} >= {strong}");
         assert!(weak < 0.3, "{weak}");
         assert_eq!(retrieval_confidence_score(None, None, 1.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn tdd_0426_semantic_freshness_falls_back_to_file_mtime_for_undated_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("a_old_architecture.md");
+        let new_path = dir.path().join("z_new_architecture.md");
+        std::fs::write(&old_path, "# Architecture\n\nLegacy overview.\n").unwrap();
+        std::fs::write(&new_path, "# Architecture\n\nUpdated overview.\n").unwrap();
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(180 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let old_doc = StoredDocument {
+            doc_id: 1,
+            source_path: old_path.display().to_string(),
+            canonical_text: String::new(),
+            title: Some("Architecture".to_string()),
+        };
+        let new_doc = StoredDocument {
+            doc_id: 2,
+            source_path: new_path.display().to_string(),
+            canonical_text: String::new(),
+            title: Some("Architecture".to_string()),
+        };
+        let mut docs = HashMap::new();
+        docs.insert(1, &old_doc);
+        docs.insert(2, &new_doc);
+
+        let old_chunk = dated_chunk(&old_doc.source_path);
+        let mut new_chunk = dated_chunk(&new_doc.source_path);
+        new_chunk.doc_id = 2;
+
+        let ord_old = recency_ordinal(&old_chunk, &docs);
+        let ord_new = recency_ordinal(&new_chunk, &docs);
+        assert!(
+            ord_old.is_some() && ord_new.is_some(),
+            "undated files on disk must resolve recency_ordinal from mtime: old={ord_old:?} new={ord_new:?}"
+        );
+        let max_ord = ord_old.max(ord_new);
+        let fresh_old = contextual_freshness_score(
+            QueryMode::ConceptSearch,
+            0.8,
+            0.8,
+            &old_chunk,
+            &docs,
+            max_ord,
+        );
+        let fresh_new = contextual_freshness_score(
+            QueryMode::ConceptSearch,
+            0.8,
+            0.8,
+            &new_chunk,
+            &docs,
+            max_ord,
+        );
+        assert!(
+            fresh_new > fresh_old + 0.02,
+            "newer undated file must get strictly higher freshness score: new={fresh_new} old={fresh_old}"
+        );
     }
 }

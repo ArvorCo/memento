@@ -8,6 +8,7 @@ pub mod chunker;
 pub mod code_memory;
 pub mod consolidation;
 pub mod format;
+pub mod freshness;
 #[cfg(feature = "vault-search")]
 pub mod lang_stem;
 pub mod learning;

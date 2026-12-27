@@ -581,7 +581,20 @@ fn document_recency_ordinal(document: &StoredDocument) -> Option<i64> {
         text.push(' ');
         text.push_str(title);
     }
-    parse_date_tokens(&text).map(|(year, month, day)| date_ordinal(year, month, day))
+    if let Some((year, month, day)) = parse_date_tokens(&text) {
+        return Some(date_ordinal(year, month, day));
+    }
+    let meta = std::fs::metadata(&document.source_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let secs = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    libmemento::freshness::unix_to_day_ordinal(secs)
 }
 
 fn date_ordinal(year: u32, month: u32, day: u32) -> i64 {

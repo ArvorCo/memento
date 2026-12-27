@@ -171,7 +171,7 @@ pub fn parse_claude_jsonl(
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
-    let mut latest_ts = meta_unix_secs(&meta);
+    let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
     for line_res in reader.lines() {
@@ -217,7 +217,8 @@ pub fn parse_claude_jsonl(
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
-                latest_ts = latest_ts.max(dt.timestamp());
+                let ts = dt.timestamp();
+                parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
             }
         }
         // Skip Claude local-command caveat / meta injection records completely.
@@ -271,7 +272,7 @@ pub fn parse_claude_jsonl(
         None,
         branch,
         files_touched.into_iter().take(40).collect(),
-        latest_ts,
+        parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
     );
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;
@@ -383,7 +384,7 @@ pub fn parse_codex_jsonl_with_archived(
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
-    let mut latest_ts = meta_unix_secs(&meta);
+    let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
     for (line_idx, line_res) in reader.lines().enumerate() {
@@ -413,7 +414,8 @@ pub fn parse_codex_jsonl_with_archived(
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
-                latest_ts = latest_ts.max(dt.timestamp());
+                let ts = dt.timestamp();
+                parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
             }
         }
         // Codex v2 `session_meta` payload (NEVER overwrite session_id with `response_item` `msg_...` IDs!)
@@ -554,7 +556,7 @@ pub fn parse_codex_jsonl_with_archived(
         None,
         branch,
         files_touched.into_iter().take(40).collect(),
-        latest_ts,
+        parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
     );
     rec.archived = archived;
     rec.is_subagent = is_subagent || parent_session_id.is_some();
@@ -585,7 +587,7 @@ pub fn parse_droid_jsonl(
     let mut title = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
-    let mut latest_ts = meta_unix_secs(&meta);
+    let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
     for line_res in reader.lines() {
@@ -612,7 +614,8 @@ pub fn parse_droid_jsonl(
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
-                latest_ts = latest_ts.max(dt.timestamp());
+                let ts = dt.timestamp();
+                parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
             }
         }
         let msg = val.get("message").unwrap_or(&val);
@@ -659,7 +662,7 @@ pub fn parse_droid_jsonl(
         None,
         None,
         files_touched.into_iter().take(40).collect(),
-        latest_ts,
+        parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
     );
     Ok(Some(rec))
 }
@@ -860,7 +863,7 @@ pub fn parse_openclaw_legacy_jsonl(
     let mut parent_session_id = meta_opt.and_then(|m| m.parent_session_id.clone());
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
-    let mut latest_ts = meta_unix_secs(&fmeta);
+    let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
     for line_res in reader.lines() {
@@ -926,7 +929,8 @@ pub fn parse_openclaw_legacy_jsonl(
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
-                latest_ts = latest_ts.max(dt.timestamp());
+                let ts = dt.timestamp();
+                parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
             }
         }
         let msg = val.get("message").unwrap_or(&val);
@@ -979,7 +983,7 @@ pub fn parse_openclaw_legacy_jsonl(
         None,
         None,
         files_touched.into_iter().take(40).collect(),
-        latest_ts,
+        parsed_ts.unwrap_or_else(|| meta_unix_secs(&fmeta)),
     );
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;

@@ -453,7 +453,8 @@ async fn main() -> Result<()> {
                     "consentModelDownloads": true,
                     "bm25OnlyNoDownloadMode": true,
                     "autoVectorBackfill": true,
-                    "nonBlockingSessionRefresh": true
+                    "nonBlockingSessionRefresh": true,
+                    "freshnessBoost": true
                 }
             });
             if json {

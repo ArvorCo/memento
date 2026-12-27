@@ -3642,6 +3642,52 @@ impl CodeStore {
             });
         }
 
+        // Gentle freshness preference on confident code hits using in-memory file mtimes from
+        // `RepoMeta.fingerprints` (zero extra disk I/O): breaks ties/near-ties in favor of
+        // recently edited active code while preserving exact-identifier and semantic ranking.
+        if !low_confidence_fallback && !opts.vectors_only && cands.len() > 1 {
+            let mut file_mtimes: HashMap<(String, String), i64> = HashMap::new();
+            let wanted_repos: HashSet<String> =
+                cands.iter().map(|c| c.rec.repo.to_lowercase()).collect();
+            for repo_ci in wanted_repos {
+                if let Some(meta) = guard.repos.get(&repo_ci) {
+                    for (rel, stamp) in &meta.fingerprints {
+                        if let Some(ts) = crate::freshness::fingerprint_mtime_secs(stamp) {
+                            file_mtimes.insert((repo_ci.clone(), rel.clone()), ts);
+                        }
+                    }
+                }
+            }
+            if !file_mtimes.is_empty() {
+                let now_secs = crate::freshness::now_unix_secs();
+                for c in &mut cands {
+                    if c.final_score >= 0.35 {
+                        let key = (c.rec.repo.to_lowercase(), c.rec.file_path.clone());
+                        if let Some(&mtime_secs) = file_mtimes.get(&key) {
+                            let eff_ts = crate::freshness::effective_document_timestamp(
+                                &c.rec.file_path,
+                                None,
+                                mtime_secs,
+                            );
+                            c.final_score = crate::freshness::blend_freshness(
+                                c.final_score,
+                                eff_ts,
+                                now_secs,
+                                crate::freshness::CODE_HALF_LIFE_DAYS,
+                                crate::freshness::CODE_FRESHNESS_WEIGHT,
+                            );
+                        }
+                    }
+                }
+                cands.sort_by(|a, b| {
+                    b.final_score
+                        .total_cmp(&a.final_score)
+                        .then_with(|| a.rec.file_path.cmp(&b.rec.file_path))
+                        .then_with(|| a.rec.line_start.cmp(&b.rec.line_start))
+                });
+            }
+        }
+
         // Gather combined IDF-squared grouped query terms (original + translated EN) for snippet
         // windowing AND reranker passage centering.
         let mut snippet_groups: Vec<(Vec<String>, f64)> = Vec::new();
@@ -11810,6 +11856,59 @@ fn getpass() -> String { String::new() }
             (rs_src.len() + md_src.len() + txt_src.len()) as u64
         );
         assert!(stats[1].symbols >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0426_code_search_gently_prefers_fresher_duplicate_symbol_without_hurting_exact_match(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_dir = tmp.path().join("svc");
+        fs::create_dir_all(repo_dir.join("a_legacy"))?;
+        fs::create_dir_all(repo_dir.join("z_active"))?;
+
+        let src = "\
+/// Enforce sliding-window token bucket quota for outbound webhook retries.
+pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
+    used < limit
+}
+";
+        let old_file = repo_dir.join("a_legacy/quota.rs");
+        fs::write(&old_file, src)?;
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(200 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&old_file)?
+            .set_modified(old_time)?;
+
+        let fresh_file = repo_dir.join("z_active/quota.rs");
+        fs::write(&fresh_file, src)?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("svc"), &repo_dir)?;
+
+        let res = store.search_rich_with_mode(
+            "sliding window token bucket quota outbound webhook retries",
+            Some("svc"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            true,
+        )?;
+        assert!(!res.low_confidence);
+        assert!(res.hits.len() >= 2);
+        assert_eq!(
+            res.hits[0].file_path,
+            "z_active/quota.rs",
+            "fresher duplicate code symbol should rank #1 over 200-day-old legacy copy: {:?}",
+            res.hits
+                .iter()
+                .map(|h| (&h.file_path, h.score))
+                .collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

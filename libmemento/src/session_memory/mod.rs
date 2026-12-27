@@ -1991,6 +1991,32 @@ impl SessionStore {
         let outdated = !guard.meta.fingerprints.is_empty()
             && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
         drop(guard);
+
+        // Apply non-saturating hyperbolic freshness AFTER low_confidence gating so recent
+        // sessions rise above older equal matches without ever masking weak unrelated queries.
+        if has_query && !deduped.is_empty() {
+            let now_secs = crate::freshness::now_unix_secs();
+            for hit in &mut deduped {
+                let mut s = crate::freshness::blend_freshness(
+                    hit.score,
+                    hit.timestamp,
+                    now_secs,
+                    crate::freshness::SESSION_HALF_LIFE_DAYS,
+                    crate::freshness::SESSION_FRESHNESS_WEIGHT,
+                );
+                if hit.working {
+                    s = (s + 0.02).min(1.0);
+                }
+                hit.score = s.clamp(0.0, 1.0);
+            }
+            deduped.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.timestamp.cmp(&a.timestamp))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+        }
+
         deduped.truncate(limit);
         sanitize_hits_during_upgrade(outdated, &mut deduped);
 
@@ -3657,8 +3683,8 @@ mod tests {
         fs::create_dir_all(&claude_sub_dir)?;
         fs::write(
             claude_sub_dir.join("agent-abc123.jsonl"),
-            r#"{"type":"user","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","cwd":"/tmp/aginus","timestamp":"2026-12-24T12:00:00Z","message":{"role":"user","content":"Audit Swift concurrency safety in HostConnection.swift"}}
-{"type":"assistant","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","timestamp":"2026-12-24T12:00:10Z","message":{"role":"assistant","content":"Completed audit of actor isolation in HostConnection.swift."}}
+            r#"{"type":"user","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","cwd":"/tmp/aginus","timestamp":"2026-12-24T10:00:00Z","message":{"role":"user","content":"Audit Swift concurrency safety in HostConnection.swift"}}
+{"type":"assistant","isSidechain":true,"sessionId":"8ef237c2-a151-49f2-b6c9-5e8a0b34232e","agentId":"abc123","timestamp":"2026-12-24T10:00:10Z","message":{"role":"assistant","content":"Completed audit of actor isolation in HostConnection.swift."}}
 "#,
         )?;
 
@@ -4973,6 +4999,97 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0426_sessions_search_boosts_fresher_sessions_without_breaking_low_confidence(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let store_dir = dir.path().join("sessions");
+        let fake_home = dir.path().join("home");
+        let fake_claude = fake_home.join(".claude/projects/-tmp-demo");
+        fs::create_dir_all(&fake_claude)?;
+
+        let now = chrono::Utc::now();
+        let ts_old = (now - chrono::Duration::days(150)).to_rfc3339();
+        let ts_new = (now - chrono::Duration::minutes(30)).to_rfc3339();
+        let ts_now = (now - chrono::Duration::minutes(1)).to_rfc3339();
+
+        // Alphabetically FIRST session id (`aaa-...`) is 150 days old
+        let old_path = fake_claude.join("aaa-old-session.jsonl");
+        fs::write(
+            &old_path,
+            format!(
+                "{{\"type\":\"user\",\"timestamp\":\"{ts_old}\",\"cwd\":\"/tmp/demo\",\"message\":{{\"role\":\"user\",\"content\":\"investigar vazamento de memoria no websocket do daemon\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{ts_old}\",\"message\":{{\"role\":\"assistant\",\"content\":\"Corrigimos o vazamento de memoria no websocket do daemon limitando a fila.\"}}}}\n"
+            ),
+        )?;
+        // Alphabetically LAST session id (`zzz-...`) is 30 minutes old with equivalent text
+        let new_path = fake_claude.join("zzz-fresh-session.jsonl");
+        fs::write(
+            &new_path,
+            format!(
+                "{{\"type\":\"user\",\"timestamp\":\"{ts_new}\",\"cwd\":\"/tmp/demo\",\"message\":{{\"role\":\"user\",\"content\":\"investigar vazamento de memoria no websocket do daemon\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{ts_new}\",\"message\":{{\"role\":\"assistant\",\"content\":\"Corrigimos o vazamento de memoria no websocket do daemon limitando a fila.\"}}}}\n"
+            ),
+        )?;
+        // Brand-new unrelated session (1 minute ago) must NOT clear low_confidence
+        let unrelated_path = fake_claude.join("zzz-unrelated-now.jsonl");
+        fs::write(
+            &unrelated_path,
+            format!(
+                "{{\"type\":\"user\",\"timestamp\":\"{ts_now}\",\"cwd\":\"/tmp/demo\",\"message\":{{\"role\":\"user\",\"content\":\"receita de bolo de cenoura com cobertura de chocolate\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{ts_now}\",\"message\":{{\"role\":\"assistant\",\"content\":\"Misture cenoura, ovos, oleo, farinha e acucar e leve ao forno.\"}}}}\n"
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&store_dir)?;
+        let cfg = SessionDiscoverConfig::default();
+        let stats = store.index_all_in_home(&cfg, &fake_home)?;
+        assert_eq!(stats.total_sessions, 3);
+
+        let outcome = store.search_rich(
+            &SessionSearchRequest {
+                query: "vazamento memoria websocket daemon".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(!outcome.low_confidence, "expected confident hit");
+        assert!(outcome.hits.len() >= 2);
+        assert_eq!(
+            outcome.hits[0].session_id,
+            "zzz-fresh-session",
+            "fresher matching session must rank #1 over 150-day-old equal: {:?}",
+            outcome
+                .hits
+                .iter()
+                .map(|h| (&h.session_id, h.score))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            outcome.hits[0].score > outcome.hits[1].score + 0.02,
+            "fresher session must carry a measurable freshness boost: top={} second={}",
+            outcome.hits[0].score,
+            outcome.hits[1].score
+        );
+
+        // Unrelated query touching only 1 weak body word must STILL be low_confidence despite 1m recency
+        let weak = store.search_rich(
+            &SessionSearchRequest {
+                query: "forno quantico astronave".to_owned(),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            weak.low_confidence,
+            "freshness must never mask low_confidence on weak unrelated match: {:?}",
+            weak.hits
+        );
         Ok(())
     }
 }

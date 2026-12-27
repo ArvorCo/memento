@@ -5,6 +5,33 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.26] - 2026-12-27
+
+### Added
+
+- added a shared freshness / recency scoring module (`libmemento::freshness`) using non-saturating
+  hyperbolic decay (`base * (1 - w + w * 1 / (1 + age_days / half_life_days))`) and document-date
+  resolution (explicit dates in paths/titles take precedence over filesystem `mtime` so bulk syncs
+  never make dated archives appear brand new, while undated living documents use real `mtime`)
+- embedded freshness boost across every retrieval surface with full TDD coverage:
+  - interactive vault search (`search_paged`) with pre-rerank over-fetching and hybrid vault search
+    (`search_hybrid_question`)
+  - project document / passage search (`code/texts`)
+  - agent session search (`sessions search`, applied after `low_confidence` gating so weak recent
+    noise never masks `low_confidence`)
+  - operational memory (`ops search` / `diagnose`)
+  - code search (`code search`, subtle bounded preference using in-memory fingerprint mtimes after
+    `low_confidence` gating so exact/semantic matches are preserved while active code wins ties)
+  - semantic daemon search (`mementod /query`), falling back to file `mtime` when undated documents
+    lack a date token in their path or title
+- exposed `features.freshnessBoost: true` in `memento capabilities --json`
+
+### Fixed
+
+- fixed Claude, Codex, Droid, and legacy OpenClaw JSONL session parsers so real RFC3339 message
+  timestamps take precedence over filesystem `mtime` instead of being overridden whenever a file
+  copy or sync touches `mtime`
+
 ## [0.4.25] - 2026-12-27
 
 ### Fixed

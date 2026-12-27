@@ -763,6 +763,7 @@ impl OpsStore {
         )?;
         let max_raw = top.first().map(|(s, _)| *s as f64).unwrap_or(1.0).max(1e-6);
 
+        let now_secs = crate::freshness::now_unix_secs();
         let mut hits = Vec::with_capacity(top.len());
         for (raw, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
@@ -786,7 +787,15 @@ impl OpsStore {
             let authority = ((record.use_count as f64).ln_1p() * 0.03).min(0.10);
             let stale_warning = check_file_staleness(&record);
             let stale_penalty = if stale_warning.is_some() { 0.25 } else { 0.0 };
-            let score = (norm_bm25 + repo_bonus + authority - stale_penalty).clamp(0.0, 1.0);
+            let base_score = (norm_bm25 + repo_bonus + authority - stale_penalty).clamp(0.0, 1.0);
+            let score = crate::freshness::blend_freshness(
+                base_score,
+                record.updated_at,
+                now_secs,
+                crate::freshness::OPS_HALF_LIFE_DAYS,
+                crate::freshness::OPS_FRESHNESS_WEIGHT,
+            )
+            .clamp(0.0, 1.0);
             hits.push(OpsHit {
                 record,
                 score,
@@ -1318,6 +1327,75 @@ mod tests {
         let raw_log = fs::read_to_string(dir.path().join("telemetry.jsonl"))?;
         assert!(!raw_log.contains("\"query\""));
         assert!(!raw_log.contains("\"task\""));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0426_ops_search_boosts_fresher_decisions_over_older_ones() -> Result<()> {
+        let dir = tempdir()?;
+        let store = OpsStore::open_or_create(dir.path())?;
+        let old_rec = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Cache eviction policy for gateway".to_owned(),
+            content: "Use LRU cache eviction policy for gateway response store.".to_owned(),
+            repo: Some("demo".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: None,
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+        let fresh_rec = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Cache eviction policy for gateway".to_owned(),
+            content: "Use LRU cache eviction policy for gateway response store.".to_owned(),
+            repo: Some("demo".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: None,
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+
+        // Backdate `old_rec` by 180 days and give it slightly higher `use_count` (2 vs 1)
+        // so without freshness boost `old_rec` would win!
+        {
+            let mut guard = store.inner.lock().unwrap();
+            if let Some(r) = guard.records.get_mut(&old_rec.id) {
+                r.updated_at -= 180 * 86_400;
+                r.created_at -= 180 * 86_400;
+                r.use_count = 2;
+            }
+        }
+
+        let hits = store.search(
+            &OpsSearchRequest {
+                query: "cache eviction policy gateway".to_owned(),
+                repo: Some("demo".to_owned()),
+                limit: 5,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].record.id,
+            fresh_rec.id,
+            "fresher decision must rank #1 over 180-day-old decision: {:?}",
+            hits.iter()
+                .map(|h| (&h.record.id, h.score, h.record.updated_at))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            hits[0].score > hits[1].score + 0.01,
+            "fresher decision must have strictly higher score: top={} second={}",
+            hits[0].score,
+            hits[1].score
+        );
         Ok(())
     }
 }

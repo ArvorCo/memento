@@ -312,6 +312,27 @@ impl TextIndex {
                 }
             }
         }
+        let now_secs = crate::freshness::now_unix_secs();
+        for (rrf_score, note) in &mut notes {
+            let eff_ts =
+                crate::freshness::effective_document_timestamp(&note.path, None, note.mtime);
+            *rrf_score = crate::freshness::blend_freshness(
+                *rrf_score,
+                eff_ts,
+                now_secs,
+                crate::freshness::PASSAGES_HALF_LIFE_DAYS,
+                crate::freshness::PASSAGES_FRESHNESS_WEIGHT,
+            );
+            if let Some(s) = note.score {
+                note.score = Some(crate::freshness::blend_freshness(
+                    s,
+                    eff_ts,
+                    now_secs,
+                    crate::freshness::PASSAGES_HALF_LIFE_DAYS,
+                    crate::freshness::PASSAGES_FRESHNESS_WEIGHT,
+                ));
+            }
+        }
         notes.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
                 .then_with(|| {
@@ -1425,6 +1446,54 @@ mod tests {
         assert_eq!(
             proj.get("dados/amostra_01.txt").copied(),
             Some(PT.len() as u64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0426_project_texts_boost_fresher_documents_over_older_equals() -> Result<()> {
+        let base = "Relatório técnico de auditoria energética nas usinas solares do Nordeste com metas anuais de despacho.";
+        let root = project(&[
+            (
+                "a_2021-03-15_relatorio.txt",
+                format!("{base} Edição arquivada primeiro trimestre.\n").as_bytes(),
+            ),
+            (
+                "b_antigo_relatorio.txt",
+                format!("{base} Edição anterior consolidada sem revisão.\n").as_bytes(),
+            ),
+            (
+                "z_atual_relatorio.txt",
+                format!("{base} Edição corrente validada pela equipe.\n").as_bytes(),
+            ),
+        ])?;
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(200 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(root.path().join("b_antigo_relatorio.txt"))?
+            .set_modified(old_time)?;
+
+        let store = tempdir()?;
+        let index = TextIndex::new(store.path().join("texts"), &[]);
+        index.refresh(&[("energia".to_owned(), root.path().to_path_buf())], None)?;
+
+        let hits = index.search(&["auditoria energética usinas solares"], None, 5, false)?;
+        assert_eq!(
+            hits.len(),
+            3,
+            "all three distinct editions must be returned"
+        );
+        let paths: Vec<&str> = hits.iter().map(|h| h.file_path.as_str()).collect();
+        assert_eq!(
+            paths.first().copied(),
+            Some("z_atual_relatorio.txt"),
+            "project texts search must boost fresher document ahead of older alphabetical equals: {paths:?}"
+        );
+        assert!(
+            hits[0].score > hits[1].score,
+            "fresher passage must have strictly higher score: top={} second={}",
+            hits[0].score,
+            hits[1].score
         );
         Ok(())
     }

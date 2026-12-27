@@ -1097,18 +1097,32 @@ impl VaultIndex {
         };
 
         let primary_q = self.build_terms_query(&searcher, &primary_terms, false);
+        let rerank_limit = if sort.is_none() && offset == 0 {
+            limit.map(|l| {
+                if l > 0 {
+                    l.saturating_mul(3).clamp(24, 96)
+                } else {
+                    0
+                }
+            })
+        } else {
+            limit
+        };
         let mut page = self.execute_query_paged(
             &searcher,
             Some(primary_q),
             &filter_clauses,
             sort,
             offset,
-            limit,
+            rerank_limit,
             include_facets,
         )?;
         if page.total > 0 {
             if sort.is_none() && offset == 0 && !page.notes.is_empty() {
                 rerank_interactive_page(&mut page.notes, raw_query, &primary_terms);
+                if let Some(lim) = limit {
+                    page.notes.truncate(lim);
+                }
             }
             return Ok(page);
         }
@@ -1122,12 +1136,15 @@ impl VaultIndex {
                 &filter_clauses,
                 sort,
                 offset,
-                limit,
+                rerank_limit,
                 include_facets,
             )?;
             if stripped_page.total > 0 {
                 if sort.is_none() && offset == 0 && !stripped_page.notes.is_empty() {
                     rerank_interactive_page(&mut stripped_page.notes, raw_query, &stripped);
+                    if let Some(lim) = limit {
+                        stripped_page.notes.truncate(lim);
+                    }
                 }
                 return Ok(stripped_page);
             }
@@ -1301,6 +1318,7 @@ impl VaultIndex {
             .max(1e-6);
         let folded_query = query::fold_lowercase(question.trim());
 
+        let now_secs = crate::freshness::now_unix_secs();
         let mut ranked: Vec<(f64, Note)> = Vec::with_capacity(top_docs.len());
         for (raw_score, addr) in top_docs {
             let mut note = self.doc_to_note(
@@ -1337,10 +1355,23 @@ impl VaultIndex {
             } else {
                 0.0
             };
-            let final_score = ((0.50 * rel_bm25 + 0.30 * abs_bm25) * (0.55 + 0.45 * coverage)
+            let base_score = ((0.50 * rel_bm25 + 0.30 * abs_bm25) * (0.55 + 0.45 * coverage)
                 + exact_bonus
                 + link_bonus)
                 .clamp(0.0, 1.0);
+            let eff_ts = crate::freshness::effective_document_timestamp(
+                &note.path,
+                Some(&note.title),
+                note.mtime,
+            );
+            let final_score = crate::freshness::blend_freshness(
+                base_score,
+                eff_ts,
+                now_secs,
+                crate::freshness::VAULT_HALF_LIFE_DAYS,
+                crate::freshness::VAULT_FRESHNESS_WEIGHT,
+            )
+            .clamp(0.0, 1.0);
             note.score = Some(final_score);
             ranked.push((final_score, note));
         }
@@ -2470,6 +2501,7 @@ fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::T
     if notes.len() <= 1 {
         return;
     }
+    let now_secs = crate::freshness::now_unix_secs();
     let folded_query = query::fold_lowercase(raw_query.trim().trim_matches('"'));
     let content_terms: Vec<&str> = terms.0.iter().map(|t| t.folded.as_str()).collect();
     for note in notes.iter_mut() {
@@ -2493,7 +2525,21 @@ fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::T
             let matched = content_terms.iter().filter(|t| meta.contains(*t)).count();
             bonus += 0.08 * (matched as f64 / content_terms.len() as f64);
         }
-        note.score = Some((base + bonus).min(1.0));
+        let boosted = (base + bonus).min(1.0);
+        let eff_ts = crate::freshness::effective_document_timestamp(
+            &note.path,
+            Some(&note.title),
+            note.mtime,
+        );
+        let scored = crate::freshness::blend_freshness(
+            boosted,
+            eff_ts,
+            now_secs,
+            crate::freshness::VAULT_HALF_LIFE_DAYS,
+            crate::freshness::VAULT_FRESHNESS_WEIGHT,
+        )
+        .clamp(0.0, 1.0);
+        note.score = Some(scored);
     }
     notes.sort_by(|a, b| {
         b.score
@@ -3153,6 +3199,77 @@ mod tests {
         assert_eq!(
             ascii_hits.first().map(|n| n.path.as_str()),
             Some("ascii_only.md")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0426_vault_search_and_hybrid_boost_fresher_notes_over_older_equals() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(vault.join("archive"))?;
+        fs::create_dir_all(vault.join("notes"))?;
+
+        let body = "# Cluster Rollout\n\nPrimary failover runbook for Kubernetes ingress migration and canary probes.\n";
+        // Alphabetically FIRST, old filesystem mtime (180 days ago)
+        let old_file = vault.join("notes/a_old_rollout.md");
+        fs::write(&old_file, body)?;
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(180 * 86_400);
+        fs::File::options()
+            .write(true)
+            .open(&old_file)?
+            .set_modified(old_time)?;
+
+        // Alphabetically SECOND, explicit 2020 path date BUT touched today (simulating bulk sync!)
+        let sync_touched_archive = vault.join("archive/2020-01-10-rollout.md");
+        fs::write(&sync_touched_archive, body)?;
+
+        // Alphabetically LAST, recent mtime (today)
+        let fresh_file = vault.join("notes/z_recent_rollout.md");
+        fs::write(&fresh_file, body)?;
+
+        // Unrelated note from today must NEVER outrank an exact match
+        let unrelated_fresh = vault.join("notes/zz_unrelated_today.md");
+        fs::write(
+            &unrelated_fresh,
+            "# Coffee Log\n\nEspresso grind settings and water temperature notes.\n",
+        )?;
+
+        VaultIndex::refresh(&db, &vault)?;
+        let index = VaultIndex::open(&db)?;
+
+        // 1. Interactive `search` (`search_paged`) must rank today's `z_recent_rollout.md` #1
+        // ahead of both `a_old_rollout.md` (180d old) and `archive/2020-01-10-rollout.md`
+        // (whose explicit 2020 path date overrides sync-touched mtime).
+        let hits = index.search(
+            "kubernetes ingress failover",
+            &Filters::default(),
+            None,
+            None,
+        )?;
+        let paths: Vec<&str> = hits.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            paths.first().copied(),
+            Some("notes/z_recent_rollout.md"),
+            "interactive vault search must rank fresher note #1 ahead of older/archive equals: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"notes/zz_unrelated_today.md"),
+            "unrelated recent note must not pollute results: {paths:?}"
+        );
+
+        // 2. Hybrid question search (`search_hybrid_question`) must also rank fresher note #1.
+        let hybrid = index.search_hybrid_question("kubernetes ingress failover", &[], 5)?;
+        let hpaths: Vec<&str> = hybrid.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            hpaths.first().copied(),
+            Some("notes/z_recent_rollout.md"),
+            "hybrid vault search must rank fresher note #1: {hpaths:?}"
+        );
+        assert!(
+            hybrid[0].score.unwrap_or(0.0) > hybrid[1].score.unwrap_or(0.0),
+            "fresher note must have strictly higher hybrid score than older equal"
         );
         Ok(())
     }
