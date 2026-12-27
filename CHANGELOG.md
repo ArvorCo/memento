@@ -5,6 +5,39 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.28] - 2026-12-27
+
+### Fixed
+
+- fixed `code search --kind text` recency ordering and score monotonicity: freshness is now applied
+  to each wording's passage ranking *before* multi-wording RRF fusion, the emitted `TextHit.score`
+  is always the exact authoritative score used to sort the list (guaranteeing monotonically
+  non-increasing scores across every result), and identical-text deduplication always retains the
+  newest document
+- spawned the background `code/texts` v5 -> v6 format and redaction upgrade on its own dedicated
+  daemon startup thread (`memento-texts-upgrade`), preventing large code repositories (`> 1,500`
+  symbols) from delaying `code/texts` conversion and ensuring unmasked `0.4.22` text `.store`
+  segments are rewritten cleanly on disk at startup without requiring a manual `code index`; also
+  added brief rename retries on Windows for concurrent readers
+- removed `1.0` score saturation before freshness blending in `VaultIndex::rerank_interactive_page`
+  so stronger exact/accented matches never tie-saturate with folded matches across 1-second `mtime`
+  boundaries
+- recognized standalone past calendar years in filenames and paths (e.g. `2023 nota.md`,
+  `archive/2021/resumo.md`) as a fallback document date when no fuller date is present, while
+  leaving current-year files, future years, and technical prefixes (`rfc-2023`, `port-2022`,
+  `v2023`, `issue_2021`) untouched
+- fixed 7 false-positive secret masks (`"voltei a senha para testar"`, `"the password was changed
+  back to normal"`, `"cambié la contraseña a tiempo"`, `"gem push --key rubygems a.gem"`,
+  `"wpa_passphrase prints the network block"`, `"pulumi config set --secret reads stdin"`, and
+  `"SECRET_KEY_ROTATION=monthly"`)
+- bumped `REDACTION_RULE_VERSION` to `12` and added redaction for 13 additional secret formats
+  (unquoted, single-quoted, double-quoted, 0–240 char prefixes, and 4-separator same-line
+  repetition): `"defini a senha como …"`, `"coloquei … como senha"`, `"ficou … a senha do banco"`,
+  `"mudaram a senha do wifi pra …"`, `"new pw is …"`, `"use … as the password"`,
+  `"la contraseña quedó en …"`, `bw unlock …`, `bw login <user> …`,
+  `az storage blob list --account-key …`, `cypher-shell -u <user> -p …`, `zfs load-key … <<< …`,
+  and `sops --set '["pw"] "…"' …`
+
 ## [0.4.27] - 2026-12-27
 
 ### Fixed

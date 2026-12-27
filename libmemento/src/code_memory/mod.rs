@@ -949,29 +949,38 @@ impl CodeStore {
                 bg_stale_redact_keys = stale_redact_keys;
             }
         }
-        if !bg_stale_redact_keys.is_empty()
-            || texts_needs_format_upgrade
-            || texts_needs_redact_upgrade
-        {
+        if !bg_stale_redact_keys.is_empty() {
             let dir_bg = store.dir.clone();
             let inner_bg = Arc::clone(&store.inner);
             let writer_bg = Arc::clone(&store.writer_lock);
-            let texts_bg = Arc::clone(&store.texts);
-            if std::thread::Builder::new()
+            let _ = std::thread::Builder::new()
                 .name("memento-code-redact-migrate".into())
                 .spawn(move || {
-                    if !bg_stale_redact_keys.is_empty() {
-                        migrate_stale_redaction_repos(
-                            &dir_bg,
-                            &inner_bg,
-                            &writer_bg,
-                            bg_stale_redact_keys,
-                        );
-                    }
+                    migrate_stale_redaction_repos(
+                        &dir_bg,
+                        &inner_bg,
+                        &writer_bg,
+                        bg_stale_redact_keys,
+                    );
+                });
+        }
+        if texts_needs_format_upgrade || texts_needs_redact_upgrade {
+            let texts_bg = Arc::clone(&store.texts);
+            if std::thread::Builder::new()
+                .name("memento-texts-upgrade".into())
+                .spawn(move || {
                     if texts_needs_format_upgrade {
-                        let _ = texts_bg.upgrade_format_if_needed(&known_repos);
+                        if let Err(err) = texts_bg.upgrade_format_if_needed(&known_repos) {
+                            eprintln!(
+                                "memento: background code/texts format upgrade failed: {err}"
+                            );
+                        }
                     } else if texts_needs_redact_upgrade {
-                        let _ = texts_bg.migrate_redaction_if_needed();
+                        if let Err(err) = texts_bg.migrate_redaction_if_needed() {
+                            eprintln!(
+                                "memento: background code/texts redaction migration failed: {err}"
+                            );
+                        }
                     }
                 })
                 .is_err()
@@ -12103,6 +12112,104 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
             "empty text search during active reindex must emit 'textos sendo reindexados'"
         );
         recovered.texts.mark_reindexing(false);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0428_item4_v5_texts_background_upgrade_purges_unmasked_store_even_with_large_stale_code(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo_a = tmp.path().join("alpha");
+        fs::create_dir_all(&repo_a)?;
+
+        fs::write(repo_a.join("lib.rs"), "pub fn alpha_fn() -> i32 { 1 }\n")?;
+        fs::write(
+            repo_a.join("segredo.md"),
+            "# Deploy\n\nComando antigo: bw unlock ZxStoreOnDisk99\n",
+        )?;
+
+        {
+            let store = CodeStore::open_or_create(&store_dir)?;
+            store.index_repo(Some("alpha"), &repo_a)?;
+        }
+
+        // Simulate a 0.4.22 store where:
+        // 1) code/texts is at version 5, redaction_rule_version 9, AND the Tantivy `.store`
+        //    holds an UNREDACTED secret on disk;
+        // 2) repo_meta.json reports a large (> 1,500 symbols) stale repo so code redaction
+        //    migration takes the background path.
+        let texts_dir = store_dir.join("texts");
+        {
+            let raw_text = "# Deploy\n\nComando antigo: bw unlock ZxStoreOnDisk99";
+            let tidx = TextIndex::new(texts_dir.clone(), SKIP_DIRS);
+            tidx.overwrite_raw_passage_for_test("alpha", "segredo.md", raw_text)?;
+        }
+        let texts_meta_path = texts_dir.join("texts_meta.json");
+        let mut tmeta: serde_json::Value = serde_json::from_slice(&fs::read(&texts_meta_path)?)?;
+        tmeta["version"] = serde_json::json!(5);
+        tmeta["redaction_rule_version"] = serde_json::json!(9);
+        fs::write(&texts_meta_path, serde_json::to_vec(&tmeta)?)?;
+
+        let repo_meta_path = store_dir.join("repo_meta.json");
+        let mut rmeta: serde_json::Value = serde_json::from_slice(&fs::read(&repo_meta_path)?)?;
+        rmeta["repos"]["alpha"]["symbol_count"] = serde_json::json!(20_000);
+        rmeta["repos"]["alpha"]["redaction_rule_version"] = serde_json::json!(9);
+        fs::write(&repo_meta_path, serde_json::to_vec(&rmeta)?)?;
+
+        // Reopen: texts upgrade MUST run automatically on startup (in its own thread, without
+        // waiting for `code index`) and rewrite `code/texts` on disk to version 6 with the raw
+        // secret completely purged from stored Tantivy documents!
+        let reopened = CodeStore::open_or_create(&store_dir)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !reopened.texts.is_reindexing() {
+                if let Ok(bytes) = fs::read(&texts_meta_path) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if v["version"].as_u64() == Some(6)
+                            && v["redaction_rule_version"].as_u64()
+                                == Some(crate::ops_memory::REDACTION_RULE_VERSION as u64)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let final_meta: serde_json::Value = serde_json::from_slice(&fs::read(&texts_meta_path)?)?;
+        assert_eq!(final_meta["version"].as_u64(), Some(6));
+        assert_eq!(
+            final_meta["redaction_rule_version"].as_u64(),
+            Some(crate::ops_memory::REDACTION_RULE_VERSION as u64)
+        );
+        // Inspect the stored Tantivy documents on disk directly (NOT just redacted query output!)
+        // to prove the raw secret is gone from `code/texts/*.store`.
+        let index = tantivy::Index::open_in_dir(&texts_dir)?;
+        let schema = index.schema();
+        let body_f = schema.get_field("body").unwrap();
+        let excerpt_f = schema.get_field("excerpt").unwrap();
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        for seg in searcher.segment_readers() {
+            let store = seg.get_store_reader(16)?;
+            for doc_id in seg.doc_ids_alive() {
+                let doc = store.get::<TantivyDocument>(doc_id)?;
+                let body = doc
+                    .get_first(body_f)
+                    .and_then(|v| tantivy::schema::Value::as_str(&v))
+                    .unwrap_or_default();
+                let excerpt = doc
+                    .get_first(excerpt_f)
+                    .and_then(|v| tantivy::schema::Value::as_str(&v))
+                    .unwrap_or_default();
+                assert!(
+                    !body.contains("ZxStoreOnDisk99") && !excerpt.contains("ZxStoreOnDisk99"),
+                    "Item 4: raw secret remained on disk in code/texts/*.store: body={body:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

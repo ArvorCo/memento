@@ -351,7 +351,11 @@ impl TextIndex {
     }
 
     /// Rank passages for one or more wordings of the same question (the original and, for example,
-    /// its translation). At most one passage per file is returned, and repeated copies are merged.
+    /// its translation). At most one passage per file is returned, and repeated copies are merged
+    /// keeping the newest document.
+    ///
+    /// Freshness is applied per wording before RRF fusion and the returned `TextHit.score` is the
+    /// exact score used to order the final list, guaranteeing monotonic non-increasing scores.
     ///
     /// A passage must contain every content word. `relaxed` also accepts passages with half of them
     /// and tolerates typos, for searches that ask for texts and nothing else.
@@ -366,57 +370,99 @@ impl TextIndex {
             return Ok(Vec::new());
         };
         let pool = (limit * 8).clamp(24, 200);
-        let mut notes: Vec<(f64, Note)> = Vec::new();
+        let now_secs = crate::freshness::now_unix_secs();
+
+        struct Candidate {
+            rrf_sum: f64,
+            max_fresh: f64,
+            eff_ts: i64,
+            note: Note,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
         let mut position: HashMap<(String, usize), usize> = HashMap::new();
+        let mut active_wordings = 0usize;
+
         for wording in wordings {
             let ranked = index.search_passages(wording, repo, pool, relaxed)?;
-            for (rank, note) in ranked.into_iter().enumerate() {
+            if ranked.is_empty() {
+                continue;
+            }
+            active_wordings += 1;
+
+            // Apply freshness BEFORE RRF rank assignment so fresher equal/near-equal passages
+            // always rank ahead of older ones and identical copies prefer the newest file.
+            let mut per_wording: Vec<(f64, i64, Note)> = ranked
+                .into_iter()
+                .map(|mut note| {
+                    let eff_ts = crate::freshness::effective_document_timestamp_at(
+                        &note.path, None, None, note.mtime, now_secs,
+                    );
+                    let fresh = crate::freshness::blend_freshness(
+                        note.score.unwrap_or(0.0),
+                        eff_ts,
+                        now_secs,
+                        crate::freshness::PASSAGES_HALF_LIFE_DAYS,
+                        crate::freshness::PASSAGES_FRESHNESS_WEIGHT,
+                    );
+                    note.score = Some(fresh);
+                    (fresh, eff_ts, note)
+                })
+                .collect();
+            per_wording.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.path.cmp(&b.2.path))
+            });
+
+            for (rank, (fresh, eff_ts, note)) in per_wording.into_iter().enumerate() {
                 let gain = 1.0 / (RRF_K + rank as f64);
                 let key = (note.path.clone(), note.lines.0);
                 if let Some(&at) = position.get(&key) {
-                    notes[at].0 += gain;
+                    candidates[at].rrf_sum += gain;
+                    if fresh > candidates[at].max_fresh {
+                        candidates[at].max_fresh = fresh;
+                    }
                 } else {
-                    position.insert(key, notes.len());
-                    notes.push((gain, note));
+                    position.insert(key, candidates.len());
+                    candidates.push(Candidate {
+                        rrf_sum: gain,
+                        max_fresh: fresh,
+                        eff_ts,
+                        note,
+                    });
                 }
             }
         }
-        let now_secs = crate::freshness::now_unix_secs();
-        for (rrf_score, note) in &mut notes {
-            let eff_ts =
-                crate::freshness::effective_document_timestamp(&note.path, None, note.mtime);
-            *rrf_score = crate::freshness::blend_freshness(
-                *rrf_score,
-                eff_ts,
-                now_secs,
-                crate::freshness::PASSAGES_HALF_LIFE_DAYS,
-                crate::freshness::PASSAGES_FRESHNESS_WEIGHT,
-            );
-            if let Some(s) = note.score {
-                note.score = Some(crate::freshness::blend_freshness(
-                    s,
-                    eff_ts,
-                    now_secs,
-                    crate::freshness::PASSAGES_HALF_LIFE_DAYS,
-                    crate::freshness::PASSAGES_FRESHNESS_WEIGHT,
-                ));
-            }
-        }
-        notes.sort_by(|a, b| {
+
+        // Compute the single authoritative final score and store it on `note.score` so the
+        // returned scores are always 100% coherent with list order.
+        let mut ranked_notes: Vec<(f64, i64, Note)> = candidates
+            .into_iter()
+            .map(|mut cand| {
+                let final_score = if active_wordings <= 1 {
+                    cand.max_fresh
+                } else {
+                    let rrf_norm =
+                        (cand.rrf_sum * RRF_K / (active_wordings as f64)).clamp(0.0, 1.0);
+                    (0.65 * rrf_norm + 0.35 * cand.max_fresh).clamp(0.0, 1.0)
+                };
+                cand.note.score = Some(final_score);
+                (final_score, cand.eff_ts, cand.note)
+            })
+            .collect();
+
+        ranked_notes.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
-                .then_with(|| {
-                    b.1.score
-                        .unwrap_or(0.0)
-                        .total_cmp(&a.1.score.unwrap_or(0.0))
-                })
-                .then_with(|| a.1.path.cmp(&b.1.path))
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.path.cmp(&b.2.path))
         });
 
         let mut files = HashSet::new();
         let mut copies = HashSet::new();
-        let mut page: Vec<Note> = notes
+        let mut page: Vec<Note> = ranked_notes
             .into_iter()
-            .map(|(_, note)| note)
+            .map(|(_, _, note)| note)
             .filter(|note| files.insert(note.path.clone()) && copies.insert(note.excerpt.clone()))
             .take(limit)
             .collect();
@@ -426,6 +472,40 @@ impl TextIndex {
             .into_iter()
             .map(|note| to_hit(note, outdated))
             .collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overwrite_raw_passage_for_test(
+        &self,
+        repo: &str,
+        rel: &str,
+        raw_text: &str,
+    ) -> Result<()> {
+        let _writing = self
+            .writing
+            .lock()
+            .map_err(|_| anyhow!("text index writer lock poisoned"))?;
+        let index = self.open_for_writing()?;
+        let mut writer: IndexWriter = index.index.writer_with_num_threads(1, 20_000_000)?;
+        let path = format!("{repo}/{rel}");
+        writer.delete_term(Term::from_field_text(index.fields.path_exact, &path));
+        let item = PendingText {
+            repo: repo.to_owned(),
+            rel: rel.to_owned(),
+            file: PathBuf::from(&path),
+            stamp: String::new(),
+            mtime: 1_700_000_000,
+            size: raw_text.len() as u64,
+        };
+        let passage = Passage {
+            line_start: 1,
+            line_end: raw_text.lines().count().max(1),
+            text: raw_text.to_owned(),
+        };
+        writer.add_document(passage_doc(&index, &item, &path, &passage))?;
+        writer.commit()?;
+        index.reload()?;
+        Ok(())
     }
 
     /// Number of passages currently searchable.
@@ -2009,6 +2089,130 @@ mod tests {
             hits_beta_after.len(),
             1,
             "proj_beta texts must remain searchable after single-repo refresh of proj_alpha"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0428_item1_text_search_orders_by_final_score_and_dedup_keeps_newest() -> Result<()> {
+        // Exact reproduction from Prompt 0.4.27 Item 1:
+        // Two notes differing by 1 word ("novo" vs "velho"), 365 days vs 1500 days old.
+        let root = project(&[
+            (
+                "a_velho.md",
+                b"O texto velho explica a colheita de ervilha em detalhes.\n",
+            ),
+            (
+                "z_novo.md",
+                b"O texto novo explica a colheita de ervilha em detalhes.\n",
+            ),
+            (
+                "b_identico_velho.md",
+                b"Guia completo sobre semeadura de lentilha no inverno rigoroso.\n",
+            ),
+            (
+                "y_identico_novo.md",
+                b"Guia completo sobre semeadura de lentilha no inverno rigoroso.\n",
+            ),
+            (
+                "c_medio.md",
+                b"Resumo sobre colheita de ervilha no campo.\n",
+            ),
+        ])?;
+
+        let now = std::time::SystemTime::now();
+        let set_age = |rel: &str, days: u64| -> Result<()> {
+            let ts = now - std::time::Duration::from_secs(days * 86_400);
+            fs::File::options()
+                .write(true)
+                .open(root.path().join(rel))?
+                .set_modified(ts)?;
+            Ok(())
+        };
+        set_age("a_velho.md", 1500)?;
+        set_age("z_novo.md", 365)?;
+        set_age("b_identico_velho.md", 1500)?;
+        set_age("y_identico_novo.md", 365)?;
+        set_age("c_medio.md", 800)?;
+
+        let store = tempdir()?;
+        let index = TextIndex::new(store.path().join("texts"), &[]);
+        index.refresh(&[("agro".to_owned(), root.path().to_path_buf())], None)?;
+
+        // 1. Single wording: newer must come BEFORE older AND scores must be monotonically non-increasing.
+        let hits = index.search(&["colheita de ervilha"], Some("agro"), 10, true)?;
+        assert!(hits.len() >= 2, "expected at least 2 hits: {hits:?}");
+        let pos_novo = hits
+            .iter()
+            .position(|h| h.file_path == "z_novo.md")
+            .expect("z_novo.md present");
+        let pos_velho = hits
+            .iter()
+            .position(|h| h.file_path == "a_velho.md")
+            .expect("a_velho.md present");
+        assert!(
+            pos_novo < pos_velho,
+            "newer text (365d) must rank ahead of older text (1500d): {:?}",
+            hits.iter()
+                .map(|h| (&h.file_path, h.score))
+                .collect::<Vec<_>>()
+        );
+        for pair in hits.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "returned scores must be monotonically non-increasing: {} ({}) < {} ({})",
+                pair[0].file_path,
+                pair[0].score,
+                pair[1].file_path,
+                pair[1].score
+            );
+        }
+
+        // 2. Multi-wording (PT + EN RRF): newer still ahead AND scores strictly monotone!
+        let hits_multi = index.search(
+            &["colheita de ervilha", "pea harvest details"],
+            Some("agro"),
+            10,
+            true,
+        )?;
+        let m_novo = hits_multi
+            .iter()
+            .position(|h| h.file_path == "z_novo.md")
+            .expect("z_novo.md present in multi");
+        let m_velho = hits_multi
+            .iter()
+            .position(|h| h.file_path == "a_velho.md")
+            .expect("a_velho.md present in multi");
+        assert!(
+            m_novo < m_velho,
+            "multi-wording search must rank newer ahead of older: {:?}",
+            hits_multi
+                .iter()
+                .map(|h| (&h.file_path, h.score))
+                .collect::<Vec<_>>()
+        );
+        for pair in hits_multi.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "multi-wording scores must be monotonically non-increasing: {} ({}) < {} ({})",
+                pair[0].file_path,
+                pair[0].score,
+                pair[1].file_path,
+                pair[1].score
+            );
+        }
+
+        // 3. Identical texts: dedup keeps ONLY ONE copy, and it MUST be the newer one!
+        let dup_hits = index.search(&["semeadura de lentilha"], Some("agro"), 10, true)?;
+        assert_eq!(
+            dup_hits.len(),
+            1,
+            "identical texts should deduplicate to 1 hit: {dup_hits:?}"
+        );
+        assert_eq!(
+            dup_hits[0].file_path, "y_identico_novo.md",
+            "when two texts are identical, dedup must keep the newer file, not {}",
+            dup_hits[0].file_path
         );
         Ok(())
     }

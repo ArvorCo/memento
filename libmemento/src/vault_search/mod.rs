@@ -2544,7 +2544,9 @@ fn rerank_interactive_page(notes: &mut [Note], raw_query: &str, terms: &query::T
             let matched = content_terms.iter().filter(|t| meta.contains(*t)).count();
             bonus += 0.08 * (matched as f64 / content_terms.len() as f64);
         }
-        let boosted = (base + bonus).min(1.0);
+        // Avoid clamping at 1.0 before freshness blending so stronger exact/accented matches
+        // never tie-saturate with weaker folded matches across 1-second mtime boundaries.
+        let boosted = (base + bonus) / 1.33;
         let eff_ts = crate::freshness::effective_document_timestamp_at(
             &note.path,
             Some(&note.title),
