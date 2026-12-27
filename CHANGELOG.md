@@ -5,6 +5,14 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.25] - 2026-12-27
+
+### Fixed
+
+- made `scripts/test-target-guard.sh` portable across Linux (`dash` `/bin/sh`) and macOS (`zsh`/`bash`)
+  so the multi-platform release workflow and Homebrew tap publish all `0.4.24` disk, index, and
+  log-rotation optimizations cleanly
+
 ## [0.4.24] - 2026-12-27
 
 ### Added
