@@ -42,7 +42,7 @@ const MAX_STEM_TOKENS: usize = 1_536;
 /// Files are read and committed in batches, so memory stays flat and an interrupted run resumes.
 const BATCH_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WORKERS: usize = 4;
-const MAX_SCAN_WORKERS: usize = 8;
+const MAX_SCAN_WORKERS: usize = 4;
 const WRITER_HEAP_BYTES: usize = 64 * 1024 * 1024;
 const MIGRATION_WRITER_HEAP_BYTES: usize = 32 * 1024 * 1024;
 const STREAM_UPGRADE_BATCH_DOCS: usize = 2_000;
@@ -154,6 +154,7 @@ pub struct TextIndex {
     redaction_outdated: AtomicBool,
     reindexing: AtomicBool,
     progress: Mutex<Option<TextMigrationProgress>>,
+    live_processed_passages: Arc<AtomicUsize>,
 }
 
 struct ReindexGuard<'a>(&'a AtomicBool);
@@ -200,12 +201,19 @@ impl TextIndex {
             redaction_outdated: AtomicBool::new(false),
             reindexing: AtomicBool::new(false),
             progress: Mutex::new(None),
+            live_processed_passages: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Snapshot of any currently running `code/texts` upgrade or redaction migration.
     pub fn migration_progress(&self) -> Option<TextMigrationProgress> {
-        self.progress.lock().ok().and_then(|g| g.clone())
+        let mut snap = self.progress.lock().ok().and_then(|g| g.clone())?;
+        let live = self.live_processed_passages.load(Ordering::Relaxed) as u64;
+        if live > snap.processed_passages {
+            snap.processed_passages = live;
+            snap.updated_unix_ms = unix_now_ms();
+        }
+        Some(snap)
     }
 
     fn set_progress(&self, next: TextMigrationProgress) {
@@ -374,7 +382,9 @@ impl TextIndex {
         let _progress_guard = ProgressGuard(&self.progress);
 
         let mut total_rewritten = 0usize;
-        let scanned_passages = Arc::new(AtomicUsize::new(0));
+        let mut touched_segment_ids: HashSet<tantivy::index::SegmentId> = HashSet::new();
+        self.live_processed_passages.store(0, Ordering::Relaxed);
+        let scanned_passages = Arc::clone(&self.live_processed_passages);
 
         for (repo_idx, repo_name) in stale_repos.iter().enumerate() {
             self.update_progress(|p| {
@@ -388,7 +398,7 @@ impl TextIndex {
             let Some(index) = self.open()? else {
                 break;
             };
-            let affected_paths =
+            let (affected_paths, repo_touched_segs) =
                 self.scan_repo_affected_paths(&index, repo_name, &scanned_passages)?;
             self.update_progress(|p| {
                 p.processed_passages = scanned_passages.load(Ordering::Relaxed) as u64;
@@ -418,6 +428,7 @@ impl TextIndex {
                             p.phase = "rewriting".to_owned();
                         });
                         let write_index = self.open_for_writing()?;
+                        touched_segment_ids.extend(repo_touched_segs);
                         self.rewrite_affected_paths_locked(
                             &write_index,
                             &mut meta,
@@ -438,20 +449,17 @@ impl TextIndex {
             });
         }
 
-        // Phase 3: Expunge any segments with deleted docs so zero old unmasked secrets remain on
-        // disk, then promote top-level `meta.redaction_rule_version` once all repos are current.
+        // Phase 3: Expunge ONLY the segments that actually held rewritten secrets (avoiding
+        // unnecessary multi-GB merges of untouched clean segments while guaranteeing zero
+        // rewritten unmasked secrets survive on disk), then promote top-level version.
         {
             let _writing = self
                 .writing
                 .lock()
                 .map_err(|_| anyhow!("text index writer lock poisoned"))?;
             if let Some(mut meta) = self.read_meta_readonly()? {
-                if let Ok(write_index) = self.open_for_writing() {
-                    let has_deleted = write_index
-                        .index
-                        .searchable_segment_metas()
-                        .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
-                    if total_rewritten > 0 || has_deleted {
+                if total_rewritten > 0 && !touched_segment_ids.is_empty() {
+                    if let Ok(write_index) = self.open_for_writing() {
                         self.update_progress(|p| {
                             p.phase = "compacting".to_owned();
                         });
@@ -459,9 +467,10 @@ impl TextIndex {
                             .index
                             .writer_with_num_threads(1, MIGRATION_WRITER_HEAP_BYTES)?;
                         writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
-                        crate::ops_memory::expunge_deleted_segments(
+                        crate::ops_memory::expunge_deleted_segments_matching(
                             &write_index.index,
                             &mut writer,
+                            Some(&touched_segment_ids),
                         );
                         writer.wait_merging_threads()?;
                         write_index.reload()?;
@@ -505,8 +514,8 @@ impl TextIndex {
         let (mut meta, needs_redaction_migration) = self.load_meta_for_write()?;
         if needs_redaction_migration {
             // Migrate ONLY the repos requested by this `refresh()` call so `code index <one>`
-            // never stalls behind an entire multi-gigabyte workspace scan; other repos are
-            // handled by the background per-project migrator.
+            // never stalls behind an entire multi-gigabyte workspace scan or multi-GB segment
+            // compaction; other repos are handled by the background per-project migrator.
             let target_names: Vec<String> = repos
                 .iter()
                 .map(|(name, _)| name.clone())
@@ -519,29 +528,16 @@ impl TextIndex {
             if !target_names.is_empty() && self.dir.join("meta.json").is_file() {
                 let write_index = self.open_for_writing()?;
                 let counter = Arc::new(AtomicUsize::new(0));
-                let mut any_rewritten = false;
                 for name in &target_names {
-                    let affected = self.scan_repo_affected_paths(&write_index, name, &counter)?;
+                    let (affected, _) =
+                        self.scan_repo_affected_paths(&write_index, name, &counter)?;
                     if !affected.is_empty() {
-                        let n =
+                        let _ =
                             self.rewrite_affected_paths_locked(&write_index, &mut meta, &affected)?;
-                        if n > 0 {
-                            any_rewritten = true;
-                        }
                     }
                     if let Some(repo_texts) = meta.repos.get_mut(name) {
                         repo_texts.redaction_rule_version = REDACTION_RULE_VERSION;
                     }
-                }
-                if any_rewritten {
-                    let mut writer: IndexWriter = write_index
-                        .index
-                        .writer_with_num_threads(1, MIGRATION_WRITER_HEAP_BYTES)?;
-                    writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
-                    crate::ops_memory::expunge_deleted_segments(&write_index.index, &mut writer);
-                    writer.wait_merging_threads()?;
-                    write_index.reload()?;
-                    let _ = write_index.garbage_collect_stale_files(std::time::Duration::ZERO);
                 }
                 if meta
                     .repos
@@ -1390,13 +1386,14 @@ impl TextIndex {
 
     /// Parallel zero-allocation SIMD scan of a single project's stored passages to identify the
     /// exact `repo/rel` file paths whose text changes under the current `REDACTION_RULE_VERSION`
-    /// or previously contained `[REDACTED_SECRET]`. Runs lock-free via `IndexReader::searcher()`.
+    /// or previously contained `[REDACTED_SECRET]`, plus the exact Tantivy `SegmentId`s containing
+    /// those affected docs. Runs lock-free via `IndexReader::searcher()`.
     fn scan_repo_affected_paths(
         &self,
         index: &VaultIndex,
         repo_name: &str,
         scanned_counter: &Arc<AtomicUsize>,
-    ) -> Result<HashSet<String>> {
+    ) -> Result<(HashSet<String>, HashSet<tantivy::index::SegmentId>)> {
         use tantivy::schema::Value;
 
         let fields = index.fields;
@@ -1410,7 +1407,7 @@ impl TextIndex {
             .into_iter()
             .collect();
         if addrs.is_empty() {
-            return Ok(HashSet::new());
+            return Ok((HashSet::new(), HashSet::new()));
         }
         addrs.sort_unstable_by_key(|a| (a.segment_ord, a.doc_id));
 
@@ -1423,77 +1420,87 @@ impl TextIndex {
         let searcher_ref = &searcher;
         let counter_ref = scanned_counter;
 
-        let partials: Vec<HashSet<String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = addrs
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut local_affected = HashSet::new();
-                        let mut cached_seg_ord: Option<u32> = None;
-                        let mut cached_store = None;
-                        let mut local_count = 0usize;
+        let partials: Vec<(HashSet<String>, HashSet<tantivy::index::SegmentId>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = addrs
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut local_affected = HashSet::new();
+                            let mut local_segs = HashSet::new();
+                            let mut cached_seg_ord: Option<u32> = None;
+                            let mut cached_seg_id: Option<tantivy::index::SegmentId> = None;
+                            let mut cached_store = None;
+                            let mut local_count = 0usize;
 
-                        for &addr in chunk {
-                            if cached_seg_ord != Some(addr.segment_ord) {
-                                cached_store = searcher_ref
-                                    .segment_reader(addr.segment_ord)
-                                    .get_store_reader(16)
-                                    .ok();
-                                cached_seg_ord = Some(addr.segment_ord);
+                            for &addr in chunk {
+                                if cached_seg_ord != Some(addr.segment_ord) {
+                                    let seg = searcher_ref.segment_reader(addr.segment_ord);
+                                    cached_seg_id = Some(seg.segment_id());
+                                    cached_store = seg.get_store_reader(16).ok();
+                                    cached_seg_ord = Some(addr.segment_ord);
+                                }
+                                let Some(store) = cached_store.as_ref() else {
+                                    continue;
+                                };
+                                let Ok(doc) = store.get::<TantivyDocument>(addr.doc_id) else {
+                                    continue;
+                                };
+                                local_count += 1;
+                                if local_count & 0xff == 0 {
+                                    counter_ref.fetch_add(256, Ordering::Relaxed);
+                                }
+                                let Some(path) =
+                                    doc.get_first(fields.path_exact).and_then(|v| v.as_str())
+                                else {
+                                    continue;
+                                };
+                                if !path.split_once('/').is_some_and(|(r, _)| r == repo_name) {
+                                    continue;
+                                }
+                                if local_affected.contains(path) {
+                                    if let Some(sid) = cached_seg_id {
+                                        local_segs.insert(sid);
+                                    }
+                                    continue;
+                                }
+                                let body = doc
+                                    .get_first(fields.body)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let excerpt = doc
+                                    .get_first(fields.excerpt)
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                if body.contains("[REDACTED_SECRET]")
+                                    || excerpt.contains("[REDACTED_SECRET]")
+                                    || needs_redaction(body)
+                                    || needs_redaction(excerpt)
+                                {
+                                    local_affected.insert(path.to_owned());
+                                    if let Some(sid) = cached_seg_id {
+                                        local_segs.insert(sid);
+                                    }
+                                }
                             }
-                            let Some(store) = cached_store.as_ref() else {
-                                continue;
-                            };
-                            let Ok(doc) = store.get::<TantivyDocument>(addr.doc_id) else {
-                                continue;
-                            };
-                            local_count += 1;
-                            if local_count & 0xff == 0 {
-                                counter_ref.fetch_add(256, Ordering::Relaxed);
+                            let rem = local_count & 0xff;
+                            if rem > 0 {
+                                counter_ref.fetch_add(rem, Ordering::Relaxed);
                             }
-                            let Some(path) =
-                                doc.get_first(fields.path_exact).and_then(|v| v.as_str())
-                            else {
-                                continue;
-                            };
-                            if !path.split_once('/').is_some_and(|(r, _)| r == repo_name) {
-                                continue;
-                            }
-                            if local_affected.contains(path) {
-                                continue;
-                            }
-                            let body = doc
-                                .get_first(fields.body)
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            let excerpt = doc
-                                .get_first(fields.excerpt)
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default();
-                            if body.contains("[REDACTED_SECRET]")
-                                || excerpt.contains("[REDACTED_SECRET]")
-                                || needs_redaction(body)
-                                || needs_redaction(excerpt)
-                            {
-                                local_affected.insert(path.to_owned());
-                            }
-                        }
-                        let rem = local_count & 0xff;
-                        if rem > 0 {
-                            counter_ref.fetch_add(rem, Ordering::Relaxed);
-                        }
-                        local_affected
+                            (local_affected, local_segs)
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
 
         let mut affected = HashSet::new();
-        for set in partials {
+        let mut touched_segs = HashSet::new();
+        for (set, segs) in partials {
             affected.extend(set);
+            touched_segs.extend(segs);
         }
-        Ok(affected)
+        Ok((affected, touched_segs))
     }
 
     /// Fetch and scrub stored passages for a single unavailable file path via direct `TermQuery`

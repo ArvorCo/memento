@@ -5,6 +5,24 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.30] - 2026-12-27
+
+### Fixed
+
+- further accelerated `code/texts` and `code/tantivy` upgrades on large multi-gigabyte stores:
+  - added line-by-line SIMD filtering in `redact_named_secrets()`, per-step ASCII byte gates in
+    `redact_told_passwords()`, and `@`-gated URL credential matching in `secret_patterns()`,
+    eliminating per-field scanning on clean JSON/YAML/CSV passages
+  - batched `code/tantivy` deleted-segment expunge to run once at the end of
+    `migrate_stale_redaction_repos()` instead of once per repository
+  - restricted `code/texts` post-migration segment expunge to the exact segments touched by
+    rewritten secrets (`expunge_deleted_segments_matching`) and removed whole-index compaction
+    from single-project `TextIndex::refresh()` so `code index` returns immediately without
+    triggering unrelated multi-gigabyte segment merges
+  - wired `TextIndex::migration_progress()` directly to the live atomic passage scan counter so
+    `status --json` (`active_operation.processed_files`) advances continuously during large
+    repository scans
+
 ## [0.4.29] - 2026-12-27
 
 ### Fixed

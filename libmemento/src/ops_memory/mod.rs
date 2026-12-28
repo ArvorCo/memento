@@ -67,12 +67,30 @@ fn is_tantivy_orphan_segment_file(fname: &str, live_ids: &HashSet<String>) -> bo
 /// drop the writer, and run [`gc_tantivy_index_dir`] with `Duration::ZERO` right afterward so
 /// old segment files are unlinked from disk immediately.
 pub fn expunge_deleted_segments(index: &Index, writer: &mut tantivy::IndexWriter) -> usize {
+    expunge_deleted_segments_matching(index, writer, None)
+}
+
+/// Like [`expunge_deleted_segments`], optionally restricted to `only_ids` (plus any small
+/// segment with `<= 50_000` docs, which compacts in milliseconds), avoiding unnecessary
+/// multi-gigabyte merges of untouched clean segments while guaranteeing every segment that
+/// held rewritten secrets is expunged.
+pub fn expunge_deleted_segments_matching(
+    index: &Index,
+    writer: &mut tantivy::IndexWriter,
+    only_ids: Option<&HashSet<tantivy::index::SegmentId>>,
+) -> usize {
+    const SMALL_SEGMENT_MAX_DOCS: u32 = 50_000;
     let Ok(metas) = index.searchable_segment_metas() else {
         return 0;
     };
     let dirty_ids: Vec<tantivy::index::SegmentId> = metas
         .into_iter()
-        .filter(|meta| meta.num_deleted_docs() > 0)
+        .filter(|meta| {
+            meta.num_deleted_docs() > 0
+                && only_ids.is_none_or(|set| {
+                    meta.max_doc() <= SMALL_SEGMENT_MAX_DOCS || set.contains(&meta.id())
+                })
+        })
         .map(|meta| meta.id())
         .collect();
     if dirty_ids.is_empty() {

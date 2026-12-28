@@ -5688,6 +5688,7 @@ fn migrate_stale_redaction_repos(
 ) {
     const MAX_MIGRATE_FILE_BYTES: u64 = 512 * 1024;
     let current_redact_ver = crate::ops_memory::REDACTION_RULE_VERSION;
+    let mut migrated_repos: Vec<String> = Vec::with_capacity(stale_repos.len());
 
     for repo_ci in stale_repos {
         // Snapshot this repo's root + symbols from Tantivy, then drop the lock immediately.
@@ -5780,7 +5781,6 @@ fn migrate_stale_redaction_repos(
             // `file_lines_opt` is dropped right here -> O(1) file memory!
         }
 
-        let mut did_expunge = false;
         if !updates.is_empty() {
             let _wguard = match writer_lock.lock() {
                 Ok(g) => g,
@@ -5800,61 +5800,50 @@ fn migrate_stale_redaction_repos(
                     let _ = writer.add_document(symbol_to_doc(rec, body, &file_key, fields));
                 }
                 if writer.commit().is_ok() {
-                    // Item 2 (0.4.29): Force-merge every segment that now retains deleted (old
-                    // unmasked) docs BEFORE marking `redaction_rule_version` current, so zero
-                    // deleted unmasked docs survive in `.store` files on disk even below the
-                    // 20% automatic merge threshold.
-                    crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
                     let _ = writer.wait_merging_threads();
-                    did_expunge = true;
-                }
-            }
-            if did_expunge {
-                if let Ok(guard) = inner.lock() {
-                    let _ = guard.reader.reload();
-                }
-                let _ = crate::ops_memory::gc_tantivy_index_dir(
-                    &dir.join("tantivy"),
-                    &index_clone,
-                    Duration::ZERO,
-                );
-            }
-        } else {
-            // Even if this repo had zero new updates under the latest rule version, expunge any
-            // leftover deleted docs from an older partial upgrade before stamping current.
-            let index_clone = inner.lock().ok().map(|guard| guard.index.clone());
-            if let Some(index_clone) = index_clone {
-                let has_deleted = index_clone
-                    .searchable_segment_metas()
-                    .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
-                if has_deleted {
-                    if let Ok(_wguard) = writer_lock.lock() {
-                        if let Ok(mut writer) =
-                            index_clone.writer_with_num_threads(1, 24 * 1024 * 1024)
-                        {
-                            writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
-                            crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
-                            let _ = writer.wait_merging_threads();
-                            did_expunge = true;
-                        }
-                    }
-                    if did_expunge {
-                        if let Ok(guard) = inner.lock() {
-                            let _ = guard.reader.reload();
-                        }
-                        let _ = crate::ops_memory::gc_tantivy_index_dir(
-                            &dir.join("tantivy"),
-                            &index_clone,
-                            Duration::ZERO,
-                        );
+                    if let Ok(guard) = inner.lock() {
+                        let _ = guard.reader.reload();
                     }
                 }
             }
         }
+        migrated_repos.push(repo_ci);
+    }
 
+    // Item 2 (0.4.29): Run ONE single expunge pass after all stale repos have been rewritten
+    // (instead of re-merging large segments 88 times per repo!), reload the reader, unlink old
+    // `.store` files immediately, and ONLY THEN stamp `redaction_rule_version` current so a
+    // mid-migration crash always resumes cleanly and never leaves unmasked `.store` docs behind.
+    let index_for_expunge = inner.lock().ok().map(|guard| guard.index.clone());
+    if let Some(index_clone) = index_for_expunge {
+        let has_deleted = index_clone
+            .searchable_segment_metas()
+            .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
+        if has_deleted {
+            if let Ok(_wguard) = writer_lock.lock() {
+                if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 24 * 1024 * 1024) {
+                    writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+                    crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
+                    let _ = writer.wait_merging_threads();
+                }
+            }
+            if let Ok(guard) = inner.lock() {
+                let _ = guard.reader.reload();
+            }
+        }
+        let _ = crate::ops_memory::gc_tantivy_index_dir(
+            &dir.join("tantivy"),
+            &index_clone,
+            Duration::ZERO,
+        );
+    }
+
+    if !migrated_repos.is_empty() {
         if let Ok(mut guard) = inner.lock() {
-            if let Some(meta) = guard.repos.get_mut(&repo_ci) {
-                meta.redaction_rule_version = current_redact_ver;
+            for repo_ci in migrated_repos {
+                if let Some(meta) = guard.repos.get_mut(&repo_ci) {
+                    meta.redaction_rule_version = current_redact_ver;
+                }
             }
             let _ = persist_meta(dir, &guard.repos);
         }

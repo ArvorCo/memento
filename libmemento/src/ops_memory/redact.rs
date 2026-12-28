@@ -14,13 +14,14 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// without recomputing dense embeddings.
 pub const REDACTION_RULE_VERSION: u32 = 13;
 
-/// Sound SIMD ASCII-byte prefilter for [`secret_patterns`]. Every match of `secret_patterns()`
-/// is guaranteed to contain at least one of these literal byte triggers.
+/// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
+/// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
+/// so ordinary `https://...` links without credentials skip all regex scans in nanoseconds.
 fn secret_patterns_prefilter() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
         BytesRegex::new(
-            r"(?-u)(?:PRIVATE KEY|sk-|hf_|gh[pousr]_|github_pat_|AKIA|AIza|xox|[sr]k_(?:live|test)_|whsec_|sb_secret_|glpat-|npm_|SG\.|dp\.|AGE-SECRET-KEY-|:AA|eyJ|://|(?i:bearer|basic|token|apikey))",
+            r"(?-u)(?:PRIVATE KEY|sk-|hf_|gh[pousr]_|github_pat_|AKIA|AIza|xox|[sr]k_(?:live|test)_|whsec_|sb_secret_|glpat-|npm_|SG\.|dp\.|AGE-SECRET-KEY-|:AA|eyJ|(?i:bearer|basic|token|apikey))",
         )
         .expect("valid secret patterns prefilter")
     })
@@ -1736,6 +1737,7 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     {
         return None;
     }
+    let kw_re = secret_keyword_prefilter();
     let mut redacted = false;
     let step1: Cow<'_, str> = if input
         .bytes()
@@ -1743,156 +1745,174 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     {
         let re = named_secret();
         let mut out = String::new();
-        let mut pos = 0usize;
-        while pos < input.len() {
-            let Some(found) = re.captures_at(input, pos) else {
+        let mut line_start = 0usize;
+        for line in input.split_inclusive('\n') {
+            let line_end = line_start + line.len();
+            if !kw_re.is_match(line.as_bytes())
+                || !line.bytes().any(|b| matches!(b, b'=' | b':' | b'>' | 0x92))
+            {
                 if redacted {
-                    out.push_str(&input[pos..]);
+                    out.push_str(line);
                 }
-                break;
-            };
-            let whole = found.get(0).map_or(pos..pos, |all| all.range());
-            let key_m = found.name("key").expect("key capture");
-            let sep_m = found.name("sep").expect("sep capture");
-            let key = key_m.as_str();
-            let sep = sep_m.as_str();
-            let raw_val = &found["value"];
-            let bare_pin = is_bare_pin_key(key);
-            let classify = match classify_secret_key(key) {
-                Some(pw) => Some(pw),
-                None if bare_pin => Some(true),
-                None => None,
-            };
+                line_start = line_end;
+                continue;
+            }
+            let mut pos = 0usize;
+            while pos < line.len() {
+                let Some(found) = re.captures_at(line, pos) else {
+                    if redacted {
+                        out.push_str(&line[pos..]);
+                    }
+                    break;
+                };
+                let whole = found.get(0).map_or(pos..pos, |all| all.range());
+                let key_m = found.name("key").expect("key capture");
+                let sep_m = found.name("sep").expect("sep capture");
+                let key = key_m.as_str();
+                let sep = sep_m.as_str();
+                let raw_val = &found["value"];
+                let classify = if !kw_re.is_match(key.as_bytes()) {
+                    None
+                } else {
+                    let bare_pin = is_bare_pin_key(key);
+                    match classify_secret_key(key) {
+                        Some(pw) => Some((pw, bare_pin)),
+                        None if bare_pin => Some((true, true)),
+                        None => None,
+                    }
+                };
 
-            let mut masked_here = false;
-            if let Some(password) = classify {
-                let was_quoted_or_unclosed = raw_val.starts_with(['"', '\'', '`']);
-                let was_string_quoted =
-                    raw_val.starts_with(['"', '\'']) && raw_val.ends_with(['"', '\'']);
-                let value = raw_val.trim_matches(['"', '\'', '`', '*']);
-                let is_arrow = sep.contains("->") || sep.contains('→');
-                let sep_is_colon = sep.contains(':') && !sep.contains('=');
-                let sep_is_type_like = sep_is_colon || is_arrow;
-                let trailing = &input[whole.end..];
-                let trailing_trim = trailing.trim_start_matches([' ', '\t']);
-                let key_was_quoted = whole.start > 0
-                    && input.as_bytes()[whole.start - 1..whole.start]
-                        .first()
-                        .is_some_and(|&b| matches!(b, b'"' | b'\''));
-                let python_forward_ref_type = was_string_quoted
-                    && sep_is_colon
-                    && !key_was_quoted
-                    && (trailing_trim.starts_with(['=', ')', '|'])
-                        || trailing_trim.starts_with("->"))
-                    && is_type_annotation_in_context(key, value, trailing);
-                let bare_pass = is_bare_pass_key(key);
+                let mut masked_here = false;
+                if let Some((password, bare_pin)) = classify {
+                    let was_quoted_or_unclosed = raw_val.starts_with(['"', '\'', '`']);
+                    let was_string_quoted =
+                        raw_val.starts_with(['"', '\'']) && raw_val.ends_with(['"', '\'']);
+                    let value = raw_val.trim_matches(['"', '\'', '`', '*']);
+                    let is_arrow = sep.contains("->") || sep.contains('→');
+                    let sep_is_colon = sep.contains(':') && !sep.contains('=');
+                    let sep_is_type_like = sep_is_colon || is_arrow;
+                    let trailing = &line[whole.end..];
+                    let trailing_trim = trailing.trim_start_matches([' ', '\t']);
+                    let key_was_quoted = whole.start > 0
+                        && line.as_bytes()[whole.start - 1..whole.start]
+                            .first()
+                            .is_some_and(|&b| matches!(b, b'"' | b'\''));
+                    let python_forward_ref_type = was_string_quoted
+                        && sep_is_colon
+                        && !key_was_quoted
+                        && (trailing_trim.starts_with(['=', ')', '|'])
+                            || trailing_trim.starts_with("->"))
+                        && is_type_annotation_in_context(key, value, trailing);
+                    let bare_pass = is_bare_pass_key(key);
 
-                let skip = ((!was_quoted_or_unclosed || python_forward_ref_type)
-                    && sep_is_type_like
-                    && is_type_annotation_in_context(key, value, trailing))
-                    || (!was_quoted_or_unclosed
-                        && looks_like_code_call_or_path(value, trailing, password))
-                    || (bare_pass
-                        && (is_non_secret_pass_value(value)
-                            || preceded_by_non_secret_pass_modifier(input, whole.start)))
-                    || (is_auth_value_key(key) && is_non_secret_auth_scheme(value));
+                    let skip = ((!was_quoted_or_unclosed || python_forward_ref_type)
+                        && sep_is_type_like
+                        && is_type_annotation_in_context(key, value, trailing))
+                        || (!was_quoted_or_unclosed
+                            && looks_like_code_call_or_path(value, trailing, password))
+                        || (bare_pass
+                            && (is_non_secret_pass_value(value)
+                                || preceded_by_non_secret_pass_modifier(line, whole.start)))
+                        || (is_auth_value_key(key) && is_non_secret_auth_scheme(value));
 
-                if !skip {
-                    let numeric_pin = is_numeric_code_secret_key(key)
-                        && (4..=12).contains(&value.len())
-                        && value.bytes().all(|b| b.is_ascii_digit());
-                    let ssh_key_material = value.len() >= 24
-                        && (value.starts_with("ssh-ed25519 ")
-                            || value.starts_with("ssh-rsa ")
-                            || value.starts_with("ssh-dss "));
-                    let backtick_pw = password
-                        && raw_val.starts_with('`')
-                        && !is_reference(value)
-                        && !is_non_secret_word(value)
-                        && !is_type_annotation(value);
-                    let is_unclosed_quote = was_quoted_or_unclosed
-                        && !((raw_val.starts_with('"')
-                            && raw_val.ends_with('"')
-                            && raw_val.len() >= 2)
-                            || (raw_val.starts_with('\'')
-                                && raw_val.ends_with('\'')
+                    if !skip {
+                        let numeric_pin = is_numeric_code_secret_key(key)
+                            && (4..=12).contains(&value.len())
+                            && value.bytes().all(|b| b.is_ascii_digit());
+                        let ssh_key_material = value.len() >= 24
+                            && (value.starts_with("ssh-ed25519 ")
+                                || value.starts_with("ssh-rsa ")
+                                || value.starts_with("ssh-dss "));
+                        let backtick_pw = password
+                            && raw_val.starts_with('`')
+                            && !is_reference(value)
+                            && !is_non_secret_word(value)
+                            && !is_type_annotation(value);
+                        let is_unclosed_quote = was_quoted_or_unclosed
+                            && !((raw_val.starts_with('"')
+                                && raw_val.ends_with('"')
                                 && raw_val.len() >= 2)
-                            || (raw_val.starts_with('`')
-                                && raw_val.ends_with('`')
-                                && raw_val.len() >= 2));
-                    let quoted_secret_assign = was_quoted_or_unclosed
-                        && (value.len() >= 4 || (is_unclosed_quote && !value.is_empty()))
-                        && !is_reference(value)
-                        && !is_non_secret_word(value)
-                        && !is_passphrase_ui_instruction(value)
-                        && (sep.contains('=')
-                            || is_unclosed_quote
-                            || looks_like_secret_token(value)
-                            || value.contains(';')
-                            || (value.len() >= 6
-                                && !value.contains(". ")
-                                && (key.contains('_')
-                                    || key.chars().any(char::is_uppercase)
-                                    || password)));
-                    let env_secret_assign = sep.contains('=')
-                        && !was_quoted_or_unclosed
-                        && !value.contains(char::is_whitespace)
-                        && (value.len() >= 6
-                            || (value.len() >= 4 && has_letters_and_digits(value)))
-                        && !is_reference(value)
-                        && !is_non_secret_word(value)
-                        && !is_type_annotation(value)
-                        && (key.contains('_')
-                            || key
-                                .chars()
-                                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
-                    let should_mask = if bare_pin {
-                        numeric_pin || is_credential(value, false)
-                    } else if bare_pass || is_arrow {
-                        numeric_pin
-                            || ssh_key_material
-                            || backtick_pw
-                            || looks_like_secret_token(value)
-                    } else {
-                        is_credential(value, password)
-                            || env_secret_assign
-                            || quoted_secret_assign
-                            || backtick_pw
-                            || numeric_pin
-                            || ssh_key_material
-                    };
-                    if should_mask {
-                        if !redacted {
-                            out.reserve(input.len());
-                            out.push_str(&input[..whole.start]);
+                                || (raw_val.starts_with('\'')
+                                    && raw_val.ends_with('\'')
+                                    && raw_val.len() >= 2)
+                                || (raw_val.starts_with('`')
+                                    && raw_val.ends_with('`')
+                                    && raw_val.len() >= 2));
+                        let quoted_secret_assign = was_quoted_or_unclosed
+                            && (value.len() >= 4 || (is_unclosed_quote && !value.is_empty()))
+                            && !is_reference(value)
+                            && !is_non_secret_word(value)
+                            && !is_passphrase_ui_instruction(value)
+                            && (sep.contains('=')
+                                || is_unclosed_quote
+                                || looks_like_secret_token(value)
+                                || value.contains(';')
+                                || (value.len() >= 6
+                                    && !value.contains(". ")
+                                    && (key.contains('_')
+                                        || key.chars().any(char::is_uppercase)
+                                        || password)));
+                        let env_secret_assign = sep.contains('=')
+                            && !was_quoted_or_unclosed
+                            && !value.contains(char::is_whitespace)
+                            && (value.len() >= 6
+                                || (value.len() >= 4 && has_letters_and_digits(value)))
+                            && !is_reference(value)
+                            && !is_non_secret_word(value)
+                            && !is_type_annotation(value)
+                            && (key.contains('_')
+                                || key
+                                    .chars()
+                                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+                        let should_mask = if bare_pin {
+                            numeric_pin || is_credential(value, false)
+                        } else if bare_pass || is_arrow {
+                            numeric_pin
+                                || ssh_key_material
+                                || backtick_pw
+                                || looks_like_secret_token(value)
                         } else {
-                            out.push_str(&input[pos..whole.start]);
+                            is_credential(value, password)
+                                || env_secret_assign
+                                || quoted_secret_assign
+                                || backtick_pw
+                                || numeric_pin
+                                || ssh_key_material
+                        };
+                        if should_mask {
+                            if !redacted {
+                                out.reserve(input.len());
+                                out.push_str(&input[..line_start + whole.start]);
+                            } else {
+                                out.push_str(&line[pos..whole.start]);
+                            }
+                            out.push_str(key);
+                            out.push_str(sep);
+                            out.push_str(REDACTED);
+                            pos = whole.end;
+                            redacted = true;
+                            masked_here = true;
                         }
-                        out.push_str(key);
-                        out.push_str(sep);
-                        out.push_str(REDACTED);
-                        pos = whole.end;
-                        redacted = true;
-                        masked_here = true;
                     }
                 }
-            }
 
-            if !masked_here {
-                // Do NOT skip past `value` when `key` wasn't masked: `# note: REDIS_AUTH=Secret99`
-                // or `cmd: PGPASSWORD=Secret99` carries a real secret inside `value`.
-                let advance_to = if let Some((ws_idx, ws_ch)) =
-                    key.char_indices().find(|(_, c)| c.is_whitespace())
-                {
-                    key_m.start() + ws_idx + ws_ch.len_utf8()
-                } else {
-                    sep_m.end()
-                };
-                if redacted {
-                    out.push_str(&input[pos..advance_to]);
+                if !masked_here {
+                    // Do NOT skip past `value` when `key` wasn't masked: `# note: REDIS_AUTH=Secret99`
+                    // or `cmd: PGPASSWORD=Secret99` carries a real secret inside `value`.
+                    let advance_to = if let Some((ws_idx, ws_ch)) =
+                        key.char_indices().find(|(_, c)| c.is_whitespace())
+                    {
+                        key_m.start() + ws_idx + ws_ch.len_utf8()
+                    } else {
+                        sep_m.end()
+                    };
+                    if redacted {
+                        out.push_str(&line[pos..advance_to]);
+                    }
+                    pos = advance_to;
                 }
-                pos = advance_to;
             }
+            line_start = line_end;
         }
         if redacted {
             Cow::Owned(out)
@@ -2338,6 +2358,28 @@ fn redact_told_passwords(input: &str) -> Option<String> {
     if !secret_keyword_prefilter().is_match(input.as_bytes()) {
         return None;
     }
+    const TT_PW_WORD: usize = 0;
+    const TT_PSW: usize = 1;
+    const TT_BACKTICK: usize = 2;
+    const TT_AS_COMO: usize = 3;
+    const TT_COPULA_WORD: usize = 4;
+    const TT_VALUE_IS: usize = 5;
+    const TT_CHANGE_VERB: usize = 6;
+    static TOLD_TRIGGERS: OnceLock<BytesRegexSet> = OnceLock::new();
+    let told_triggers = TOLD_TRIGGERS
+        .get_or_init(|| {
+            BytesRegexSet::new([
+                r"(?-u)(?i:senha|pass|contrase)",        // 0 TT_PW_WORD
+                r"(?-u)(?i:psw)",                        // 1 TT_PSW
+                r"(?-u)`",                               // 2 TT_BACKTICK
+                r"(?-u)(?i:\b(?:como|as)\b)",            // 3 TT_AS_COMO
+                r"(?-u)(?i:senha|contrase|clave|chave)", // 4 TT_COPULA_WORD
+                r"(?-u)(?i:senha|pass|contrase|clave|chave|key|token)", // 5 TT_VALUE_IS
+                r"(?-u)(?i:troc|troqu|mud|alter|atualiz|defin|redefin|configur|volt|revert|retorn|chang|updat|reset|\bset\b|switch|rotat|restor|cambi|actuali|volv|vuelv)", // 6 TT_CHANGE_VERB
+            ])
+            .expect("valid told triggers set")
+        })
+        .matches(input.as_bytes());
     static PHRASE_SEP: OnceLock<Regex> = OnceLock::new();
     let phrase_sep = PHRASE_SEP.get_or_init(|| {
         Regex::new(
@@ -2582,393 +2624,449 @@ fn redact_told_passwords(input: &str) -> Option<String> {
         }
     });
 
-    let step2 = change_verb_pw.replace_all(&step1, |found: &Captures<'_>| {
-        let whole = found.get(0).map_or(0..0, |all| all.range());
-        let raw = &found["raw"];
-        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        let is_pw = found.name("pw").is_some();
-        if !was_quoted && looks_like_code_call_or_path(value, &step1[whole.end..], is_pw) {
-            return found[0].to_owned();
-        }
-        if !was_quoted {
-            let folded_val = fold_ascii_word(value);
-            if matches!(
-                folded_val.as_str(),
-                "outro"
-                    | "outra"
-                    | "outros"
-                    | "outras"
-                    | "algum"
-                    | "alguma"
-                    | "algo"
-                    | "qualquer"
-                    | "uma"
-                    | "um"
-                    | "another"
-                    | "other"
-                    | "something"
-                    | "someone"
-                    | "otra"
-                    | "otro"
-            ) {
+    let step2: Cow<'_, str> = if told_triggers.matched(TT_CHANGE_VERB) {
+        match change_verb_pw.replace_all(step1.as_ref(), |found: &Captures<'_>| {
+            let whole = found.get(0).map_or(0..0, |all| all.range());
+            let raw = &found["raw"];
+            let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+            let was_quoted = raw.starts_with(['`', '"', '\'']);
+            let value = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .trim_end_matches(['.', ',', ';']);
+            let is_pw = found.name("pw").is_some();
+            if !was_quoted && looks_like_code_call_or_path(value, &step1[whole.end..], is_pw) {
                 return found[0].to_owned();
             }
-        }
-        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
-        let has_mixed_or_sym = (value.contains(char::is_uppercase)
-            && value.contains(char::is_lowercase))
-            || value.contains(|c: char| {
-                matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
-            });
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && (has_digit || was_quoted || has_mixed_or_sym || (is_pw && value.len() >= 6));
-        if ok {
-            redacted = true;
-            let trailing_punct = raw
-                .trim_matches(['"', '\'', '`', '*'])
-                .strip_prefix(value)
-                .unwrap_or("");
-            if was_backticked {
-                format!("{}`{REDACTED}`", &found["prefix"])
-            } else {
-                format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+            if !was_quoted {
+                let folded_val = fold_ascii_word(value);
+                if matches!(
+                    folded_val.as_str(),
+                    "outro"
+                        | "outra"
+                        | "outros"
+                        | "outras"
+                        | "algum"
+                        | "alguma"
+                        | "algo"
+                        | "qualquer"
+                        | "uma"
+                        | "um"
+                        | "another"
+                        | "other"
+                        | "something"
+                        | "someone"
+                        | "otra"
+                        | "otro"
+                ) {
+                    return found[0].to_owned();
+                }
             }
-        } else {
-            found[0].to_owned()
-        }
-    });
-
-    let step3 = verb_pw.replace_all(&step2, |found: &Captures<'_>| {
-        let whole = found.get(0).map_or(0..0, |all| all.range());
-        let raw = &found["raw"];
-        let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted && looks_like_code_call_or_path(value, &step2[whole.end..], true) {
-            return found[0].to_owned();
-        }
-        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
-        let has_mixed_or_sym = (value.contains(char::is_uppercase)
-            && value.contains(char::is_lowercase))
-            || value.contains(|c: char| {
-                matches!(c, '_' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
-            });
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && (has_digit || was_quoted || has_mixed_or_sym);
-        if ok {
-            redacted = true;
-            let trailing_punct = raw
-                .trim_matches(['"', '\'', '`', '*'])
-                .strip_prefix(value)
-                .unwrap_or("");
-            if raw.starts_with('`') && raw.ends_with('`') {
-                format!("{}`{REDACTED}`", &found["prefix"])
+            let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+            let has_mixed_or_sym = (value.contains(char::is_uppercase)
+                && value.contains(char::is_lowercase))
+                || value.contains(|c: char| {
+                    matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+                });
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && (has_digit || was_quoted || has_mixed_or_sym || (is_pw && value.len() >= 6));
+            if ok {
+                redacted = true;
+                let trailing_punct = raw
+                    .trim_matches(['"', '\'', '`', '*'])
+                    .strip_prefix(value)
+                    .unwrap_or("");
+                if was_backticked {
+                    format!("{}`{REDACTED}`", &found["prefix"])
+                } else {
+                    format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+                }
             } else {
-                format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+                found[0].to_owned()
             }
-        } else {
-            found[0].to_owned()
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step1,
         }
-    });
+    } else {
+        step1
+    };
 
-    let step3b = bare_psw.replace_all(&step3, |found: &Captures<'_>| {
-        let whole = found.get(0).map_or(0..0, |all| all.range());
-        let raw = &found["raw"];
-        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted && looks_like_code_call_or_path(value, &step3[whole.end..], true) {
-            return found[0].to_owned();
-        }
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value)
-            && (was_quoted || value.len() >= 6 || has_letters_and_digits(value));
-        if ok {
-            redacted = true;
-            let trailing_punct = raw
+    let step3: Cow<'_, str> = if told_triggers.matched(TT_PW_WORD) {
+        match verb_pw.replace_all(step2.as_ref(), |found: &Captures<'_>| {
+            let whole = found.get(0).map_or(0..0, |all| all.range());
+            let raw = &found["raw"];
+            let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
+            let value = raw
                 .trim_matches(['"', '\'', '`', '*'])
-                .strip_prefix(value)
-                .unwrap_or("");
-            if was_backticked {
-                format!("{}`{REDACTED}`", &found["prefix"])
-            } else {
-                format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
-            }
-        } else {
-            found[0].to_owned()
-        }
-    });
-
-    let step4 = bare_backtick.replace_all(&step3b, |found: &Captures<'_>| {
-        let raw = &found["raw"];
-        let value = raw.trim_matches('`').trim();
-        if !value.is_empty()
-            && !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value)
-            && !value.contains("::")
-            && !value.contains('(')
-        {
-            redacted = true;
-            format!("{}`{REDACTED}`", &found["prefix"])
-        } else {
-            found[0].to_owned()
-        }
-    });
-
-    let step5 = bare_pw_space.replace_all(&step4, |found: &Captures<'_>| {
-        let whole = found.get(0).map_or(0..0, |all| all.range());
-        let raw = &found["raw"];
-        let was_quoted = raw.starts_with(['"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted
-            && (looks_like_code_call_or_path(value, &step4[whole.end..], true)
-                || is_non_secret_auth_scheme(value))
-        {
-            return found[0].to_owned();
-        }
-        if was_quoted {
-            let before = step4[..whole.start].trim_end_matches([' ', '\t']);
-            let prev_word = before
-                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                .next()
-                .unwrap_or("");
-            if matches!(
-                fold_ascii_word(prev_word).as_str(),
-                "forgot" | "esqueci" | "olvide" | "forgotten"
-            ) {
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted && looks_like_code_call_or_path(value, &step2[whole.end..], true) {
                 return found[0].to_owned();
             }
+            let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+            let has_mixed_or_sym = (value.contains(char::is_uppercase)
+                && value.contains(char::is_lowercase))
+                || value.contains(|c: char| {
+                    matches!(c, '_' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+                });
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && (has_digit || was_quoted || has_mixed_or_sym);
+            if ok {
+                redacted = true;
+                let trailing_punct = raw
+                    .trim_matches(['"', '\'', '`', '*'])
+                    .strip_prefix(value)
+                    .unwrap_or("");
+                if raw.starts_with('`') && raw.ends_with('`') {
+                    format!("{}`{REDACTED}`", &found["prefix"])
+                } else {
+                    format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+                }
+            } else {
+                found[0].to_owned()
+            }
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step2,
         }
-        let ok = if was_quoted {
-            value.len() >= 4
+    } else {
+        step2
+    };
+
+    let step3b: Cow<'_, str> = if told_triggers.matched(TT_PSW) {
+        match bare_psw.replace_all(step3.as_ref(), |found: &Captures<'_>| {
+            let whole = found.get(0).map_or(0..0, |all| all.range());
+            let raw = &found["raw"];
+            let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+            let was_quoted = raw.starts_with(['`', '"', '\'']) && raw.ends_with(['`', '"', '\'']);
+            let value = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted && looks_like_code_call_or_path(value, &step3[whole.end..], true) {
+                return found[0].to_owned();
+            }
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && !is_type_annotation(value)
+                && (was_quoted || value.len() >= 6 || has_letters_and_digits(value));
+            if ok {
+                redacted = true;
+                let trailing_punct = raw
+                    .trim_matches(['"', '\'', '`', '*'])
+                    .strip_prefix(value)
+                    .unwrap_or("");
+                if was_backticked {
+                    format!("{}`{REDACTED}`", &found["prefix"])
+                } else {
+                    format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+                }
+            } else {
+                found[0].to_owned()
+            }
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step3,
+        }
+    } else {
+        step3
+    };
+
+    let step4: Cow<'_, str> = if told_triggers.matched(TT_BACKTICK) {
+        match bare_backtick.replace_all(step3b.as_ref(), |found: &Captures<'_>| {
+            let raw = &found["raw"];
+            let value = raw.trim_matches('`').trim();
+            if !value.is_empty()
                 && !is_reference(value)
                 && !is_non_secret_word(value)
-                && !is_passphrase_ui_instruction(value)
-        } else {
-            looks_like_secret_token(value)
-        };
-        if ok {
-            redacted = true;
-            let trailing_punct = raw
+                && !is_type_annotation(value)
+                && !value.contains("::")
+                && !value.contains('(')
+            {
+                redacted = true;
+                format!("{}`{REDACTED}`", &found["prefix"])
+            } else {
+                found[0].to_owned()
+            }
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step3b,
+        }
+    } else {
+        step3b
+    };
+
+    let step5: Cow<'_, str> = if told_triggers.matched(TT_PW_WORD) {
+        match bare_pw_space.replace_all(step4.as_ref(), |found: &Captures<'_>| {
+            let whole = found.get(0).map_or(0..0, |all| all.range());
+            let raw = &found["raw"];
+            let was_quoted = raw.starts_with(['"', '\'']);
+            let value = raw
                 .trim_matches(['"', '\'', '`', '*'])
-                .strip_prefix(value)
-                .unwrap_or("");
-            format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
-        } else {
-            found[0].to_owned()
-        }
-    });
-
-    let step6 = value_as_secret.replace_all(&step5, |found: &Captures<'_>| {
-        let raw = &found["raw"];
-        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted {
-            let folded_val = fold_ascii_word(value);
-            if matches!(
-                folded_val.as_str(),
-                "algo"
-                    | "outro"
-                    | "outra"
-                    | "outros"
-                    | "outras"
-                    | "uma"
-                    | "um"
-                    | "este"
-                    | "esta"
-                    | "esse"
-                    | "essa"
-                    | "isto"
-                    | "isso"
-                    | "something"
-                    | "anything"
-                    | "nothing"
-                    | "another"
-                    | "other"
-                    | "this"
-                    | "that"
-                    | "none"
-                    | "variable"
-                    | "otra"
-                    | "otro"
-                    | "una"
-                    | "esto"
-                    | "eso"
-            ) {
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted
+                && (looks_like_code_call_or_path(value, &step4[whole.end..], true)
+                    || is_non_secret_auth_scheme(value))
+            {
                 return found[0].to_owned();
             }
-        }
-        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
-        let has_mixed_or_sym = (value.contains(char::is_uppercase)
-            && value.contains(char::is_lowercase))
-            || value.contains(|c: char| {
-                matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
-            });
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value)
-            && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
-        if ok {
-            redacted = true;
-            if was_backticked {
-                format!("{}`{REDACTED}`{}", &found["prefix"], &found["suffix"])
-            } else {
-                format!("{}{REDACTED}{}", &found["prefix"], &found["suffix"])
+            if was_quoted {
+                let before = step4[..whole.start].trim_end_matches([' ', '\t']);
+                let prev_word = before
+                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    fold_ascii_word(prev_word).as_str(),
+                    "forgot" | "esqueci" | "olvide" | "forgotten"
+                ) {
+                    return found[0].to_owned();
+                }
             }
-        } else {
-            found[0].to_owned()
+            let ok = if was_quoted {
+                value.len() >= 4
+                    && !is_reference(value)
+                    && !is_non_secret_word(value)
+                    && !is_passphrase_ui_instruction(value)
+            } else {
+                looks_like_secret_token(value)
+            };
+            if ok {
+                redacted = true;
+                let trailing_punct = raw
+                    .trim_matches(['"', '\'', '`', '*'])
+                    .strip_prefix(value)
+                    .unwrap_or("");
+                format!("{}{REDACTED}{trailing_punct}", &found["prefix"])
+            } else {
+                found[0].to_owned()
+            }
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step4,
         }
-    });
+    } else {
+        step4
+    };
 
-    let step7 = copula_value_secret.replace_all(&step6, |found: &Captures<'_>| {
-        let raw = &found["raw"];
-        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted {
-            let folded_val = fold_ascii_word(value);
-            if matches!(
-                folded_val.as_str(),
-                "essa"
-                    | "esta"
-                    | "aquela"
-                    | "mesma"
-                    | "outra"
-                    | "toda"
-                    | "muita"
-                    | "pouca"
-                    | "muito"
-                    | "mais"
-                    | "menos"
-                    | "ainda"
-                    | "sempre"
-                    | "nunca"
-                    | "agora"
-                    | "depois"
-                    | "antes"
-                    | "tambem"
-                    | "apenas"
-                    | "somente"
-            ) {
-                return found[0].to_owned();
+    let step6: Cow<'_, str> = if told_triggers.matched(TT_AS_COMO) {
+        match value_as_secret.replace_all(step5.as_ref(), |found: &Captures<'_>| {
+            let raw = &found["raw"];
+            let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+            let was_quoted = raw.starts_with(['`', '"', '\'']);
+            let value = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted {
+                let folded_val = fold_ascii_word(value);
+                if matches!(
+                    folded_val.as_str(),
+                    "algo"
+                        | "outro"
+                        | "outra"
+                        | "outros"
+                        | "outras"
+                        | "uma"
+                        | "um"
+                        | "este"
+                        | "esta"
+                        | "esse"
+                        | "essa"
+                        | "isto"
+                        | "isso"
+                        | "something"
+                        | "anything"
+                        | "nothing"
+                        | "another"
+                        | "other"
+                        | "this"
+                        | "that"
+                        | "none"
+                        | "variable"
+                        | "otra"
+                        | "otro"
+                        | "una"
+                        | "esto"
+                        | "eso"
+                ) {
+                    return found[0].to_owned();
+                }
             }
-        }
-        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
-        let has_mixed_or_sym = (value.contains(char::is_uppercase)
-            && value.contains(char::is_lowercase))
-            || value.contains(|c: char| {
-                matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
-            });
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value)
-            && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
-        if ok {
-            redacted = true;
-            if was_backticked {
-                format!("{}`{REDACTED}`{}", &found["prefix"], &found["suffix"])
+            let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+            let has_mixed_or_sym = (value.contains(char::is_uppercase)
+                && value.contains(char::is_lowercase))
+                || value.contains(|c: char| {
+                    matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+                });
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && !is_type_annotation(value)
+                && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
+            if ok {
+                redacted = true;
+                if was_backticked {
+                    format!("{}`{REDACTED}`{}", &found["prefix"], &found["suffix"])
+                } else {
+                    format!("{}{REDACTED}{}", &found["prefix"], &found["suffix"])
+                }
             } else {
-                format!("{}{REDACTED}{}", &found["prefix"], &found["suffix"])
+                found[0].to_owned()
             }
-        } else {
-            found[0].to_owned()
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step5,
         }
-    });
+    } else {
+        step5
+    };
 
-    let step8 = value_is_secret.replace_all(&step7, |found: &Captures<'_>| {
-        let raw = &found["raw"];
-        let was_backticked = raw.starts_with('`') && raw.ends_with('`');
-        let was_quoted = raw.starts_with(['`', '"', '\'']);
-        let value = raw
-            .trim_matches(['"', '\'', '`', '*'])
-            .trim_end_matches(['.', ',', ';']);
-        if !was_quoted {
-            let folded_val = fold_ascii_word(value);
-            if matches!(
-                folded_val.as_str(),
-                "essa"
-                    | "esta"
-                    | "aquela"
-                    | "esse"
-                    | "este"
-                    | "aquele"
-                    | "isso"
-                    | "isto"
-                    | "aquilo"
-                    | "qual"
-                    | "quem"
-                    | "que"
-                    | "onde"
-                    | "como"
-                    | "mesma"
-                    | "outra"
-                    | "nova"
-                    | "antiga"
-                    | "velha"
-                    | "atual"
-                    | "minha"
-                    | "sua"
-                    | "nossa"
-                    | "aqui"
-                    | "ali"
-                    | "this"
-                    | "that"
-                    | "what"
-                    | "which"
-                    | "here"
-                    | "there"
-                    | "ese"
-                    | "esa"
-                    | "cual"
-                    | "esto"
-                    | "eso"
-                    | "ninguem"
-                    | "alguem"
-                    | "nada"
-                    | "tudo"
-            ) {
-                return found[0].to_owned();
+    let step7: Cow<'_, str> = if told_triggers.matched(TT_COPULA_WORD) {
+        match copula_value_secret.replace_all(step6.as_ref(), |found: &Captures<'_>| {
+            let raw = &found["raw"];
+            let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+            let was_quoted = raw.starts_with(['`', '"', '\'']);
+            let value = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted {
+                let folded_val = fold_ascii_word(value);
+                if matches!(
+                    folded_val.as_str(),
+                    "essa"
+                        | "esta"
+                        | "aquela"
+                        | "mesma"
+                        | "outra"
+                        | "toda"
+                        | "muita"
+                        | "pouca"
+                        | "muito"
+                        | "mais"
+                        | "menos"
+                        | "ainda"
+                        | "sempre"
+                        | "nunca"
+                        | "agora"
+                        | "depois"
+                        | "antes"
+                        | "tambem"
+                        | "apenas"
+                        | "somente"
+                ) {
+                    return found[0].to_owned();
+                }
             }
-        }
-        let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
-        let has_mixed_or_sym = (value.contains(char::is_uppercase)
-            && value.contains(char::is_lowercase))
-            || value.contains(|c: char| {
-                matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
-            });
-        let ok = !is_reference(value)
-            && !is_non_secret_word(value)
-            && !is_type_annotation(value)
-            && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
-        if ok {
-            redacted = true;
-            if was_backticked {
-                format!("`{REDACTED}`{}", &found["suffix"])
+            let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+            let has_mixed_or_sym = (value.contains(char::is_uppercase)
+                && value.contains(char::is_lowercase))
+                || value.contains(|c: char| {
+                    matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+                });
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && !is_type_annotation(value)
+                && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
+            if ok {
+                redacted = true;
+                if was_backticked {
+                    format!("{}`{REDACTED}`{}", &found["prefix"], &found["suffix"])
+                } else {
+                    format!("{}{REDACTED}{}", &found["prefix"], &found["suffix"])
+                }
             } else {
-                format!("{REDACTED}{}", &found["suffix"])
+                found[0].to_owned()
             }
-        } else {
-            found[0].to_owned()
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step6,
         }
-    });
+    } else {
+        step6
+    };
+
+    let step8: Cow<'_, str> = if told_triggers.matched(TT_VALUE_IS) {
+        match value_is_secret.replace_all(step7.as_ref(), |found: &Captures<'_>| {
+            let raw = &found["raw"];
+            let was_backticked = raw.starts_with('`') && raw.ends_with('`');
+            let was_quoted = raw.starts_with(['`', '"', '\'']);
+            let value = raw
+                .trim_matches(['"', '\'', '`', '*'])
+                .trim_end_matches(['.', ',', ';']);
+            if !was_quoted {
+                let folded_val = fold_ascii_word(value);
+                if matches!(
+                    folded_val.as_str(),
+                    "essa"
+                        | "esta"
+                        | "aquela"
+                        | "esse"
+                        | "este"
+                        | "aquele"
+                        | "isso"
+                        | "isto"
+                        | "aquilo"
+                        | "qual"
+                        | "quem"
+                        | "que"
+                        | "onde"
+                        | "como"
+                        | "mesma"
+                        | "outra"
+                        | "nova"
+                        | "antiga"
+                        | "velha"
+                        | "atual"
+                        | "minha"
+                        | "sua"
+                        | "nossa"
+                        | "aqui"
+                        | "ali"
+                        | "this"
+                        | "that"
+                        | "what"
+                        | "which"
+                        | "here"
+                        | "there"
+                        | "ese"
+                        | "esa"
+                        | "cual"
+                        | "esto"
+                        | "eso"
+                        | "ninguem"
+                        | "alguem"
+                        | "nada"
+                        | "tudo"
+                ) {
+                    return found[0].to_owned();
+                }
+            }
+            let has_digit = value.contains(|ch: char| ch.is_ascii_digit());
+            let has_mixed_or_sym = (value.contains(char::is_uppercase)
+                && value.contains(char::is_lowercase))
+                || value.contains(|c: char| {
+                    matches!(c, '_' | '-' | '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*')
+                });
+            let ok = !is_reference(value)
+                && !is_non_secret_word(value)
+                && !is_type_annotation(value)
+                && (was_quoted || has_digit || has_mixed_or_sym || value.len() >= 6);
+            if ok {
+                redacted = true;
+                if was_backticked {
+                    format!("`{REDACTED}`{}", &found["suffix"])
+                } else {
+                    format!("{REDACTED}{}", &found["suffix"])
+                }
+            } else {
+                found[0].to_owned()
+            }
+        }) {
+            Cow::Owned(s) => Cow::Owned(s),
+            Cow::Borrowed(_) => step7,
+        }
+    } else {
+        step7
+    };
 
     redacted.then(|| step8.into_owned())
 }
@@ -5280,8 +5378,18 @@ fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
             redacted = true;
         }
     }
-    if secret_patterns_prefilter().is_match(current.as_bytes()) {
-        for re in secret_patterns() {
+    let has_non_url_trigger = secret_patterns_prefilter().is_match(current.as_bytes());
+    let has_url_cred_trigger = current.contains("://") && current.contains('@');
+    if has_non_url_trigger || has_url_cred_trigger {
+        let patterns = secret_patterns();
+        let last_idx = patterns.len().saturating_sub(1);
+        for (idx, re) in patterns.iter().enumerate() {
+            if idx == last_idx && !has_url_cred_trigger {
+                continue;
+            }
+            if idx != last_idx && !has_non_url_trigger {
+                continue;
+            }
             if re.is_match(current.as_ref()) {
                 let replaced = re.replace_all(current.as_ref(), REDACTED).into_owned();
                 current = Cow::Owned(replaced);
@@ -7987,6 +8095,30 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "SIMD prefilter too slow on 2,000 clean passages: {elapsed:?}"
+        );
+
+        // Realistic 100-line JSON passage containing ordinary `codigo_ibge` + `https://` URL
+        // (regression guard ensuring line-by-line & `@`-gated prefilters avoid scanning all 100
+        // ordinary JSON key:value lines).
+        let json_passage = format!(
+            "{{\n  \"codigo_ibge\": 3106200,\n  \"url\": \"https://example.org/data/2026\",\n{}\n}}\n",
+            (0..96)
+                .map(|i| format!("  \"campo_{i:03}\": \"valor_{i:03}\","))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let t_json = std::time::Instant::now();
+        let mut json_hits = 0usize;
+        for _ in 0..1_000 {
+            if needs_redaction(&json_passage) {
+                json_hits += 1;
+            }
+        }
+        assert_eq!(json_hits, 0);
+        let json_elapsed = t_json.elapsed();
+        assert!(
+            json_elapsed < std::time::Duration::from_secs(2),
+            "JSON passage SIMD prefilter too slow on 1,000 100-line JSON passages: {json_elapsed:?}"
         );
     }
 }
