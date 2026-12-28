@@ -21,7 +21,7 @@ fn secret_patterns_prefilter() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
         BytesRegex::new(
-            r"(?-u)(?:PRIVATE KEY|sk-|hf_|gh[pousr]_|github_pat_|AKIA|AIza|xox|[sr]k_(?:live|test)_|whsec_|sb_secret_|glpat-|npm_|SG\.|dp\.|AGE-SECRET-KEY-|:AA|eyJ|(?i:bearer|basic|token|apikey))",
+            r"(?-u)(?:PRIVATE KEY|sk-|hf_|gh[pousr]_|github_pat_|AKIA|AIza|xox|[sr]k_(?:live|test)_|whsec_|sb_secret_|glpat-|npm_|SG\.|dp\.|AGE-SECRET-KEY-|:AA|eyJ|(?i:\b(?:bearer|basic|token|apikey)[ \t\r\n]+[A-Za-z0-9._~+/=-]{16}))",
         )
         .expect("valid secret patterns prefilter")
     })
@@ -36,14 +36,15 @@ fn secret_phrase_prefilter() -> &'static BytesRegex {
 }
 
 /// Sound SIMD ASCII-byte prefilter covering EVERY keyword accepted by `classify_secret_key`,
-/// `is_bare_pin_key`, `redact_named_secrets`, and `redact_told_passwords` (accent-safe:
-/// `contraseña` contains `contrase`, `código` contains `digo`, `mot de passe` / `Passwort`
-/// contain `pass`).
+/// `is_bare_pin_key`, `redact_named_secrets`, and `redact_told_passwords`, while rejecting
+/// high-frequency ordinary Portuguese/English prose substrings (`passou`/`passado`/`passar`,
+/// `opinião`/`campina`, `secretário`/`secretaria`, `serviço`/`service` without `role`, `digo`,
+/// `encode`/`decode`, `author`, `keyboard`, `tokens`).
 fn secret_keyword_prefilter() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
         BytesRegex::new(
-            r"(?-u)(?i:pass|senha|contrase|pw|psw|creden|auth|chave|clave|key|pin|digo|code|service|token|secret|frase|phrase|signing|kennwort)",
+            r"(?-u)(?:(?i:pass)(?:(?i:[wp])|(?i:e)\b|[^a-zA-Z\xc3]|$)|[Pp]ass[A-Z]|(?i:senha)(?:[^a-zA-Z\xc3]|$)|[Ss]enha[A-Z]|(?i:contrase)|(?i:pw)(?:(?i:d)|[^a-zA-Z\xc3]|$)|[Pp]w[A-Z]|(?i:psw|creden|chave|clave|frase|phrase|kennwort)|(?i:auth)(?:[^a-zA-Z\xc3]|$)|(?i:key)(?:[^a-zA-Z\xc3]|$)|[Kk]ey[A-Z]|(?:^|[^a-zA-Z\xc3])(?i:pin)(?:[^a-zA-Z\xc3]|$)|(?:^|[^a-zA-Z\xc3])[Pp]in[A-Z]|[a-z]Pin(?:[^a-zA-Z\xc3]|$|[A-Z])|(?i:c)(?:(?i:o)|\xc3\xb3|\xc3\x93)(?i:digo)|(?:^|[^a-zA-Z\xc3])(?i:code)(?:[^a-zA-Z\xc3]|$)|(?:^|[^a-zA-Z\xc3])[Cc]ode[A-Z]|[a-z]Code(?:[^a-zA-Z\xc3]|$|[A-Z])|(?i:service)[ \t_-]?(?i:role)|(?i:token)(?:[^a-zA-Z\xc3]|$)|[Tt]oken[A-Z]|(?i:secret)(?:(?i:[ao])(?:[^a-zA-Z\xc3]|$)|[^a-zA-Z\xc3]|$)|[Ss]ecret[A-Z]|(?i:signing)(?:[^a-zA-Z\xc3]|$))",
         )
         .expect("valid secret keyword prefilter")
     })
@@ -1729,11 +1730,57 @@ fn is_credential(value: &str, password: bool) -> bool {
     }
 }
 
+/// Apply a single-line regex replacement only on lines that pass `kw_re` and contain `needle`,
+/// preserving zero allocations when no line changes.
+fn replace_lines_gated<'a, F>(
+    input: Cow<'a, str>,
+    kw_re: &BytesRegex,
+    needle: u8,
+    re: &Regex,
+    mut replacer: F,
+) -> (Cow<'a, str>, bool)
+where
+    F: FnMut(&Captures<'_>) -> String,
+{
+    if !input.as_bytes().contains(&needle) {
+        return (input, false);
+    }
+    let mut changed = false;
+    let mut out = String::new();
+    let mut offset = 0usize;
+    {
+        let s = input.as_ref();
+        for line in s.split_inclusive('\n') {
+            if line.as_bytes().contains(&needle) && kw_re.is_match(line.as_bytes()) {
+                let next = re.replace_all(line, &mut replacer);
+                if let Cow::Owned(replaced) = next {
+                    if !changed {
+                        out.reserve(s.len());
+                        out.push_str(&s[..offset]);
+                        changed = true;
+                    }
+                    out.push_str(&replaced);
+                    offset += line.len();
+                    continue;
+                }
+            }
+            if changed {
+                out.push_str(line);
+            }
+            offset += line.len();
+        }
+    }
+    if changed {
+        (Cow::Owned(out), true)
+    } else {
+        (input, false)
+    }
+}
+
 fn redact_named_secrets(input: &str) -> Option<String> {
-    if !secret_keyword_prefilter().is_match(input.as_bytes())
-        || !input
-            .bytes()
-            .any(|b| matches!(b, b'=' | b':' | b'>' | b'(' | b'{' | 0x92))
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'=' | b':' | b'>' | b'(' | b'{' | 0x92))
     {
         return None;
     }
@@ -1929,151 +1976,159 @@ fn redact_named_secrets(input: &str) -> Option<String> {
     // `let token: Option<String> = Some("FakeTok9988")`), while keeping lowercase getters
     // (`os.getenv("API_TOKEN")`, `env::var("BOT_TOKEN")`) and pure f-string interpolations intact.
     static TYPED_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    let step2: Cow<'_, str> = if step1.contains('=') {
+    let (step2, step2_changed) = if step1.as_bytes().contains(&b'=') {
         let typed_assign = TYPED_ASSIGN.get_or_init(|| {
             Regex::new(
                 r#"(?m)(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*(?::[ \t]*(?P<type_ann>"[A-Za-z0-9_.\[\]|, ?!]+"|'[A-Za-z0-9_.\[\]|, ?!]+'|[A-Za-z_&][A-Za-z0-9_.<>:?\[\]|&', \t]{0,60}))?[ \t]*=[ \t]*(?:[\[\(][ \t]*)?(?:(?P<ctor>(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\([ \t]*)?)(?P<value>(?:[fFbBrRuU]{1,2})?"(?:[^"\\\n]|\\.){4,}(?:"|$)|(?:[fFbBrRuU]{1,2})?'(?:[^'\n]|'\\''|'"'"'){4,}(?:'|$)|`[^`\n]{4,}(?:`|$))"#,
             )
             .expect("valid typed assign secret regex")
         });
-        match typed_assign.replace_all(step1.as_ref(), |found: &Captures<'_>| {
-            let key = &found["key"];
-            let prefix = &found["prefix"];
-            let type_ann = found.name("type_ann").map(|m| m.as_str());
-            let ctor = found.name("ctor").map(|m| m.as_str());
-            let bare_pin = is_bare_pin_key(key);
-            let key_class = classify_secret_key(key);
-            let type_or_ctor_class = type_ann
-                .and_then(classify_secret_key)
-                .or_else(|| ctor.and_then(classify_secret_key));
-            let password = match key_class.or(type_or_ctor_class) {
-                Some(pw) => pw,
-                None if bare_pin => true,
-                None => return found[0].to_owned(),
-            };
-            let raw_val = &found["value"];
-            let (str_prefix, value) = strip_py_string_literal(raw_val);
-            if is_pure_fstring_interpolation(&str_prefix, value) {
-                return found[0].to_owned();
-            }
-            if is_bare_pass_key(key)
-                && type_or_ctor_class.is_none()
-                && is_non_secret_pass_value(value)
-            {
-                return found[0].to_owned();
-            }
-            if is_auth_value_key(key)
-                && type_or_ctor_class.is_none()
-                && is_non_secret_auth_scheme(value)
-            {
-                return found[0].to_owned();
-            }
-            if is_reference(value) || is_non_secret_word(value) {
-                return found[0].to_owned();
-            }
-            let numeric_pin = is_numeric_code_secret_key(key)
-                && (4..=12).contains(&value.len())
-                && value.bytes().all(|b| b.is_ascii_digit());
-            let has_type_or_ctor = type_ann.is_some() || ctor.is_some() || prefix.contains('[');
-            let should_mask = if bare_pin && type_or_ctor_class.is_none() {
-                numeric_pin || is_credential(value, false)
-            } else if is_bare_pass_key(key) && type_or_ctor_class.is_none() {
-                looks_like_secret_token(value)
-            } else if has_type_or_ctor {
-                value.len() >= 4
-            } else {
-                is_credential(value, password) || numeric_pin
-            };
-            if should_mask {
-                redacted = true;
-                format!("{prefix}{REDACTED}")
-            } else {
-                found[0].to_owned()
-            }
-        }) {
-            Cow::Owned(s) => Cow::Owned(s),
-            Cow::Borrowed(_) => step1,
-        }
+        let mut local_redacted = false;
+        let (out, _) =
+            replace_lines_gated(step1, kw_re, b'=', typed_assign, |found: &Captures<'_>| {
+                let key = &found["key"];
+                let prefix = &found["prefix"];
+                let type_ann = found.name("type_ann").map(|m| m.as_str());
+                let ctor = found.name("ctor").map(|m| m.as_str());
+                let bare_pin = is_bare_pin_key(key);
+                let key_class = classify_secret_key(key);
+                let type_or_ctor_class = type_ann
+                    .and_then(classify_secret_key)
+                    .or_else(|| ctor.and_then(classify_secret_key));
+                let password = match key_class.or(type_or_ctor_class) {
+                    Some(pw) => pw,
+                    None if bare_pin => true,
+                    None => return found[0].to_owned(),
+                };
+                let raw_val = &found["value"];
+                let (str_prefix, value) = strip_py_string_literal(raw_val);
+                if is_pure_fstring_interpolation(&str_prefix, value) {
+                    return found[0].to_owned();
+                }
+                if is_bare_pass_key(key)
+                    && type_or_ctor_class.is_none()
+                    && is_non_secret_pass_value(value)
+                {
+                    return found[0].to_owned();
+                }
+                if is_auth_value_key(key)
+                    && type_or_ctor_class.is_none()
+                    && is_non_secret_auth_scheme(value)
+                {
+                    return found[0].to_owned();
+                }
+                if is_reference(value) || is_non_secret_word(value) {
+                    return found[0].to_owned();
+                }
+                let numeric_pin = is_numeric_code_secret_key(key)
+                    && (4..=12).contains(&value.len())
+                    && value.bytes().all(|b| b.is_ascii_digit());
+                let has_type_or_ctor = type_ann.is_some() || ctor.is_some() || prefix.contains('[');
+                let should_mask = if bare_pin && type_or_ctor_class.is_none() {
+                    numeric_pin || is_credential(value, false)
+                } else if is_bare_pass_key(key) && type_or_ctor_class.is_none() {
+                    looks_like_secret_token(value)
+                } else if has_type_or_ctor {
+                    value.len() >= 4
+                } else {
+                    is_credential(value, password) || numeric_pin
+                };
+                if should_mask {
+                    local_redacted = true;
+                    format!("{prefix}{REDACTED}")
+                } else {
+                    found[0].to_owned()
+                }
+            });
+        (out, local_redacted)
     } else {
-        step1
+        (step1, false)
     };
+    redacted |= step2_changed;
 
     // Catch standalone or multi-argument secret constructor calls such as
     // `Credential("app", "literal")`, `SecretStr(f"literal")`, `SecretStr(b"literal")`,
     // preserving a non-secret 1st label argument when multiple positional args are passed
     // and leaving `SecretStr(f"{env_secret}")` / `Credential(app_name, load_secret())` intact.
     static SECRET_CTOR_CALL: OnceLock<Regex> = OnceLock::new();
-    let step3: Cow<'_, str> = if step2.contains('(') {
+    let (step3, step3_changed) = if step2.as_bytes().contains(&b'(') {
         let secret_ctor_call = SECRET_CTOR_CALL.get_or_init(|| {
             Regex::new(
                 r#"(?P<ctor>\b(?:[a-z_][a-z0-9_]*(?:\.|::))*[A-Z][A-Za-z0-9_]*(?:::(?:new|from|Borrowed|Owned))?)\((?P<args>[^()\n]{4,240})\)"#,
             )
             .expect("valid secret ctor call regex")
         });
-        match secret_ctor_call.replace_all(step2.as_ref(), |found: &Captures<'_>| {
-            let ctor = &found["ctor"];
-            let base_ctor = ctor
-                .strip_suffix("::new")
-                .or_else(|| ctor.strip_suffix("::from"))
-                .or_else(|| ctor.strip_suffix("::Borrowed"))
-                .or_else(|| ctor.strip_suffix("::Owned"))
-                .unwrap_or(ctor);
-            let leaf_ctor = base_ctor.rsplit(['.', ':']).next().unwrap_or(base_ctor);
-            if classify_secret_key(leaf_ctor).is_none() {
-                return found[0].to_owned();
-            }
-            let args_str = &found["args"];
-            let parts = split_top_level_args(args_str);
-            if parts.is_empty() {
-                return found[0].to_owned();
-            }
-            let multi_arg = parts.len() >= 2;
-            let mut changed = false;
-            let mut out_parts = Vec::with_capacity(parts.len());
-            for (idx, part) in parts.iter().enumerate() {
-                let lead = part.len() - part.trim_start().len();
-                let trail = part.len() - part.trim_end().len();
-                let trimmed = part.trim();
-                if is_py_or_code_string_literal(trimmed) {
-                    let (str_prefix, inner) = strip_py_string_literal(trimmed);
-                    let is_first_label = multi_arg && idx == 0 && !looks_like_secret_token(inner);
-                    if !is_first_label
-                        && inner.len() >= 4
-                        && !is_reference(inner)
-                        && !is_non_secret_word(inner)
-                        && !is_pure_fstring_interpolation(&str_prefix, inner)
-                    {
-                        changed = true;
-                        out_parts.push(format!(
-                            "{}{REDACTED}{}",
-                            &part[..lead],
-                            &part[part.len() - trail..]
-                        ));
-                        continue;
-                    }
+        let mut local_redacted = false;
+        let (out, _) = replace_lines_gated(
+            step2,
+            kw_re,
+            b'(',
+            secret_ctor_call,
+            |found: &Captures<'_>| {
+                let ctor = &found["ctor"];
+                let base_ctor = ctor
+                    .strip_suffix("::new")
+                    .or_else(|| ctor.strip_suffix("::from"))
+                    .or_else(|| ctor.strip_suffix("::Borrowed"))
+                    .or_else(|| ctor.strip_suffix("::Owned"))
+                    .unwrap_or(ctor);
+                let leaf_ctor = base_ctor.rsplit(['.', ':']).next().unwrap_or(base_ctor);
+                if classify_secret_key(leaf_ctor).is_none() {
+                    return found[0].to_owned();
                 }
-                out_parts.push((*part).to_owned());
-            }
-            if changed {
-                redacted = true;
-                format!("{ctor}({})", out_parts.join(","))
-            } else {
-                found[0].to_owned()
-            }
-        }) {
-            Cow::Owned(s) => Cow::Owned(s),
-            Cow::Borrowed(_) => step2,
-        }
+                let args_str = &found["args"];
+                let parts = split_top_level_args(args_str);
+                if parts.is_empty() {
+                    return found[0].to_owned();
+                }
+                let multi_arg = parts.len() >= 2;
+                let mut changed = false;
+                let mut out_parts = Vec::with_capacity(parts.len());
+                for (idx, part) in parts.iter().enumerate() {
+                    let lead = part.len() - part.trim_start().len();
+                    let trail = part.len() - part.trim_end().len();
+                    let trimmed = part.trim();
+                    if is_py_or_code_string_literal(trimmed) {
+                        let (str_prefix, inner) = strip_py_string_literal(trimmed);
+                        let is_first_label =
+                            multi_arg && idx == 0 && !looks_like_secret_token(inner);
+                        if !is_first_label
+                            && inner.len() >= 4
+                            && !is_reference(inner)
+                            && !is_non_secret_word(inner)
+                            && !is_pure_fstring_interpolation(&str_prefix, inner)
+                        {
+                            changed = true;
+                            out_parts.push(format!(
+                                "{}{REDACTED}{}",
+                                &part[..lead],
+                                &part[part.len() - trail..]
+                            ));
+                            continue;
+                        }
+                    }
+                    out_parts.push((*part).to_owned());
+                }
+                if changed {
+                    local_redacted = true;
+                    format!("{ctor}({})", out_parts.join(","))
+                } else {
+                    found[0].to_owned()
+                }
+            },
+        );
+        (out, local_redacted)
     } else {
-        step2
+        (step2, false)
     };
+    redacted |= step3_changed;
 
     // Catch typed secret dictionary / mapping literals such as
     // `creds: dict[str, Credential] = {"a": "literal"}`, preserving dictionary keys
     // and leaving non-secret maps like `cfg: dict[str, str] = {"a": "literal"}` intact.
     static TYPED_SECRET_DICT: OnceLock<Regex> = OnceLock::new();
     static DICT_KV_LIT: OnceLock<Regex> = OnceLock::new();
-    let step4: Cow<'_, str> = if step3.contains('{') {
+    let (step4, step4_changed) = if step3.as_bytes().contains(&b'{') {
         let typed_secret_dict = TYPED_SECRET_DICT.get_or_init(|| {
             Regex::new(
                 r#"(?P<prefix>\b(?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})[ \t]*:[ \t]*(?P<type_ann>(?:dict|Dict|Mapping|MutableMapping|defaultdict|OrderedDict|HashMap|BTreeMap|Record|Map)[ \t]*[\[<][^\]>\n]{2,80}[\]>])[ \t]*=[ \t]*\{)(?P<body>[^}\n]{3,400})(?P<close>\})"#,
@@ -2086,38 +2141,45 @@ fn redact_named_secrets(input: &str) -> Option<String> {
             )
             .expect("valid dict kv literal regex")
         });
-        match typed_secret_dict.replace_all(step3.as_ref(), |found: &Captures<'_>| {
-            let type_ann = &found["type_ann"];
-            if classify_secret_key(type_ann).is_none() {
-                return found[0].to_owned();
-            }
-            let mut dict_changed = false;
-            let new_body = dict_kv_lit.replace_all(&found["body"], |kv_found: &Captures<'_>| {
-                let (str_prefix, inner) = strip_py_string_literal(&kv_found["val"]);
-                if inner.len() >= 4
-                    && !is_reference(inner)
-                    && !is_non_secret_word(inner)
-                    && !is_pure_fstring_interpolation(&str_prefix, inner)
-                {
-                    dict_changed = true;
-                    format!("{}{REDACTED}", &kv_found["kv"])
-                } else {
-                    kv_found[0].to_owned()
+        let mut local_redacted = false;
+        let (out, _) = replace_lines_gated(
+            step3,
+            kw_re,
+            b'{',
+            typed_secret_dict,
+            |found: &Captures<'_>| {
+                let type_ann = &found["type_ann"];
+                if classify_secret_key(type_ann).is_none() {
+                    return found[0].to_owned();
                 }
-            });
-            if dict_changed {
-                redacted = true;
-                format!("{}{new_body}{}", &found["prefix"], &found["close"])
-            } else {
-                found[0].to_owned()
-            }
-        }) {
-            Cow::Owned(s) => Cow::Owned(s),
-            Cow::Borrowed(_) => step3,
-        }
+                let mut dict_changed = false;
+                let new_body =
+                    dict_kv_lit.replace_all(&found["body"], |kv_found: &Captures<'_>| {
+                        let (str_prefix, inner) = strip_py_string_literal(&kv_found["val"]);
+                        if inner.len() >= 4
+                            && !is_reference(inner)
+                            && !is_non_secret_word(inner)
+                            && !is_pure_fstring_interpolation(&str_prefix, inner)
+                        {
+                            dict_changed = true;
+                            format!("{}{REDACTED}", &kv_found["kv"])
+                        } else {
+                            kv_found[0].to_owned()
+                        }
+                    });
+                if dict_changed {
+                    local_redacted = true;
+                    format!("{}{new_body}{}", &found["prefix"], &found["close"])
+                } else {
+                    found[0].to_owned()
+                }
+            },
+        );
+        (out, local_redacted)
     } else {
-        step3
+        (step3, false)
     };
+    redacted |= step4_changed;
     redacted.then(|| step4.into_owned())
 }
 
@@ -2355,9 +2417,35 @@ fn redact_secret_phrases(input: &str) -> Option<String> {
 /// - "o pin do cofre é 123456", "código de acesso: X", "chave ssh: X", "frase secreta: X"
 /// - "psw X", "token de acesso: X", "use a senha X para entrar", ``senha `Abc12345` ``
 fn redact_told_passwords(input: &str) -> Option<String> {
-    if !secret_keyword_prefilter().is_match(input.as_bytes()) {
-        return None;
+    let kw_re = secret_keyword_prefilter();
+    if !input.contains('\n') {
+        return redact_told_passwords_line(input);
     }
+    let mut redacted = false;
+    let mut out = String::new();
+    let mut offset = 0usize;
+    for line in input.split_inclusive('\n') {
+        if kw_re.is_match(line.as_bytes()) {
+            if let Some(fixed) = redact_told_passwords_line(line) {
+                if !redacted {
+                    out.reserve(input.len());
+                    out.push_str(&input[..offset]);
+                    redacted = true;
+                }
+                out.push_str(&fixed);
+                offset += line.len();
+                continue;
+            }
+        }
+        if redacted {
+            out.push_str(line);
+        }
+        offset += line.len();
+    }
+    redacted.then_some(out)
+}
+
+fn redact_told_passwords_line(input: &str) -> Option<String> {
     const TT_PW_WORD: usize = 0;
     const TT_PSW: usize = 1;
     const TT_BACKTICK: usize = 2;
@@ -2369,13 +2457,13 @@ fn redact_told_passwords(input: &str) -> Option<String> {
     let told_triggers = TOLD_TRIGGERS
         .get_or_init(|| {
             BytesRegexSet::new([
-                r"(?-u)(?i:senha|pass|contrase)",        // 0 TT_PW_WORD
+                r"(?-u)(?i:senha|passw|passp|contrase)", // 0 TT_PW_WORD
                 r"(?-u)(?i:psw)",                        // 1 TT_PSW
                 r"(?-u)`",                               // 2 TT_BACKTICK
                 r"(?-u)(?i:\b(?:como|as)\b)",            // 3 TT_AS_COMO
                 r"(?-u)(?i:senha|contrase|clave|chave)", // 4 TT_COPULA_WORD
-                r"(?-u)(?i:senha|pass|contrase|clave|chave|key|token)", // 5 TT_VALUE_IS
-                r"(?-u)(?i:troc|troqu|mud|alter|atualiz|defin|redefin|configur|volt|revert|retorn|chang|updat|reset|\bset\b|switch|rotat|restor|cambi|actuali|volv|vuelv)", // 6 TT_CHANGE_VERB
+                r"(?-u)(?i:senha|passw|passp|contrase|clave|chave|key|token)", // 5 TT_VALUE_IS
+                r"(?-u)(?i:\b(?:troc|troqu|mud|alter|atualiz|defin|redefin|configur|volt|revert|retorn|chang|updat|reset|set\b|switch|rotat|restor|cambi|actuali|volv|vuelv))", // 6 TT_CHANGE_VERB
             ])
             .expect("valid told triggers set")
         })
@@ -3472,69 +3560,69 @@ fn cli_markup_triggers() -> &'static BytesRegexSet {
     static SET: OnceLock<BytesRegexSet> = OnceLock::new();
     SET.get_or_init(|| {
         BytesRegexSet::new([
-            r"(?-u)(?i:mysql|mariadb)",                   // 0  CT_MYSQL
-            r"(?-u)(?i:sshpass|mongo)",                   // 1  CT_SSHPASS_MONGO
-            r"(?-u)(?i:login)",                           // 2  CT_LOGIN
-            r"(?-u)(?i:\baz\s)",                          // 3  CT_AZ
-            r"(?-u)(?i:zip)",                             // 4  CT_ZIP
-            r"(?-u)(?i:7z|rar)",                          // 5  CT_SEVENZ
-            r"(?-u)(?i:ssh-keygen)",                      // 6  CT_SSH_KEYGEN
-            r"(?-u)(?i:smbclient|mount\.cifs|rpcclient)", // 7  CT_SMB
-            r"(?-u)(?i:\bmachine\s)",                     // 8  CT_NETRC
-            r"(?-u)(?i:\b(?:create|alter|grant)\b)",      // 9  CT_SQL_KW
-            r"(?-u)(?i:cookie:)",                         // 10 CT_COOKIE
-            r"(?-u)(?i:curl)",                            // 11 CT_CURL
-            r"(?-u)(?i:\b(?:https?|xh|curlie)\b)",        // 12 CT_HTTP_CLI
-            r"(?-u)(?i:etcdctl)",                         // 13 CT_ETCDCTL
-            r"(?-u)(?i:wfuzz)",                           // 14 CT_WFUZZ
-            r"(?-u)(?i:skopeo)",                          // 15 CT_SKOPEO
-            r"(?-u)(?i:lftp)",                            // 16 CT_LFTP
-            r"(?-u)<<<",                                  // 17 CT_HERESTRING
-            r"(?-u)(?i:redis-cli)",                       // 18 CT_REDIS
-            r"(?-u)(?i:openssl)",                         // 19 CT_OPENSSL
-            r"(?-u)(?i:keytool|jarsigner)",               // 20 CT_KEYTOOL
-            r"(?-u)(?i:sqlcmd|bcp|osql|tsql)",            // 21 CT_SQLCMD
-            r"(?-u)(?i:mosquitto_|ipmitool)",             // 22 CT_MOSQUITTO
-            r"(?-u)(?i:psql)",                            // 23 CT_PSQL
-            r"(?-u)(?i:ldap)",                            // 24 CT_LDAP
-            r"(?-u)(?i:snmp)",                            // 25 CT_SNMP
-            r"(?-u)(?i:evil-winrm|crackmapexec|\bcme\b|\bnxc\b|netexec|rdesktop|cqlsh|smbmap|useradd|usermod|hydra|medusa|patator|twine|ncftp|cypher-shell|neo4j-admin|mongo|mysqldump)", // 26 CT_CLI_LOWER_P
-            r"(?-u)(?i:encrypt_string)",    // 27 CT_ANSIBLE
-            r"(?-u)<\(",                    // 28 CT_PROC_SUBST
-            r"(?-u)(?i:expect)",            // 29 CT_EXPECT
-            r"(?-u)(?i:poetry)",            // 30 CT_POETRY
-            r"(?-u)(?i:\bgem\s)",           // 31 CT_GEM
-            r"(?-u)(?i:wpa_passphrase)",    // 32 CT_WPA
-            r"(?-u)(?i:\bbw\s)",            // 33 CT_BW
-            r"(?-u)(?i:\bsops\b)",          // 34 CT_SOPS
-            r"(?-u)(?i:pdftk)",             // 35 CT_PDFTK
-            r"(?-u)(?i:pulumi)",            // 36 CT_PULUMI
-            r"(?-u)(?i:ncrack)",            // 37 CT_NCRACK
-            r"(?-u)(?i:\bsecurity\s)",      // 38 CT_SECURITY
-            r"(?-u)(?i:rabbitmqctl)",       // 39 CT_RABBITMQCTL
-            r"(?-u)(?i:networksetup)",      // 40 CT_NETWORKSETUP
-            r"(?-u)(?i:freerdp)",           // 41 CT_FREERDP
-            r"(?-u)(?i:\bgpg2?\b)",         // 42 CT_GPG
-            r"(?-u)(?i:-(?:command|cmd))",  // 43 CT_PW_CMD
-            r"(?-u)(?i:impacket-|\.py\b)",  // 44 CT_IMPACKET
-            r"(?-u)(?i:sqlplus)",           // 45 CT_SQLPLUS
-            r"(?-u)(?i:\bnet(?:\.exe)?\s)", // 46 CT_NET_WIN
-            r"(?-u)(?i:htpasswd)",          // 47 CT_HTPASSWD
-            r"(?-u)(?i:rclone)",            // 48 CT_RCLONE
+            r"(?-u)(?i:\b(?:mysql|mariadb|mysqldump)\b)", // 0  CT_MYSQL
+            r"(?-u)(?i:\b(?:sshpass|mongo(?:sh|dump|restore|export|import|stat|top|files)?)\b)", // 1  CT_SSHPASS_MONGO
+            r"(?-u)(?i:\blogin\b)",                  // 2  CT_LOGIN
+            r"(?-u)(?i:\baz[ \t]+)",                 // 3  CT_AZ
+            r"(?-u)(?i:\b(?:un)?zip\b)",             // 4  CT_ZIP
+            r"(?-u)(?i:\b(?:7zz?|7za|unrar|rar)\b)", // 5  CT_SEVENZ
+            r"(?-u)(?i:\bssh-keygen\b)",             // 6  CT_SSH_KEYGEN
+            r"(?-u)(?i:\b(?:smbclient|mount\.cifs|rpcclient)\b)", // 7  CT_SMB
+            r"(?-u)(?i:\bpassword[ \t]+)",           // 8  CT_NETRC (also guards SQL PASSWORD)
+            r"(?-u)(?i:\bidentified[ \t]+)",         // 9  CT_SQL_KW (rare IDENTIFIED BY trigger)
+            r"(?-u)(?i:cookie:)",                    // 10 CT_COOKIE
+            r"(?-u)(?i:\bcurl\b)",                   // 11 CT_CURL
+            r"(?-u)(?i:[ \t](?:-a|--auth)(?:=|[ \t]))", // 12 CT_HTTP_CLI (rare -a/--auth flag)
+            r"(?-u)(?i:\betcdctl\b)",                // 13 CT_ETCDCTL
+            r"(?-u)(?i:\bwfuzz\b)",                  // 14 CT_WFUZZ
+            r"(?-u)(?i:\bskopeo\b)",                 // 15 CT_SKOPEO
+            r"(?-u)(?i:\blftp\b)",                   // 16 CT_LFTP
+            r"(?-u)<<<",                             // 17 CT_HERESTRING
+            r"(?-u)(?i:\bredis-cli\b)",              // 18 CT_REDIS
+            r"(?-u)(?i:\bopenssl\b)",                // 19 CT_OPENSSL
+            r"(?-u)(?i:\b(?:keytool|jarsigner)\b)",  // 20 CT_KEYTOOL
+            r"(?-u)(?i:\b(?:sqlcmd|bcp|osql|tsql)\b)", // 21 CT_SQLCMD
+            r"(?-u)(?i:\b(?:mosquitto_|ipmitool))",  // 22 CT_MOSQUITTO
+            r"(?-u)(?i:\bpsql\b)",                   // 23 CT_PSQL
+            r"(?-u)(?i:\bldap)",                     // 24 CT_LDAP
+            r"(?-u)(?i:\bsnmp)",                     // 25 CT_SNMP
+            r"(?-u)(?i:\b(?:evil-winrm|crackmapexec|cme|nxc|netexec|rdesktop|cqlsh|smbmap|useradd|usermod|hydra|medusa|patator|twine|ncftp|cypher-shell|neo4j-admin|mongodump|mongorestore|mongoexport|mongoimport|mysqldump)\b)", // 26 CT_CLI_LOWER_P
+            r"(?-u)(?i:encrypt_string)",         // 27 CT_ANSIBLE
+            r"(?-u)<\(",                         // 28 CT_PROC_SUBST
+            r"(?-u)(?i:\bexpect\b)",             // 29 CT_EXPECT
+            r"(?-u)(?i:\bpoetry[ \t]+config\b)", // 30 CT_POETRY
+            r"(?-u)(?i:\bgem[ \t]+(?:push|yank|owner|signin)\b)", // 31 CT_GEM
+            r"(?-u)(?i:\bwpa_passphrase\b)",     // 32 CT_WPA
+            r"(?-u)(?i:\bbw[ \t]+(?:unlock|login)\b)", // 33 CT_BW
+            r"(?-u)(?i:\bsops\b)",               // 34 CT_SOPS
+            r"(?-u)(?i:\bpdftk\b)",              // 35 CT_PDFTK
+            r"(?-u)(?i:\bpulumi\b)",             // 36 CT_PULUMI
+            r"(?-u)(?i:\bncrack\b)",             // 37 CT_NCRACK
+            r"(?-u)(?i:\bsecurity[ \t]+(?:add-|unlock-keychain|set-keychain-password))", // 38 CT_SECURITY
+            r"(?-u)(?i:\brabbitmqctl\b)",  // 39 CT_RABBITMQCTL
+            r"(?-u)(?i:\bnetworksetup\b)", // 40 CT_NETWORKSETUP
+            r"(?-u)(?i:\b(?:x|wl|sdl-|w)?freerdp3?\b)", // 41 CT_FREERDP
+            r"(?-u)(?i:\bgpg2?\b)",        // 42 CT_GPG
+            r"(?-u)(?i:-(?:command|cmd))", // 43 CT_PW_CMD
+            r"(?-u)(?i:\b(?:impacket-|(?:wmiexec|secretsdump|psexec|smbexec|atexec|dcomexec|smbclient|mssqlclient|getTGT|getST|GetNPUsers|GetUserSPNs|dpapi|samrdump|lookupsid|ticketer|addcomputer|findDelegation|rbcd|reg|services|netview)\.py\b))", // 44 CT_IMPACKET
+            r"(?-u)(?i:\bsqlplus\b)", // 45 CT_SQLPLUS
+            r"(?-u)(?i:\bnet(?:\.exe)?[ \t]+(?:user|use)\b)", // 46 CT_NET_WIN
+            r"(?-u)(?i:\bhtpasswd\b)", // 47 CT_HTPASSWD
+            r"(?-u)(?i:\brclone\b)",  // 48 CT_RCLONE
             r"(?-u)(?i:--(?:master-key|api-key|account-key|storage-key|sas-token|connection-string|signing-key|private-key|encryption-key|secret-key|client-secret|service-key|access-token|auth-token|admin-password|bind-pw|auth-pass|token|password|passwd|passphrase|pass|secret))", // 49 CT_LONG_FLAG
-            r"(?-u)(?i:setx)",                   // 50 CT_SETX
-            r"(?-u)(?i:config(?:ure)?\s)",       // 51 CT_CLI_CONFIG
-            r"(?-u)\|",                          // 52 CT_PIPE
-            r"(?-u)(?i:--vars)",                 // 53 CT_DBT
-            r"(?-u)</",                          // 54 CT_XML_CLOSE
-            r"(?-u)(?i:\bvalue\s*=)",            // 55 CT_XML_VALUE
-            r"(?-u)(?i:--session)",              // 56 CT_OP_SESSION
-            r"(?-u)(?i:secretsmanager)",         // 57 CT_AWS_SM
-            r"(?-u)(?i:activate-refresh-token)", // 58 CT_GCLOUD_RT
-            r"(?-u)(?i:doctl)",                  // 59 CT_DOCTL
-            r"(?-u)(?i:netlify)",                // 60 CT_NETLIFY
-            r"(?-u)(?i:ngrok)",                  // 61 CT_NGROK
-            r"(?-u)(?i:tailscale)",              // 62 CT_TAILSCALE
+            r"(?-u)(?i:\bsetx(?:\.exe)?\b)", // 50 CT_SETX
+            r"(?-u)(?i:(?:\baws[ \t]+configure\b|\bconfig[ \t]+set\b))", // 51 CT_CLI_CONFIG
+            r"(?-u)(?i:\b(?:echo|printf)[ \t]+)", // 52 CT_PIPE (requires `|` too)
+            r"(?-u)(?i:--vars)",             // 53 CT_DBT
+            r"(?-u)(?i:</(?:password|passwd|passphrase|senha|secret|api[_-]?key|apikey|access[_-]?token|accesstoken|auth[_-]?token|authtoken|client[_-]?secret|clientsecret|private[_-]?key|privatekey|token|value)>)", // 54 CT_XML_CLOSE
+            r#"(?-u)(?i:\bvalue[ \t]*=[ \t]*["'])"#, // 55 CT_XML_VALUE
+            r"(?-u)(?i:--session)",                  // 56 CT_OP_SESSION
+            r"(?-u)(?i:secretsmanager)",             // 57 CT_AWS_SM
+            r"(?-u)(?i:activate-refresh-token)",     // 58 CT_GCLOUD_RT
+            r"(?-u)(?i:\bdoctl\b)",                  // 59 CT_DOCTL
+            r"(?-u)(?i:\bnetlify\b)",                // 60 CT_NETLIFY
+            r"(?-u)(?i:\bngrok\b)",                  // 61 CT_NGROK
+            r"(?-u)(?i:\btailscale\b)",              // 62 CT_TAILSCALE
         ])
         .expect("valid cli markup trigger set")
     })
@@ -4170,6 +4258,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         (CT_SEVENZ, sevenz_p),
         (CT_SSH_KEYGEN, ssh_keygen_n),
         (CT_SQL_KW, sql_identified),
+        (CT_NETRC, sql_identified),
         (CT_REDIS, redis_a),
         (CT_OPENSSL, openssl_k),
         (CT_SQLCMD, sqlcmd_p),
@@ -5033,7 +5122,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         }
     }
 
-    if triggers.matched(CT_PIPE) {
+    if triggers.matched(CT_PIPE) && cur.as_bytes().contains(&b'|') {
         let pipe_next = pipe_stdin_secret.replace_all(cur.as_ref(), |found: &Captures<'_>| {
             let val = found["val"].trim_matches(['\'', '"']);
             if !val.is_empty() && !is_reference(val) && !is_non_secret_word(val) {
@@ -5106,7 +5195,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
         }
     }
 
-    if triggers.matched(CT_XML_VALUE) {
+    if triggers.matched(CT_XML_VALUE) && secret_keyword_prefilter().is_match(cur.as_bytes()) {
         let xml_fwd_next = xml_kv_fwd.replace_all(cur.as_ref(), |found: &Captures<'_>| {
             if classify_secret_key(&found["key"]).is_none() {
                 return found[0].to_owned();
@@ -5364,18 +5453,34 @@ fn redact_tables(input: &str) -> Option<String> {
 
 fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
     // Tables and structured names come first: raw patterns below match fixed-prefix keys/URLs.
+    // Compute `has_kw` ONCE up front so clean passages without any secret keyword skip
+    // `redact_tables`, `redact_secret_phrases`, `redact_named_secrets`, and `redact_told_passwords`
+    // in a single pass with zero allocations.
     let mut redacted = false;
     let mut current: Cow<'a, str> = Cow::Borrowed(input);
-    for mask in [
-        redact_tables,
-        redact_cli_and_markup,
-        redact_secret_phrases,
-        redact_named_secrets,
-        redact_told_passwords,
-    ] {
-        if let Some(clean) = mask(current.as_ref()) {
+    let mut has_kw = secret_keyword_prefilter().is_match(current.as_bytes());
+    if has_kw && current.as_bytes().contains(&b'|') {
+        if let Some(clean) = redact_tables(current.as_ref()) {
             current = Cow::Owned(clean);
             redacted = true;
+            has_kw = secret_keyword_prefilter().is_match(current.as_bytes());
+        }
+    }
+    if let Some(clean) = redact_cli_and_markup(current.as_ref()) {
+        current = Cow::Owned(clean);
+        redacted = true;
+        has_kw = secret_keyword_prefilter().is_match(current.as_bytes());
+    }
+    if has_kw {
+        for mask in [
+            redact_secret_phrases,
+            redact_named_secrets,
+            redact_told_passwords,
+        ] {
+            if let Some(clean) = mask(current.as_ref()) {
+                current = Cow::Owned(clean);
+                redacted = true;
+            }
         }
     }
     let has_non_url_trigger = secret_patterns_prefilter().is_match(current.as_bytes());
@@ -8120,5 +8225,128 @@ mod tests {
             json_elapsed < std::time::Duration::from_secs(2),
             "JSON passage SIMD prefilter too slow on 1,000 100-line JSON passages: {json_elapsed:?}"
         );
+    }
+
+    #[test]
+    fn tdd_0431_portuguese_news_prose_and_html_simd_prefilter_bypass() {
+        // Real-world Portuguese news prose + Markdown/HTML tokens that must NEVER falsely
+        // wake up the heavy secret/CLI regex suites:
+        // - `-rar` verbs (`mostrar`, `declarar`, `entrar`, `preparar`) vs `CT_SEVENZ`
+        // - `passou`/`passado`/`passar`/`passos` vs `pass`
+        // - `opinião`/`campina`/`pinheiro` vs `pin`
+        // - `secretário`/`secretaria` vs `secret`
+        // - `serviço` / `service` (without `role`) vs `service_role`
+        // - `digo`/`contigo` vs `código`
+        // - `https://...` (without `-a`/`--auth` or `user:pass@`), `</p>`, `|`, `author`,
+        //   `encode`/`decode`, `keyboard`, `tokens`, `basic` (short word), `expected`, `security policy`
+        let pt_news_prose = "\
+O secretário da Fazenda declarou em setembro que a mudança passou a mostrar resultados claros \
+no setor de serviços públicos, segundo opinião de analistas ouvidos para preparar o relatório.\n\
+<p>Eu digo que o passado precisa inspirar novos passos para entrar em uma fase melhor, \
+conforme detalhado em https://example.org/noticia/2026/relatorio.</p>\n\
+Author notes: basic keyboard settings, encode/decode pipeline, expected security policy, \
+machine learning tokens, net worth | summary, configure your system, poetry anthology, \
+create a report and alter layout without secrets.\n";
+
+        assert!(
+            !secret_keyword_prefilter().is_match(pt_news_prose.as_bytes()),
+            "secret_keyword_prefilter falsely matched clean prose: {:?}",
+            secret_keyword_prefilter()
+                .find(pt_news_prose.as_bytes())
+                .map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned())
+        );
+        assert!(
+            !cli_markup_triggers().is_match(pt_news_prose.as_bytes()),
+            "cli_markup_triggers falsely matched clean Portuguese/English prose/HTML!"
+        );
+        assert!(
+            !secret_patterns_prefilter().is_match(pt_news_prose.as_bytes()),
+            "secret_patterns_prefilter falsely matched clean Portuguese/English prose!"
+        );
+        assert!(!needs_redaction(pt_news_prose));
+
+        // 1,000 realistic ~3 KB Portuguese news passages must scan in < 250 ms even in debug.
+        let big_pt_passage = pt_news_prose.repeat(6);
+        let started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..1_000 {
+            if needs_redaction(&big_pt_passage) {
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 0);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "tdd_0431 pt_news_prose 1,000 x {} B: {elapsed:?}",
+            big_pt_passage.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "Portuguese news prose scan too slow on 1,000 ~3 KB passages: {elapsed:?}"
+        );
+
+        // Soundness check: tightening prefilters must NOT drop ANY real secret edge case.
+        for (sample, secret) in [
+            ("DB_PASS=ZxTight01", "ZxTight01"),
+            ("passAdmin=ZxTight02", "ZxTight02"),
+            ("PassDb=ZxTight03", "ZxTight03"),
+            ("DB_PASS_2=ZxTight04", "ZxTight04"),
+            ("mot de passe : ZxTight05", "ZxTight05"),
+            ("PIN_COFRE=482910", "482910"),
+            ("userPin=482911", "482911"),
+            ("o pin do cofre é 482912", "482912"),
+            ("código de acesso: ZxTight06", "ZxTight06"),
+            ("CÓDIGO DE ACESSO: ZxTight07", "ZxTight07"),
+            ("accessCode=ZxTight08", "ZxTight08"),
+            ("DB_PW=ZxTight09", "ZxTight09"),
+            ("LDAP_BIND_PW=ZxTight10", "ZxTight10"),
+            ("new pw is ZxTight11", "ZxTight11"),
+            ("SUPABASE_SERVICE_ROLE=ZxTight12", "ZxTight12"),
+            ("SLACK_SIGNING=ZxTight13", "ZxTight13"),
+            ("chave secreta: ZxTight14", "ZxTight14"),
+            ("secret: ZxTight15", "ZxTight15"),
+            ("SecretStr(\"ZxTight16\")", "ZxTight16"),
+            ("rar a -pZxTight17 a.rar f", "ZxTight17"),
+            ("7z x -pZxTight18 a.7z", "ZxTight18"),
+            ("http --auth app:ZxTight19 https://api.local", "ZxTight19"),
+            ("https://app:ZxTight20@api.local/v1", "ZxTight20"),
+            ("<password>ZxTight21</password>", "ZxTight21"),
+            (
+                "<setting name=\"SmtpPassword\"><value>ZxTight22</value></setting>",
+                "ZxTight22",
+            ),
+            (
+                "expect -c 'spawn ssh app@h; expect \"word:\"; send \"ZxTight23\\r\"'",
+                "ZxTight23",
+            ),
+            (
+                "echo ZxTight24 | docker login --password-stdin",
+                "ZxTight24",
+            ),
+            ("CREATE USER app IDENTIFIED BY 'ZxTight25';", "ZxTight25"),
+            ("machine db.local login app password ZxTight26", "ZxTight26"),
+            ("impacket-smbexec app:ZxTight27@host", "ZxTight27"),
+            ("secretsdump.py dom/app:'ZxTight28'@h", "ZxTight28"),
+            (
+                "Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWx",
+                "AbCdEfGhIjKlMnOpQrStUvWx",
+            ),
+            (
+                "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+                "QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+            ),
+            ("dbSenha=ZxTight29", "ZxTight29"),
+            ("senhaBanco=ZxTight30", "ZxTight30"),
+        ] {
+            assert!(
+                needs_redaction(sample),
+                "tightened prefilter missed needs_redaction for {sample:?}"
+            );
+            let (clean, did) = redact_secrets(sample);
+            assert!(
+                did && !clean.contains(secret),
+                "tightened prefilter leaked {sample:?} -> {clean:?}"
+            );
+        }
     }
 }

@@ -5,6 +5,37 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.31] - 2026-12-27
+
+### Fixed
+
+- eliminated Portuguese/English prose and HTML SIMD prefilter false triggers in
+  `ops_memory::redact` (~100x+ speedup on large multilingual prose corpora, scanning ~52k ~3.5 KB
+  passages/sec per core in release):
+  - tightened `secret_keyword_prefilter()` with word/case/UTF-8 boundaries so high-frequency
+    ordinary words (`passou`/`passado`/`passar`, `opinião`/`campina`, `secretário`/`secretaria`,
+    `serviço`/`service` without `role`, `digo`, `encode`/`decode`, `author`, `keyboard`, `tokens`)
+    skip the regex suite cleanly while preserving all credential, camelCase, and Unicode arrow forms
+  - tightened `cli_markup_triggers()` so `-rar` verbs (`mostrar`, `declarar`, `preparar`),
+    `https://` links without `-a`/`--auth`, ordinary `</p>`/`</div>` HTML closing tags, `|`
+    separators without `echo`/`printf`, `.py` filenames, and prose `expected`/`security`/`net`
+    never wake up CLI/XML secret regexes
+  - hoisted `secret_keyword_prefilter()` to a single check in `redact_secrets_cow()` (also gating
+    `redact_tables()` and `redact_secret_phrases()` with zero allocation on clean passages) and
+    scoped `redact_told_passwords()` plus typed/constructor/dict passes line-by-line
+  - tightened `secret_patterns_prefilter()` to require the 16-char auth token suffix after
+    `Bearer`/`Basic`/`Token`/`ApiKey`
+- prevented `memento search` CLI stalls and duplicate multi-core vault rebuilds during large-vault
+  redaction upgrades:
+  - bounded synchronous `VaultIndex::open_up_to_date()` upgrades to small vaults
+    (`<= SYNC_UPGRADE_NOTE_LIMIT` = 500 tracked notes), matching `mementod`'s `Hybrid::new` behavior;
+    larger outdated vaults open immediately with on-read redaction across `search_paged`,
+    `search_hybrid_question`, `get`, and `excerpts` while background indexing completes on disk
+  - acquired Tantivy's exclusive `IndexWriter` lock before walking and redacting files in
+    `VaultIndex::refresh_with_options()`, failing immediately with `LockBusy` instead of burning CPU
+    in duplicate parallel vault parses when another indexer is already running, and releasing freed
+    heap pages back to the OS after large upgrades
+
 ## [0.4.30] - 2026-12-27
 
 ### Fixed

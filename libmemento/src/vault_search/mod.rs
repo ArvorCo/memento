@@ -43,6 +43,10 @@ pub(crate) use notes::fingerprint_size_bytes;
 pub use notes::RefreshOptions;
 pub use passages::{TextHit, TextIndex, TextMigrationProgress, TextStats, MAX_TEXT_BYTES};
 
+/// Maximum tracked note count for synchronous in-place vault upgrades on open.
+/// Larger vaults open immediately (redacting returned hits on read) and defer the
+/// full rebuild to background indexing so `memento search` never stalls on upgrades.
+pub const SYNC_UPGRADE_NOTE_LIMIT: usize = 500;
 const TOKENIZER_NAME: &str = "folded";
 const UNFOLDED_TOKENIZER_NAME: &str = "unfolded";
 const STEM_TOKENIZER_NAME: &str = "vault_stemmed_ws";
@@ -667,6 +671,21 @@ impl VaultIndex {
             return Ok(counts);
         }
 
+        // Acquire Tantivy's exclusive writer lock BEFORE spawning parallel worker threads to
+        // read and redact every changed note. When another `memento search index` or daemon
+        // upgrade is already in progress, this fails immediately with `LockBusy` instead of
+        // burning 400%+ CPU parsing thousands of files only to discard the work.
+        let (threads, heap_budget) = if changed_files.len() > 500 {
+            let t = std::thread::available_parallelism()
+                .map(|n| n.get().min(6))
+                .unwrap_or(2);
+            (t, t * 32 * 1024 * 1024)
+        } else {
+            (1, 20 * 1024 * 1024)
+        };
+        let mut writer = index.writer_with_num_threads(threads, heap_budget)?;
+        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+
         // Read & parse changed files in parallel across available CPU cores.
         let parsed_batch: Vec<(ChangedFile, Option<notes::ParsedNoteOwned>)> = if changed_files
             .len()
@@ -721,16 +740,6 @@ impl VaultIndex {
             outputs
         };
 
-        let (threads, heap_budget) = if parsed_batch.len() > 500 {
-            let t = std::thread::available_parallelism()
-                .map(|n| n.get().min(6))
-                .unwrap_or(2);
-            (t, t * 32 * 1024 * 1024)
-        } else {
-            (1, 20 * 1024 * 1024)
-        };
-        let mut writer = index.writer_with_num_threads(threads, heap_budget)?;
-        writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
         if outdated {
             // Searches keep the old notes until the commit below replaces them all at once.
             writer.delete_all_documents()?;
@@ -838,6 +847,9 @@ impl VaultIndex {
         let tmp_meta = database.join(".vault_meta.json.tmp");
         fs::write(&tmp_meta, serde_json::to_vec(&meta)?)?;
         fs::rename(&tmp_meta, &meta_path)?;
+        if outdated || counts.added + counts.updated > 500 {
+            crate::ops_memory::release_os_memory();
+        }
         Ok(counts)
     }
 
@@ -926,12 +938,16 @@ impl VaultIndex {
         Some((root, opts, meta.fingerprints.len()))
     }
 
-    /// Open a vault index, automatically refreshing it in-place first when its persisted
-    /// `NOTES_VERSION` or `REDACTION_RULE_VERSION` is older than the current binary so
-    /// searches and preflight never serve stale unredacted text after an upgrade.
+    /// Open a vault index, automatically refreshing small vaults (`<= SYNC_UPGRADE_NOTE_LIMIT`)
+    /// in-place when their persisted `NOTES_VERSION` or `REDACTION_RULE_VERSION` is older than
+    /// the current binary. Large vaults open immediately without blocking CLI searches; returned
+    /// hits are redacted on read (`search_paged`, `search_hybrid_question`, `get`, `excerpts`)
+    /// while background indexing completes the on-disk upgrade.
     pub fn open_up_to_date(database: &Path) -> Result<Self> {
-        if let Some((root, opts, _)) = Self::outdated_refresh_plan(database) {
-            let _ = Self::refresh_with_options(database, &root, &opts);
+        if let Some((root, opts, tracked_notes)) = Self::outdated_refresh_plan(database) {
+            if tracked_notes <= SYNC_UPGRADE_NOTE_LIMIT {
+                let _ = Self::refresh_with_options(database, &root, &opts);
+            }
         }
         Self::open(database)
     }
@@ -997,6 +1013,17 @@ impl VaultIndex {
     pub fn total_docs(&self) -> Result<usize> {
         let searcher = self.reader.searcher();
         Ok(searcher.num_docs() as usize)
+    }
+
+    fn refresh_stale_page_from_disk(&self, notes: &mut [Note]) {
+        if notes.is_empty() || notes.len() > 100 {
+            return;
+        }
+        if let Some((root, _, _)) = Self::outdated_refresh_plan(&self.dir) {
+            for note in notes.iter_mut() {
+                let _ = Self::refresh_stale_note_from_disk(&root, note);
+            }
+        }
     }
 
     fn refresh_stale_note_from_disk(root: &Path, note: &mut Note) -> Option<String> {
@@ -1082,7 +1109,7 @@ impl VaultIndex {
         let filter_clauses = self.build_filter_clauses(&searcher, filters, backlink)?;
 
         if raw_query.trim().is_empty() {
-            return self.execute_query_paged(
+            let mut paged = self.execute_query_paged(
                 &searcher,
                 None,
                 &filter_clauses,
@@ -1090,7 +1117,9 @@ impl VaultIndex {
                 offset,
                 limit,
                 include_facets,
-            );
+            )?;
+            self.refresh_stale_page_from_disk(&mut paged.notes);
+            return Ok(paged);
         }
 
         let terms = query::Terms::parse(raw_query);
@@ -1141,6 +1170,7 @@ impl VaultIndex {
                     page.notes.truncate(lim);
                 }
             }
+            self.refresh_stale_page_from_disk(&mut page.notes);
             return Ok(page);
         }
 
@@ -1163,6 +1193,7 @@ impl VaultIndex {
                         stripped_page.notes.truncate(lim);
                     }
                 }
+                self.refresh_stale_page_from_disk(&mut stripped_page.notes);
                 return Ok(stripped_page);
             }
         }
@@ -1171,7 +1202,7 @@ impl VaultIndex {
         for (idx, relaxed) in terms.relaxations().enumerate() {
             if idx > 0 {
                 let strict_q = self.build_terms_query(&searcher, &relaxed, false);
-                let hits = self.execute_query_paged(
+                let mut hits = self.execute_query_paged(
                     &searcher,
                     Some(strict_q),
                     &filter_clauses,
@@ -1181,12 +1212,13 @@ impl VaultIndex {
                     include_facets,
                 )?;
                 if hits.total > 0 {
+                    self.refresh_stale_page_from_disk(&mut hits.notes);
                     return Ok(hits);
                 }
             }
             if relaxed.0.iter().any(|t| query::edit_budget(t) > 0) {
                 let fuzzy_q = self.build_terms_query(&searcher, &relaxed, true);
-                let hits = self.execute_query_paged(
+                let mut hits = self.execute_query_paged(
                     &searcher,
                     Some(fuzzy_q),
                     &filter_clauses,
@@ -1196,6 +1228,7 @@ impl VaultIndex {
                     include_facets,
                 )?;
                 if hits.total > 0 {
+                    self.refresh_stale_page_from_disk(&mut hits.notes);
                     return Ok(hits);
                 }
             }
@@ -3371,6 +3404,168 @@ mod tests {
             hpaths.first().copied(),
             Some("notes/z_recente.md"),
             "hybrid vault search must beat sync-touched frontmatter 2023-05-17, YYYYMMDD, and future-dated notes: {hpaths:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0431_open_up_to_date_skips_inline_rebuild_for_large_outdated_vault_without_leaking(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(&vault)?;
+        fs::write(
+            vault.join("secret_note.md"),
+            "# Cache redis://:ZxLargeVault88@cache\n\nConexao principal do cache.\n",
+        )?;
+        VaultIndex::refresh(&db, &vault)?;
+
+        // Simulate a large (>500 notes) vault whose persisted redaction_rule_version is stale
+        // and whose Tantivy doc still holds an unredacted secret (like a 23k-note vault right
+        // after upgrading while the background indexer hasn't committed yet).
+        {
+            let idx = Index::open_in_dir(&db)?;
+            register_tokenizers(&idx);
+            let fields = fields_from_schema(&idx.schema())?;
+            let mut writer: tantivy::IndexWriter =
+                idx.writer_with_num_threads(1, 20 * 1024 * 1024)?;
+            writer.delete_all_documents()?;
+            let mut doc = TantivyDocument::new();
+            doc.add_text(fields.path_exact, "secret_note.md");
+            doc.add_text(fields.path_ci, "secret_note.md");
+            doc.add_text(fields.path_text, "secret_note.md");
+            doc.add_text(fields.title, "Cache redis://:ZxLargeVault88@cache");
+            doc.add_text(fields.dir_exact, "");
+            doc.add_text(fields.subdir_exact, "");
+            doc.add_text(
+                fields.excerpt,
+                "Cache redis://:ZxLargeVault88@cache Conexao principal",
+            );
+            doc.add_text(
+                fields.body,
+                "Cache redis://:ZxLargeVault88@cache Conexao principal",
+            );
+            doc.add_i64(fields.mtime, 1);
+            doc.add_i64(fields.size, 64);
+            writer.add_document(doc)?;
+            writer.commit()?;
+        }
+
+        let meta_path = db.join(META_FILENAME);
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
+        let fps = meta_val["fingerprints"].as_object_mut().unwrap();
+        for i in 0..550 {
+            fps.insert(format!("dummy_{i:04}.md"), serde_json::json!("1:1"));
+        }
+        fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        // Opening with `open_up_to_date` MUST NOT trigger a synchronous full-vault rebuild
+        // when tracked_notes > SYNC_UPGRADE_NOTE_LIMIT (500): it must stay outdated on disk
+        // (leaving rebuild to background indexer) while returning 100% redacted hits immediately!
+        let opened = VaultIndex::open_up_to_date(&db)?;
+        assert!(
+            opened.is_outdated(),
+            "large outdated vault (>500 tracked notes) must NOT run synchronous inline rebuild in open_up_to_date"
+        );
+        let mut paged = opened.search_paged(
+            "Conexao principal",
+            &Filters::default(),
+            None,
+            None,
+            0,
+            Some(10),
+            false,
+        )?;
+        assert!(!paged.notes.is_empty());
+        for n in &paged.notes {
+            assert!(
+                !n.title.contains("ZxLargeVault88") && !n.excerpt.contains("ZxLargeVault88"),
+                "search_paged leaked stale secret before excerpts: title={:?} excerpt={:?}",
+                n.title,
+                n.excerpt
+            );
+        }
+        opened.excerpts(&mut paged.notes)?;
+        for n in &paged.notes {
+            assert!(
+                !n.title.contains("ZxLargeVault88")
+                    && !n.excerpt.contains("ZxLargeVault88")
+                    && !n
+                        .title_match
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("ZxLargeVault88")
+                    && !n
+                        .body_match
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("ZxLargeVault88"),
+                "excerpts leaked stale secret: title={:?} title_match={:?} body_match={:?}",
+                n.title,
+                n.title_match,
+                n.body_match
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0431_refresh_fails_fast_on_busy_writer_lock_without_reading_vault() -> Result<()> {
+        let dir = tempdir()?;
+        let vault = dir.path().join("vault");
+        let db = dir.path().join("vault.tantivy");
+        fs::create_dir_all(&vault)?;
+        for i in 0..80 {
+            fs::write(
+                vault.join(format!("note_{i:03}.md")),
+                format!("# Note {i}\n\nConteudo de teste {i}.\n"),
+            )?;
+        }
+        VaultIndex::refresh(&db, &vault)?;
+        // Mark outdated so refresh wants to rebuild every file, and on Unix make one note
+        // unreadable (`0o000`) so that if `refresh` attempted to read vault files BEFORE
+        // acquiring Tantivy's exclusive writer lock, it would fail with PermissionDenied
+        // instead of LockBusy!
+        let meta_path = db.join(META_FILENAME);
+        let mut meta_val: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
+        meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
+        fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
+
+        let unreadable = vault.join("note_000.md");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+        }
+
+        let idx = Index::open_in_dir(&db)?;
+        let _busy_writer: tantivy::IndexWriter =
+            idx.writer_with_num_threads(1, 20 * 1024 * 1024)?;
+
+        let started = std::time::Instant::now();
+        let res = VaultIndex::refresh(&db, &vault);
+        let elapsed = started.elapsed();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+        }
+
+        assert!(
+            res.is_err(),
+            "refresh must fail when another writer holds Tantivy lock"
+        );
+        let err_msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            err_msg.contains("Lock") || err_msg.contains("lock") || err_msg.contains("busy"),
+            "expected lock error (before reading files), got: {err_msg}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "refresh did not fail fast when writer lock was busy: {elapsed:?}"
         );
         Ok(())
     }

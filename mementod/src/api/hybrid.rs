@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use libmemento::ops_memory::redact_secrets;
-use libmemento::vault_search::{RefreshOptions, VaultIndex};
+use libmemento::vault_search::{RefreshOptions, VaultIndex, SYNC_UPGRADE_NOTE_LIMIT};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,6 @@ use crate::manager::{DocumentRequest, DocumentResponse, QueryResponse, QueryResu
 
 pub const PREFIX: &str = "vault-lexical://";
 const MAX_CONCURRENT_READERS: usize = 16;
-const SYNC_UPGRADE_NOTE_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IndexStamp {
