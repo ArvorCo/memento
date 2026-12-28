@@ -31,8 +31,8 @@ fn texts_progress_to_checkpoint(
         source_key: p.current_repo,
         phase: p.phase,
         status: "running".to_owned(),
-        total_files: p.total_passages,
-        processed_files: p.processed_passages,
+        total_files: p.total_files,
+        processed_files: p.processed_files,
         total_batches: p.total_repos,
         completed_batches: p.processed_repos,
         chunks_written: p.updated_files,
@@ -108,6 +108,8 @@ mod tests {
             current_repo: "aginus".to_owned(),
             total_repos: 89,
             processed_repos: 42,
+            total_files: 5_200,
+            processed_files: 2_400,
             total_passages: 1_767_471,
             processed_passages: 800_000,
             updated_files: 12,
@@ -121,8 +123,8 @@ mod tests {
         assert_eq!(cp.status, "running");
         assert_eq!(cp.total_batches, 89);
         assert_eq!(cp.completed_batches, 42);
-        assert_eq!(cp.total_files, 1_767_471);
-        assert_eq!(cp.processed_files, 800_000);
+        assert_eq!(cp.total_files, 5_200);
+        assert_eq!(cp.processed_files, 2_400);
         assert_eq!(cp.updated_files, 12);
     }
 }

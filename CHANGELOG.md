@@ -5,6 +5,35 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.32] - 2026-12-28
+
+### Fixed
+
+- upgraded legacy `v5 -> v6` `code/texts` conversion (`upgrade_format_if_needed`) to match the
+  per-project, resumable, non-blocking model of redaction migrations:
+  - converts and commits one project at a time into `texts.memento-rebuild` with per-project
+    checkpoints in `texts.memento-rebuild/texts_meta.json`, so killing the daemon mid-upgrade
+    resumes from the remaining projects instead of restarting at `0`
+  - advances `completed_batches` per project during `texts_upgrade`
+  - runs staging conversion under a separate staging lock without holding `TextIndex::writing`, so
+    concurrent `code index` calls pass through immediately on the readable `v5` index and their
+    updated repos are delta-synced right before the atomic `v6` swap
+- fixed `active_operation` file progress reporting in `status --json` for both
+  `texts_redaction_migration` and `texts_upgrade`:
+  - `total_files` and `processed_files` now count actual files (matching `fingerprints.len()`)
+    rather than raw passages
+  - on resume after interruption, `total_files` sums only the remaining pending projects (matching
+    `total_batches`), so progress always reaches `100%` (`processed_files == total_files`)
+- fixed 3 false-positive secret masks on common phrases (`"mudaram a senha do wifi pra visitas"`,
+  `"mudaram a senha do wifi pra evitar abuso"`, `"la clave ahora es escuchar"`, plus sibling
+  PT/ES/EN audience nouns, purpose infinitive clauses, and figurative bare `clave` infinitives)
+- bumped `REDACTION_RULE_VERSION` to `14` and added redaction for 14 additional secret formats:
+  French `"le mot de passe est …"`, Italian `"la password è …"`, Portuguese `"segredo do app: …"`,
+  paired `"senha antiga … nova …"`, `eas secret:create --name PW --value …`, `supabase link -p …`,
+  `turso db tokens …`, `docker secret create pw - <<< …` (and pipe stdin), `rclone config create`
+  / `update` secret key-value arguments, `mc alias set`, and service env vars `TELEGRAM_BOT`,
+  `WEBHOOK_SIGNATURE`, `PAGERDUTY_ROUTING`, and `ELEVEN_LABS`
+
 ## [0.4.31] - 2026-12-27
 
 ### Fixed
