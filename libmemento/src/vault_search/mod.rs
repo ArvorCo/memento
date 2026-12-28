@@ -3533,6 +3533,7 @@ mod tests {
         meta_val["redaction_rule_version"] = serde_json::json!(REDACTION_RULE_VERSION - 1);
         fs::write(&meta_path, serde_json::to_vec(&meta_val)?)?;
 
+        #[cfg(unix)]
         let unreadable = vault.join("note_000.md");
         #[cfg(unix)]
         {
