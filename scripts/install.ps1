@@ -175,10 +175,35 @@ function Install-Release {
     $script:ProgramSource = "release"
 }
 
+function Install-WindowsBinary([string]$Source, [string]$Destination) {
+    $backup = "$Destination.old"
+    if (Test-Path -LiteralPath $backup) {
+        try {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
+        } catch {
+            # Previous binary is still held open; use a unique timestamped rename-aside path.
+            $backup = "$Destination.old." + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        }
+    }
+    if (Test-Path -LiteralPath $Destination) {
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+            return
+        } catch {
+            # Windows forbids overwriting an executing .exe in place, but allows renaming it aside.
+            Move-Item -LiteralPath $Destination -Destination $backup -Force
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force
+            Write-MementoLog "replaced running binary $Destination (previous copy moved to $backup; restart mementod to activate)"
+            return
+        }
+    }
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+}
+
 function Install-Payload([string]$PayloadRoot) {
     New-Directory $BinDir
     foreach ($binary in @("memento.exe", "mementod.exe", "memento-mcp.exe")) {
-        Copy-Item -LiteralPath (Join-Path $PayloadRoot $binary) -Destination (Join-Path $BinDir $binary) -Force
+        Install-WindowsBinary (Join-Path $PayloadRoot $binary) (Join-Path $BinDir $binary)
     }
     Copy-DirectoryContents (Join-Path $PayloadRoot "tools") (Join-Path $LibDir "tools")
     Copy-Item -LiteralPath (Join-Path $PayloadRoot "scripts\install.ps1") -Destination (Join-Path $LibDir "install.ps1") -Force
@@ -198,7 +223,7 @@ function Install-Source {
 function Install-PayloadFromRepository {
     New-Directory $BinDir
     foreach ($binary in @("memento.exe", "mementod.exe", "memento-mcp.exe")) {
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "target\release\$binary") -Destination (Join-Path $BinDir $binary) -Force
+        Install-WindowsBinary (Join-Path $RepoRoot "target\release\$binary") (Join-Path $BinDir $binary)
     }
     Copy-DirectoryContents (Join-Path $RepoRoot "tools") (Join-Path $LibDir "tools")
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\install.ps1") -Destination (Join-Path $LibDir "install.ps1") -Force

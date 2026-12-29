@@ -32,7 +32,9 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use uuid::Uuid;
 
 pub use cache::{ToolCache, ToolCacheEntry, ToolCacheStats};
-pub use redact::{needs_redaction, redact_secrets, REDACTION_RULE_VERSION};
+pub use redact::{
+    needs_redaction, redact_secrets, redact_secrets_preserving_lines, REDACTION_RULE_VERSION,
+};
 
 /// Returns a Tantivy `LogMergePolicy` tuned for long-lived local-first indexes:
 /// merges at 6 segments per level (default 8) and expunges deleted documents once
@@ -122,6 +124,27 @@ pub fn release_os_memory() {
     }
 }
 
+/// Open a single-threaded Tantivy `IndexWriter`, absorbing Tantivy's brief (<5 ms) async
+/// `SegmentUpdater` thread lock-release tail after a previous writer's `wait_merging_threads()`.
+/// If another thread or process genuinely holds the index lock, still fails promptly (~40 ms).
+pub fn open_tantivy_writer_with_retry(
+    index: &Index,
+    num_threads: usize,
+    heap_bytes: usize,
+) -> tantivy::Result<tantivy::IndexWriter> {
+    for attempt in 0..8 {
+        match index.writer_with_num_threads(num_threads, heap_bytes) {
+            Ok(writer) => return Ok(writer),
+            Err(tantivy::TantivyError::LockFailure(kind, msg)) if attempt < 7 => {
+                let _ = (kind, msg);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    index.writer_with_num_threads(num_threads, heap_bytes)
+}
+
 /// Reclaim both `.managed.json`-tracked and untracked orphaned Tantivy segment files
 /// under `dir` while holding an exclusive `IndexWriter` lock so no concurrent writer
 /// can be creating segments in the same directory.
@@ -153,7 +176,7 @@ pub fn gc_tantivy_index_dir(
     }
 
     let Ok(writer): tantivy::Result<tantivy::IndexWriter> =
-        index.writer_with_num_threads(1, 15_000_000)
+        open_tantivy_writer_with_retry(index, 1, 15_000_000)
     else {
         return 0;
     };
@@ -190,7 +213,7 @@ pub fn gc_tantivy_index_dir(
             }
         }
     }
-    drop(writer);
+    let _ = writer.wait_merging_threads();
     removed
 }
 
@@ -496,6 +519,23 @@ pub struct OpsStore {
     cache: ToolCache,
 }
 
+pub(crate) fn backup_corrupt_json_file(path: &Path) -> Result<PathBuf> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store.json");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = parent.join(format!("{file_name}.corrupt-{stamp}"));
+    let mut seq = 1u32;
+    while candidate.exists() {
+        candidate = parent.join(format!("{file_name}.corrupt-{stamp}-{seq}"));
+        seq = seq.saturating_add(1);
+    }
+    fs::copy(path, &candidate)?;
+    Ok(candidate)
+}
+
 impl OpsStore {
     pub fn open_or_create(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
@@ -507,8 +547,18 @@ impl OpsStore {
 
         let records_path = dir.join(RECORDS_FILENAME);
         let records: HashMap<String, OpsRecord> = if records_path.is_file() {
-            let list: Vec<OpsRecord> =
-                serde_json::from_slice(&fs::read(&records_path)?).unwrap_or_default();
+            let raw = fs::read(&records_path)?;
+            let list: Vec<OpsRecord> = match serde_json::from_slice(&raw) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => {
+                    let backup = backup_corrupt_json_file(&records_path)?;
+                    anyhow::bail!(
+                        "Refusing to overwrite unreadable {} (backed up to {}): {parse_err}",
+                        records_path.display(),
+                        backup.display()
+                    );
+                }
+            };
             list.into_iter()
                 .map(|mut record| {
                     // Records are masked when stored, but maybe by older rules.
@@ -616,6 +666,7 @@ impl OpsStore {
                 for rec in guard.records.values_mut() {
                     if rec.kind == OpsKind::Decision
                         && rec.status == OpsStatus::Active
+                        && rec.repo.eq_ignore_ascii_case(&repo)
                         && rec
                             .decision_id
                             .as_deref()
@@ -1459,6 +1510,143 @@ mod tests {
             "fresher decision must have strictly higher score: top={} second={}",
             hits[0].score,
             hits[1].score
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item2_unreadable_ops_records_backs_up_and_errors() -> Result<()> {
+        // Case A: corrupted JSON syntax
+        let dir_a = tempfile::tempdir()?;
+        let rec_path_a = dir_a.path().join(RECORDS_FILENAME);
+        let corrupt_payload = b"{not valid json!!!";
+        fs::write(&rec_path_a, corrupt_payload)?;
+        let res_a = OpsStore::open_or_create(dir_a.path());
+        assert!(
+            res_a.is_err(),
+            "Item 2: corrupt ops_records.json must return Err, not empty store"
+        );
+        assert_eq!(
+            fs::read(&rec_path_a)?,
+            corrupt_payload,
+            "Item 2: original corrupt ops_records.json must not be overwritten"
+        );
+        let backups_a: Vec<_> = fs::read_dir(dir_a.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ops_records.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(
+            backups_a.len(),
+            1,
+            "Item 2: expected .corrupt-<date> backup for unreadable ops_records.json"
+        );
+        assert_eq!(fs::read(backups_a[0].path())?, corrupt_payload);
+
+        // Case B: newer schema version with an unknown `kind` variant
+        let dir_b = tempfile::tempdir()?;
+        let rec_path_b = dir_b.path().join(RECORDS_FILENAME);
+        let future_payload = br#"[{"id":"future-1","kind":"future_kind_v99","title":"t","content":"c","repo":"r","tags":[],"use_count":1,"created_at":1,"updated_at":1,"superseded_by":null,"redacted":false}]"#;
+        fs::write(&rec_path_b, future_payload)?;
+        let res_b = OpsStore::open_or_create(dir_b.path());
+        assert!(
+            res_b.is_err(),
+            "Item 2: unknown future kind in ops_records.json must return Err and preserve data"
+        );
+        let backups_b: Vec<_> = fs::read_dir(dir_b.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ops_records.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(
+            backups_b.len(),
+            1,
+            "Item 2: expected .corrupt-<date> backup for newer-version ops_records.json"
+        );
+        assert_eq!(fs::read(backups_b[0].path())?, future_payload);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item11_decision_superseding_is_scoped_to_same_repo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = OpsStore::open_or_create(dir.path())?;
+
+        let dec_a1 = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Auth v1 in repo A".to_owned(),
+            content: "Repo A uses JWT auth.".to_owned(),
+            repo: Some("repo-a".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: Some("auth-strategy".to_owned()),
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+
+        let dec_b1 = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Auth v1 in repo B".to_owned(),
+            content: "Repo B uses mTLS auth.".to_owned(),
+            repo: Some("repo-b".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: Some("auth-strategy".to_owned()),
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+
+        {
+            let guard = store.inner.lock().unwrap();
+            assert_eq!(
+                guard.records.get(&dec_a1.id).unwrap().status,
+                OpsStatus::Active,
+                "Item 11: decision in repo-b MUST NOT supersede decision with same decision_id in repo-a"
+            );
+            assert_eq!(
+                guard.records.get(&dec_b1.id).unwrap().status,
+                OpsStatus::Active
+            );
+        }
+
+        // Same repo + same decision_id MUST still supersede the older one in repo-a only
+        let dec_a2 = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Auth v2 in repo A".to_owned(),
+            content: "Repo A switched to OAuth2.".to_owned(),
+            repo: Some("REPO-A".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: Some("auth-strategy".to_owned()),
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+
+        let guard = store.inner.lock().unwrap();
+        assert_eq!(
+            guard.records.get(&dec_a1.id).unwrap().status,
+            OpsStatus::Superseded
+        );
+        assert_eq!(
+            guard.records.get(&dec_a2.id).unwrap().status,
+            OpsStatus::Active
+        );
+        assert_eq!(
+            guard.records.get(&dec_b1.id).unwrap().status,
+            OpsStatus::Active,
+            "Item 11: repo-b decision must remain Active when repo-a supersedes its own decision"
         );
         Ok(())
     }

@@ -86,4 +86,67 @@ if grep -F "binaries already exist on PATH; preserving them" "$memento_release_t
   exit 1
 fi
 
+# Audit Item 12: Running the installed helper `memento-agent-install --program release` (where no
+# sibling `install.sh` exists!) MUST complete without aborting after replacing the binaries.
+memento_item12_prefix="$memento_test_temp/item12-prefix"
+memento_item12_payload="$memento_test_temp/item12-payload"
+memento_item12_dist="$memento_test_temp/item12-dist"
+memento_item12_bin="$memento_test_temp/item12-stub-bin"
+mkdir -p "$memento_item12_prefix/bin" "$memento_item12_payload/.agents/skills/memento-runtime" \
+  "$memento_item12_dist" "$memento_item12_bin"
+cp "$memento_test_root/scripts/install.sh" "$memento_item12_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item12_prefix/bin/memento-agent-install"
+cp "$memento_test_root/.agents/skills/memento-runtime/SKILL.md" \
+  "$memento_item12_payload/.agents/skills/memento-runtime/SKILL.md"
+for bin_name in memento mementod memento-mcp; do
+  cp "$memento_test_fake_bin/$bin_name" "$memento_item12_payload/$bin_name"
+  chmod 755 "$memento_item12_payload/$bin_name"
+done
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64 | Darwin:aarch64) memento_item12_target="aarch64-apple-darwin" ;;
+  Darwin:x86_64) memento_item12_target="x86_64-apple-darwin" ;;
+  Linux:arm64 | Linux:aarch64) memento_item12_target="aarch64-unknown-linux-gnu" ;;
+  Linux:x86_64) memento_item12_target="x86_64-unknown-linux-gnu" ;;
+  *) memento_item12_target="x86_64-unknown-linux-gnu" ;;
+esac
+memento_item12_archive="memento-v0.9.9-${memento_item12_target}.tar.gz"
+tar -czf "$memento_item12_dist/$memento_item12_archive" -C "$memento_item12_payload" .
+if command -v sha256sum >/dev/null 2>&1; then
+  memento_item12_sha="$(sha256sum "$memento_item12_dist/$memento_item12_archive" | awk '{print $1}')"
+else
+  memento_item12_sha="$(shasum -a 256 "$memento_item12_dist/$memento_item12_archive" | awk '{print $1}')"
+fi
+printf '%s  %s\n' "$memento_item12_sha" "$memento_item12_archive" >"$memento_item12_dist/SHA256SUMS"
+cat >"$memento_item12_bin/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    --retry) shift 2 ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+file="\$(basename "\$url")"
+cp "$memento_item12_dist/\$file" "\$out"
+EOF
+chmod 755 "$memento_item12_bin/curl"
+
+PATH="$memento_item12_bin:$PATH" \
+  MEMENTO_INSTALL_PREFIX="$memento_item12_prefix" \
+  "$memento_item12_prefix/bin/memento-agent-install" \
+  --program release \
+  --version 0.9.9 \
+  --agent generic \
+  --integration cli \
+  --skip-init
+
+test -x "$memento_item12_prefix/bin/memento"
+test -x "$memento_item12_prefix/bin/mementod"
+test -x "$memento_item12_prefix/bin/memento-mcp"
+test -x "$memento_item12_prefix/bin/memento-agent-install"
+
 printf 'Agent installer tests passed.\n'

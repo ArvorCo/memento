@@ -54,8 +54,18 @@ impl ToolCache {
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(CACHE_FILENAME);
         let disk = if path.is_file() {
-            let mut stored: CacheDiskState =
-                serde_json::from_slice(&fs::read(&path)?).unwrap_or_default();
+            let raw = fs::read(&path)?;
+            let mut stored: CacheDiskState = match serde_json::from_slice(&raw) {
+                Ok(parsed) => parsed,
+                Err(parse_err) => {
+                    let backup = super::backup_corrupt_json_file(&path)?;
+                    anyhow::bail!(
+                        "Refusing to overwrite unreadable {} (backed up to {}): {parse_err}",
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            };
             for entry in stored.entries.values_mut() {
                 entry.summary = redact_secrets(&entry.summary).0;
             }
@@ -198,4 +208,43 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tdd_0433_item2_unreadable_tool_cache_backs_up_and_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache_path = dir.path().join("tool_cache.json");
+        let corrupt_payload = b"{broken tool cache json";
+        fs::write(&cache_path, corrupt_payload)?;
+
+        let res = ToolCache::open(dir.path());
+        assert!(
+            res.is_err(),
+            "Item 2: corrupt tool_cache.json must return Err instead of silently resetting to empty"
+        );
+        assert_eq!(
+            fs::read(&cache_path)?,
+            corrupt_payload,
+            "Item 2: original corrupt tool_cache.json must stay intact"
+        );
+        let backups: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tool_cache.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "Item 2: expected .corrupt-<date> backup for unreadable tool_cache.json"
+        );
+        assert_eq!(fs::read(backups[0].path())?, corrupt_payload);
+        Ok(())
+    }
 }

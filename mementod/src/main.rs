@@ -160,8 +160,47 @@ fn rotate_external_daemon_logs(dir: &Path, max_bytes: u64, max_backups: usize) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownOutcome {
+    Clean,
+    DataDirLost,
+}
+
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run an async daemon body inside a Tokio runtime while holding `daemon_lock` and
+/// `runtime_files` OUTSIDE the runtime until `shutdown_timeout` finishes draining in-flight
+/// blocking writes (Audit Item 14).
+fn run_with_lifecycle_guards<F, Fut>(
+    daemon_lock: std::fs::File,
+    runtime_files: RuntimeFilesGuard,
+    shutdown_timeout: std::time::Duration,
+    body: F,
+) -> Result<()>
+where
+    F: FnOnce(std::sync::Arc<std::fs::File>) -> Fut,
+    Fut: std::future::Future<Output = Result<ShutdownOutcome>>,
+{
+    let lock_arc = std::sync::Arc::new(daemon_lock);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(body(std::sync::Arc::clone(&lock_arc)));
+    // Wait for in-flight blocking writes / merges to complete BEFORE releasing socket, PID, or lock.
+    rt.shutdown_timeout(shutdown_timeout);
+
+    if matches!(result, Ok(ShutdownOutcome::DataDirLost)) {
+        // The files with these names now, if any, belong to another daemon.
+        std::mem::forget(runtime_files);
+    } else {
+        drop(runtime_files);
+    }
+    drop(lock_arc);
+
+    result.map(|_| ())
+}
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let dir = data_dir(cli.data_dir.as_ref());
     let (log_max_bytes, log_max_backups) = log_rotate::rotation_config_from_env();
@@ -194,18 +233,49 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Ensure data directory exists
+    // Ensure data directory exists and acquire the exclusive daemon lock BEFORE creating
+    // the Tokio runtime so the lock, socket, and PID stay held until shutdown_timeout drains
+    // all in-flight writes.
     fs::create_dir_all(&dir)?;
     let daemon_lock = server::lock_data_dir(&dir)?;
 
     let pid_file = pid_path(&dir);
     server::prepare_local_endpoint(&dir)?;
-    let local_listener = server::bind_local(&dir)?;
     #[cfg(unix)]
     let endpoint_file = Some(memento_ipc::unix_socket_path(&dir));
     #[cfg(windows)]
     let endpoint_file = None;
     let runtime_files = RuntimeFilesGuard::new(endpoint_file, pid_file.clone());
+
+    run_with_lifecycle_guards(
+        daemon_lock,
+        runtime_files,
+        RUNTIME_SHUTDOWN_TIMEOUT,
+        |lock| async move {
+            run_daemon(
+                cli,
+                dir,
+                lock,
+                pid_file,
+                explicit_log_file,
+                log_max_bytes,
+                log_max_backups,
+            )
+            .await
+        },
+    )
+}
+
+async fn run_daemon(
+    cli: Cli,
+    dir: PathBuf,
+    daemon_lock: std::sync::Arc<std::fs::File>,
+    pid_file: PathBuf,
+    explicit_log_file: Option<PathBuf>,
+    log_max_bytes: u64,
+    log_max_backups: usize,
+) -> Result<ShutdownOutcome> {
+    let local_listener = server::bind_local(&dir)?;
 
     // Publish the live PID before loading a potentially large memory store so a
     // second CLI invocation waits for this process instead of racing another
@@ -331,29 +401,31 @@ async fn main() -> Result<()> {
     };
 
     // Wait for shutdown signal
-    tokio::select! {
+    let outcome = tokio::select! {
         result = local_handle => {
             if let Err(e) = result {
                 warn!("Local server error: {e}");
             }
+            ShutdownOutcome::Clean
         }
         result = async { match http_handle { Some(h) => h.await, None => std::future::pending().await } } => {
             if let Err(e) = result {
                 warn!("HTTP server error: {e}");
             }
+            ShutdownOutcome::Clean
         }
         _ = shutdown_signal() => {
             info!("Shutdown signal received");
+            ShutdownOutcome::Clean
         }
-        () = server::data_dir_lost(&daemon_lock, &dir, DATA_DIR_CHECK) => {
+        () = server::data_dir_lost(daemon_lock.as_ref(), &dir, DATA_DIR_CHECK) => {
             warn!("Data directory {} is gone; closing", dir.display());
-            // The files with these names now, if any, belong to another daemon.
-            std::mem::forget(runtime_files);
+            ShutdownOutcome::DataDirLost
         }
-    }
+    };
 
     info!("mementod shut down cleanly");
-    Ok(())
+    Ok(outcome)
 }
 
 #[cfg(unix)]
@@ -425,5 +497,72 @@ mod tests {
             temp.path().join("mementod.log.1").is_file(),
             "mementod.log.1 backup must be created on rotation"
         );
+    }
+
+    #[test]
+    fn tdd_0433_item14_shutdown_holds_lock_and_runtime_files_until_inflight_writes_drain() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let lock = server::lock_data_dir(&dir).unwrap();
+        let socket_path = memento_ipc::unix_socket_path(&dir);
+        let pid_file = pid_path(&dir);
+        fs::write(&socket_path, "").unwrap();
+        fs::write(&pid_file, "9999").unwrap();
+        let guard = RuntimeFilesGuard::new(Some(socket_path.clone()), pid_file.clone());
+
+        let observed_locked_during_write =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_files_during_write =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let locked_flag = std::sync::Arc::clone(&observed_locked_during_write);
+        let files_flag = std::sync::Arc::clone(&observed_files_during_write);
+        let done_flag = std::sync::Arc::clone(&write_finished);
+        let dir_check = dir.clone();
+        let sock_check = socket_path.clone();
+        let pid_check = pid_file.clone();
+
+        run_with_lifecycle_guards(
+            lock,
+            guard,
+            std::time::Duration::from_secs(5),
+            |_lock| async move {
+                // Spawn an in-flight blocking write that outlives the async body return
+                tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    // While write is still running during shutdown, lock MUST still be held
+                    // and runtime files MUST still exist!
+                    locked_flag.store(
+                        server::lock_data_dir(&dir_check).is_err(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    files_flag.store(
+                        sock_check.exists() && pid_check.exists(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                Ok(ShutdownOutcome::Clean)
+            },
+        )
+        .unwrap();
+
+        assert!(
+            write_finished.load(std::sync::atomic::Ordering::SeqCst),
+            "Item 14: in-flight blocking write must finish before shutdown exits"
+        );
+        assert!(
+            observed_locked_during_write.load(std::sync::atomic::Ordering::SeqCst),
+            "Item 14: daemon lock must remain held until in-flight writes finish"
+        );
+        assert!(
+            observed_files_during_write.load(std::sync::atomic::Ordering::SeqCst),
+            "Item 14: socket and PID files must remain until in-flight writes finish"
+        );
+        // After run_with_lifecycle_guards returns, runtime files are cleaned up and lock is free!
+        assert!(!socket_path.exists());
+        assert!(!pid_file.exists());
+        assert!(server::lock_data_dir(&dir).is_ok());
     }
 }

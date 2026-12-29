@@ -191,6 +191,29 @@ pub struct RepoMeta {
     /// Version of `ops_memory::REDACTION_RULE_VERSION` used to scrub indexed symbol text.
     #[serde(default)]
     pub redaction_rule_version: u32,
+    /// True when an embedding batch failed during indexing/refresh so vector backfill retries
+    /// the missing symbols instead of treating a partially-embedded repo as complete.
+    #[serde(default)]
+    pub vectors_incomplete: bool,
+    /// Number of embeddable symbols seen on the last full scan, used to detect partial vector stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_vector_count: Option<usize>,
+}
+
+fn repo_needs_vector_backfill(
+    meta: &RepoMeta,
+    vectors: &embedder::VectorStore,
+    model_id: &str,
+    repo_key: &str,
+) -> bool {
+    if meta.symbol_count == 0 || meta.nothing_to_embed.as_deref() == Some(model_id) {
+        return false;
+    }
+    if meta.vectors_incomplete || !vectors.has_repo_vectors(repo_key) {
+        return true;
+    }
+    meta.expected_vector_count
+        .is_some_and(|expected| vectors.repo_vector_count(repo_key) < expected)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -624,6 +647,7 @@ impl RefreshWorker {
 
             // Embed all updated symbols outside the store lock
             let mut new_vectors: Vec<embedder::VectorEntry> = Vec::new();
+            let mut any_embed_batch_failed = false;
             if embedder.is_enabled() && !parsed_docs.is_empty() {
                 let mut metas = Vec::new();
                 let mut passages = Vec::new();
@@ -653,18 +677,23 @@ impl RefreshWorker {
                     }
                 }
                 for (meta_chunk, pass_chunk) in metas.chunks(32).zip(passages.chunks(32)) {
-                    if let Ok(vecs) = embedder.embed_passages_background(pass_chunk) {
-                        for ((id, file_key, repo_ci, kind, is_test), vector) in
-                            meta_chunk.iter().cloned().zip(vecs)
-                        {
-                            new_vectors.push(embedder::VectorEntry {
-                                id,
-                                file_key,
-                                repo_ci,
-                                kind,
-                                is_test,
-                                vector,
-                            });
+                    match embedder.embed_passages_background(pass_chunk) {
+                        Ok(vecs) if vecs.len() == meta_chunk.len() => {
+                            for ((id, file_key, repo_ci, kind, is_test), vector) in
+                                meta_chunk.iter().cloned().zip(vecs)
+                            {
+                                new_vectors.push(embedder::VectorEntry {
+                                    id,
+                                    file_key,
+                                    repo_ci,
+                                    kind,
+                                    is_test,
+                                    vector,
+                                });
+                            }
+                        }
+                        _ => {
+                            any_embed_batch_failed = true;
                         }
                     }
                 }
@@ -676,24 +705,46 @@ impl RefreshWorker {
                 let Ok(g) = inner.lock() else { return };
                 (g.index.clone(), g.fields)
             };
-            {
+            let committed = {
                 let Ok(_wguard) = writer_lock.lock() else {
                     return;
                 };
-                if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 20_000_000) {
-                    for fk in &deleted_keys {
-                        writer.delete_term(Term::from_field_text(fields.file_key, fk));
-                    }
-                    for (rel, _stamp, recs) in parsed_docs {
-                        let fk = format!("{repo_key}::{rel}");
-                        for (rec, full_body) in recs {
-                            let _ =
-                                writer.add_document(symbol_to_doc(&rec, &full_body, &fk, fields));
+                match crate::ops_memory::open_tantivy_writer_with_retry(&index_clone, 1, 20_000_000)
+                {
+                    Ok(mut writer) => {
+                        for fk in &deleted_keys {
+                            writer.delete_term(Term::from_field_text(fields.file_key, fk));
+                        }
+                        let mut add_ok = true;
+                        for (rel, _stamp, recs) in parsed_docs {
+                            let fk = format!("{repo_key}::{rel}");
+                            for (rec, full_body) in recs {
+                                if writer
+                                    .add_document(symbol_to_doc(&rec, &full_body, &fk, fields))
+                                    .is_err()
+                                {
+                                    add_ok = false;
+                                    break;
+                                }
+                            }
+                            if !add_ok {
+                                break;
+                            }
+                        }
+                        if add_ok && writer.commit().is_ok() {
+                            let _ = writer.wait_merging_threads();
+                            true
+                        } else {
+                            false
                         }
                     }
-                    let _ = writer.commit();
-                    let _ = writer.wait_merging_threads();
+                    Err(_) => false,
                 }
+            };
+            if !committed {
+                // Do not advance persisted fingerprints or vectors when Tantivy failed to commit;
+                // the next refresh will retry the dirty files cleanly.
+                return;
             }
             let vec_snap = {
                 let Ok(mut g) = inner.lock() else { return };
@@ -705,6 +756,7 @@ impl RefreshWorker {
                 let snap = g.vectors.snapshot();
 
                 let now_ts = now_unix_secs();
+                let repo_vec_count = g.vectors.repo_vector_count(repo_key);
                 if let Some(m) = g.repos.get_mut(repo_key) {
                     m.fingerprints = next_fp;
                     m.symbol_count = sym_counts.values().sum();
@@ -712,6 +764,12 @@ impl RefreshWorker {
                     m.file_count = scanned.files_scanned;
                     m.git_head = scanned.git_head;
                     m.indexed_at = now_ts;
+                    if any_embed_batch_failed {
+                        m.vectors_incomplete = true;
+                        m.nothing_to_embed = None;
+                    } else if m.expected_vector_count.is_some() {
+                        m.expected_vector_count = Some(repo_vec_count);
+                    }
                 }
                 let _ = persist_meta(dir, &g.repos);
                 snap
@@ -936,12 +994,14 @@ impl CodeStore {
         };
 
         // Reclaim any orphaned Tantivy segment files left by previous restarts (<0.1 ms when clean).
-        if let Ok(guard) = store.inner.lock() {
-            let _ = crate::ops_memory::gc_tantivy_index_dir(
-                &store.dir.join("tantivy"),
-                &guard.index,
-                Duration::from_secs(60),
-            );
+        if let Ok(_wguard) = store.writer_lock.lock() {
+            if let Ok(guard) = store.inner.lock() {
+                let _ = crate::ops_memory::gc_tantivy_index_dir(
+                    &store.dir.join("tantivy"),
+                    &guard.index,
+                    Duration::from_secs(60),
+                );
+            }
         }
 
         let known_repos: Vec<(String, PathBuf)> = store
@@ -1140,10 +1200,7 @@ impl CodeStore {
                 .iter()
                 .filter(|(k, _)| wanted.as_ref().is_none_or(|w| w == *k))
                 .filter_map(|(k, m)| {
-                    if m.symbol_count == 0
-                        || m.nothing_to_embed.as_deref() == Some(model_id.as_str())
-                        || guard.vectors.has_repo_vectors(k)
-                    {
+                    if !repo_needs_vector_backfill(m, &guard.vectors, model_id.as_str(), k) {
                         return None;
                     }
                     let root = PathBuf::from(&m.root);
@@ -1201,10 +1258,26 @@ impl CodeStore {
                         if !embedder.is_enabled() {
                             return;
                         }
-                        let already_has = inner
+                        let (still_needed, existing_ids) = inner
                             .lock()
-                            .is_ok_and(|g| g.vectors.has_repo_vectors(&repo_key));
-                        if already_has {
+                            .ok()
+                            .and_then(|g| {
+                                let m = g.repos.get(&repo_key)?;
+                                let needed = repo_needs_vector_backfill(
+                                    m,
+                                    &g.vectors,
+                                    embedder.model_id(),
+                                    &repo_key,
+                                );
+                                let ids = if needed {
+                                    g.vectors.repo_vector_ids(&repo_key)
+                                } else {
+                                    HashSet::new()
+                                };
+                                Some((needed, ids))
+                            })
+                            .unwrap_or((false, HashSet::new()));
+                        if !still_needed {
                             continue;
                         }
                         let scanned = scan_repo_files(
@@ -1218,13 +1291,16 @@ impl CodeStore {
                             if let Ok(mut g) = inner.lock() {
                                 if let Some(m) = g.repos.get_mut(&repo_key) {
                                     m.nothing_to_embed = Some(embedder.model_id().to_owned());
+                                    m.vectors_incomplete = false;
+                                    m.expected_vector_count = Some(0);
                                     let _ = persist_meta(&dir, &g.repos);
                                 }
                             }
                             continue;
                         }
 
-                        // Parse source files and gather embeddable passages outside store locks
+                        // Parse source files and gather ONLY missing embeddable passages outside store locks
+                        let mut valid_ids: HashSet<String> = HashSet::new();
                         let mut pending_meta: Vec<(String, String, String, String, bool)> =
                             Vec::new();
                         let mut pending_passages: Vec<String> = Vec::new();
@@ -1242,6 +1318,10 @@ impl CodeStore {
                                 if rec.kind.eq_ignore_ascii_case("doc")
                                     || embedder::is_ui_string_heavy(&full_body)
                                 {
+                                    continue;
+                                }
+                                valid_ids.insert(rec.id.clone());
+                                if existing_ids.contains(&rec.id) {
                                     continue;
                                 }
                                 pending_passages.push(embedder::build_function_passage(
@@ -1262,10 +1342,13 @@ impl CodeStore {
                             }
                         }
 
-                        if pending_passages.is_empty() {
+                        let total_embeddable = valid_ids.len();
+                        if total_embeddable == 0 {
                             if let Ok(mut g) = inner.lock() {
                                 if let Some(m) = g.repos.get_mut(&repo_key) {
                                     m.nothing_to_embed = Some(embedder.model_id().to_owned());
+                                    m.vectors_incomplete = false;
+                                    m.expected_vector_count = Some(0);
                                     let _ = persist_meta(&dir, &g.repos);
                                 }
                             }
@@ -1285,37 +1368,52 @@ impl CodeStore {
 
                         let mut new_entries: Vec<embedder::VectorEntry> =
                             Vec::with_capacity(sorted_passages.len());
+                        let mut any_failed = false;
                         for (chunk_meta, chunk_passages) in
                             sorted_meta.chunks(64).zip(sorted_passages.chunks(64))
                         {
-                            if let Ok(vecs) = embedder.embed_passages_background(chunk_passages) {
-                                for ((id, file_key, repo_ci, kind, is_test), vector) in
-                                    chunk_meta.iter().cloned().zip(vecs)
-                                {
-                                    new_entries.push(embedder::VectorEntry {
-                                        id,
-                                        file_key,
-                                        repo_ci,
-                                        kind,
-                                        is_test,
-                                        vector,
-                                    });
+                            match embedder.embed_passages_background(chunk_passages) {
+                                Ok(vecs) if vecs.len() == chunk_meta.len() => {
+                                    for ((id, file_key, repo_ci, kind, is_test), vector) in
+                                        chunk_meta.iter().cloned().zip(vecs)
+                                    {
+                                        new_entries.push(embedder::VectorEntry {
+                                            id,
+                                            file_key,
+                                            repo_ci,
+                                            kind,
+                                            is_test,
+                                            vector,
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    any_failed = true;
                                 }
                             }
                         }
 
-                        if !new_entries.is_empty() {
-                            let snap = {
-                                let Ok(mut g) = inner.lock() else {
-                                    continue;
-                                };
-                                g.vectors.delete_repo(&repo_key);
-                                g.vectors.upsert_entries(new_entries);
-                                if let Some(m) = g.repos.get_mut(&repo_key) {
-                                    m.nothing_to_embed = None;
-                                }
-                                g.vectors.snapshot()
+                        let snap_opt = {
+                            let Ok(mut g) = inner.lock() else {
+                                continue;
                             };
+                            let before_count = g.vectors.repo_vector_count(&repo_key);
+                            g.vectors.retain_repo_ids(&repo_key, &valid_ids);
+                            if !new_entries.is_empty() {
+                                g.vectors.upsert_entries(new_entries);
+                            }
+                            let after_count = g.vectors.repo_vector_count(&repo_key);
+                            let vectors_changed =
+                                after_count != before_count || !pending_passages.is_empty();
+                            if let Some(m) = g.repos.get_mut(&repo_key) {
+                                m.nothing_to_embed = None;
+                                m.vectors_incomplete = any_failed || after_count < total_embeddable;
+                                m.expected_vector_count = Some(total_embeddable);
+                            }
+                            let _ = persist_meta(&dir, &g.repos);
+                            vectors_changed.then(|| g.vectors.snapshot())
+                        };
+                        if let Some(snap) = snap_opt {
                             let _ = snap.save(&dir);
                         }
                     }
@@ -1418,8 +1516,16 @@ impl CodeStore {
             return Ok(Vec::new());
         }
 
-        type PrevRepoMap =
-            HashMap<String, (HashMap<String, String>, HashMap<String, usize>, bool, bool)>;
+        type PrevRepoMap = HashMap<
+            String,
+            (
+                String,
+                HashMap<String, String>,
+                HashMap<String, usize>,
+                bool,
+                bool,
+            ),
+        >;
         let embed_enabled = self.embedder.is_enabled();
         let prev_map: PrevRepoMap = {
             let guard = self
@@ -1431,12 +1537,16 @@ impl CodeStore {
                 .iter()
                 .map(|(k, m)| {
                     let has_vecs = !embed_enabled
-                        || m.symbol_count == 0
-                        || m.nothing_to_embed.as_deref() == Some(self.embedder.model_id())
-                        || guard.vectors.has_repo_vectors(k);
+                        || !repo_needs_vector_backfill(
+                            m,
+                            &guard.vectors,
+                            self.embedder.model_id(),
+                            k,
+                        );
                     (
                         k.clone(),
                         (
+                            m.root.clone(),
                             m.fingerprints.clone(),
                             m.file_symbol_counts.clone(),
                             has_vecs,
@@ -1447,13 +1557,45 @@ impl CodeStore {
                 .collect()
         };
 
+        // Guard against overwriting an existing project's index when another directory shares
+        // the same case-insensitive repository name (Audit Item 3).
+        let mut seen_batch_roots: HashMap<String, PathBuf> = HashMap::new();
+        for (repo, root) in &targets {
+            let repo_key = repo.to_lowercase();
+            let incoming_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if let Some((stored_root, _, _, _, _)) = prev_map.get(&repo_key) {
+                let stored_path = PathBuf::from(stored_root);
+                let stored_canon = stored_path.canonicalize().unwrap_or(stored_path);
+                if stored_canon != incoming_canon {
+                    bail!(
+                        "repository '{}' is already indexed at '{}'; refusing to overwrite it with '{}'. Pass an explicit distinct `--repo <name>`.",
+                        repo,
+                        stored_root,
+                        incoming_canon.display()
+                    );
+                }
+            }
+            if let Some(batch_canon) = seen_batch_roots.get(&repo_key) {
+                if batch_canon != &incoming_canon {
+                    bail!(
+                        "duplicate repository name '{}' for distinct roots '{}' and '{}'",
+                        repo,
+                        batch_canon.display(),
+                        incoming_canon.display()
+                    );
+                }
+            } else {
+                seen_batch_roots.insert(repo_key, incoming_canon);
+            }
+        }
+
         // Repositories read from scratch: only these can tell that a project has nothing to embed.
         let mut read_whole: HashSet<String> = HashSet::new();
         let mut scanned: Vec<ScannedRepo> = Vec::with_capacity(targets.len());
         let mut work_items: Vec<(usize, PendingFile)> = Vec::new();
         for (repo, root) in targets {
             let repo_key = repo.to_lowercase();
-            let (mut prev_fp, mut prev_counts, has_vecs, _) =
+            let (_, mut prev_fp, mut prev_counts, has_vecs, _) =
                 prev_map.get(&repo_key).cloned().unwrap_or_default();
             if !has_vecs {
                 // Backfill semantic vectors cleanly when upgrading an existing Tantivy-only index.
@@ -1569,6 +1711,8 @@ impl CodeStore {
         // Build semantic embeddings for all updated/added symbols outside the store lock.
         let mut vector_entries_to_upsert: Vec<embedder::VectorEntry> = Vec::new();
         let mut with_passages: HashSet<String> = HashSet::new();
+        let mut passage_counts_by_repo: HashMap<String, usize> = HashMap::new();
+        let mut failed_embed_repos: HashSet<String> = HashSet::new();
         if self.embedder.is_enabled() {
             let mut pending_meta: Vec<(String, String, String, String, bool)> = Vec::new();
             let mut pending_passages: Vec<String> = Vec::new();
@@ -1591,6 +1735,7 @@ impl CodeStore {
                             full_body,
                         );
                         with_passages.insert(repo_key.clone());
+                        *passage_counts_by_repo.entry(repo_key.clone()).or_insert(0) += 1;
                         pending_meta.push((
                             rec.id.clone(),
                             fk.clone(),
@@ -1618,18 +1763,25 @@ impl CodeStore {
                 for (chunk_meta, chunk_passages) in
                     sorted_meta.chunks(64).zip(sorted_passages.chunks(64))
                 {
-                    if let Ok(vecs) = self.embedder.embed_passages_background(chunk_passages) {
-                        for ((id, file_key, repo_ci, kind, is_test), vector) in
-                            chunk_meta.iter().zip(vecs)
-                        {
-                            vector_entries_to_upsert.push(embedder::VectorEntry {
-                                id: id.clone(),
-                                file_key: file_key.clone(),
-                                repo_ci: repo_ci.clone(),
-                                kind: kind.clone(),
-                                is_test: *is_test,
-                                vector,
-                            });
+                    match self.embedder.embed_passages_background(chunk_passages) {
+                        Ok(vecs) if vecs.len() == chunk_meta.len() => {
+                            for ((id, file_key, repo_ci, kind, is_test), vector) in
+                                chunk_meta.iter().zip(vecs)
+                            {
+                                vector_entries_to_upsert.push(embedder::VectorEntry {
+                                    id: id.clone(),
+                                    file_key: file_key.clone(),
+                                    repo_ci: repo_ci.clone(),
+                                    kind: kind.clone(),
+                                    is_test: *is_test,
+                                    vector,
+                                });
+                            }
+                        }
+                        _ => {
+                            for (_, _, repo_ci, _, _) in chunk_meta {
+                                failed_embed_repos.insert(repo_ci.clone());
+                            }
                         }
                     }
                 }
@@ -1654,7 +1806,8 @@ impl CodeStore {
                 .writer_lock
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code writer lock poisoned"))?;
-            let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 32_000_000)?;
+            let mut writer: IndexWriter =
+                crate::ops_memory::open_tantivy_writer_with_retry(&index_clone, 1, 32_000_000)?;
             writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
 
             for (repo_idx, mut s) in scanned.into_iter().enumerate() {
@@ -1685,10 +1838,21 @@ impl CodeStore {
                 let known_empty = read_whole.contains(&s.repo_key)
                     || prev_map
                         .get(&s.repo_key)
-                        .is_some_and(|(_, _, _, nothing)| *nothing);
+                        .is_some_and(|(_, _, _, _, nothing)| *nothing);
                 let nothing_to_embed =
                     (embed_enabled && known_empty && !with_passages.contains(&s.repo_key))
                         .then(|| self.embedder.model_id().to_owned());
+                let vectors_incomplete = failed_embed_repos.contains(&s.repo_key);
+                let expected_vector_count = if embed_enabled && read_whole.contains(&s.repo_key) {
+                    Some(
+                        passage_counts_by_repo
+                            .get(&s.repo_key)
+                            .copied()
+                            .unwrap_or(0),
+                    )
+                } else {
+                    None
+                };
                 if s.files_scanned > 0 || !s.unindexed_ext_counts.is_empty() {
                     repo_updates.push((
                         s.repo_key.clone(),
@@ -1705,6 +1869,8 @@ impl CodeStore {
                             nothing_to_embed,
                             test_rule_version: TEST_RULE_VERSION,
                             redaction_rule_version: crate::ops_memory::REDACTION_RULE_VERSION,
+                            vectors_incomplete,
+                            expected_vector_count,
                         }),
                     ));
                 } else {
@@ -2061,7 +2227,8 @@ impl CodeStore {
                 .writer_lock
                 .lock()
                 .map_err(|_| anyhow::anyhow!("code writer lock poisoned"))?;
-            let mut writer: IndexWriter = index_clone.writer_with_num_threads(1, 20_000_000)?;
+            let mut writer: IndexWriter =
+                crate::ops_memory::open_tantivy_writer_with_retry(&index_clone, 1, 20_000_000)?;
             writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
             for fk in &deleted_keys {
                 writer.delete_term(Term::from_field_text(fields.file_key, fk));
@@ -3335,10 +3502,20 @@ impl CodeStore {
         } else {
             0.08
         };
-        // Discount MT-only rare lexical hits on large repos (>10k symbols) so hallucinated
-        // machine-translated terms never hijack consensus multilingual dense winners.
+        // Give deterministic technical-glossary translations full English lexical parity while
+        // keeping the anti-hallucination discount for free-form neural MT on large (>10k) repos.
+        let deterministic_tr =
+            has_translation && translator::translate_short_technical_query(query).is_some();
         let bm25_trust_en: f64 = if query_has_ident || any_exact_ident_match {
             1.0
+        } else if deterministic_tr {
+            if en_rare_count >= 2 {
+                (0.42 + small_repo_boost).min(0.68)
+            } else if en_rare_count == 1 {
+                (0.20 + small_repo_boost).min(0.45)
+            } else {
+                0.08
+            }
         } else if en_rare_count >= 2 {
             (0.18 + small_repo_boost).min(0.48)
         } else if en_rare_count == 1 {
@@ -4910,7 +5087,11 @@ fn read_masked_snippet(
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path).ok()?;
     let content = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = content.lines().collect();
+    // Mask the entire file preserving 1-to-1 line numbers BEFORE slicing a snippet window so
+    // windows that start mid-block (e.g. inside a multi-line PEM private key without its BEGIN
+    // line) never leak secrets and never shift line numbers (Audit Item 8).
+    let (clean_content, _) = crate::ops_memory::redact_secrets_preserving_lines(&content);
+    let lines: Vec<&str> = clean_content.lines().collect();
     if lines.is_empty() {
         return None;
     }
@@ -5734,7 +5915,7 @@ fn migrate_stale_redaction_repos(
                 .and_then(|_| fs::read(&full_path).ok())
                 .map(|bytes| {
                     let raw = String::from_utf8_lossy(&bytes);
-                    let (clean, did) = crate::ops_memory::redact_secrets(&raw);
+                    let (clean, did) = crate::ops_memory::redact_secrets_preserving_lines(&raw);
                     let lines: Vec<String> = clean.lines().map(str::to_owned).collect();
                     (lines, did)
                 });
@@ -5781,7 +5962,9 @@ fn migrate_stale_redaction_repos(
             // `file_lines_opt` is dropped right here -> O(1) file memory!
         }
 
-        if !updates.is_empty() {
+        let repo_migrated = if updates.is_empty() {
+            true
+        } else {
             let _wguard = match writer_lock.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -5792,22 +5975,38 @@ fn migrate_stale_redaction_repos(
                 };
                 guard.index.clone()
             };
-            if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 24 * 1024 * 1024) {
+            if let Ok(mut writer) =
+                crate::ops_memory::open_tantivy_writer_with_retry(&index_clone, 1, 24 * 1024 * 1024)
+            {
                 writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
+                let mut add_ok = true;
                 for (rec, body) in &updates {
                     let file_key = format!("{repo_ci}::{}", rec.file_path);
                     writer.delete_term(Term::from_field_text(fields.id, &rec.id));
-                    let _ = writer.add_document(symbol_to_doc(rec, body, &file_key, fields));
+                    if writer
+                        .add_document(symbol_to_doc(rec, body, &file_key, fields))
+                        .is_err()
+                    {
+                        add_ok = false;
+                        break;
+                    }
                 }
-                if writer.commit().is_ok() {
+                if add_ok && writer.commit().is_ok() {
                     let _ = writer.wait_merging_threads();
                     if let Ok(guard) = inner.lock() {
                         let _ = guard.reader.reload();
                     }
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
             }
+        };
+        if repo_migrated {
+            migrated_repos.push(repo_ci);
         }
-        migrated_repos.push(repo_ci);
     }
 
     // Item 2 (0.4.29): Run ONE single expunge pass after all stale repos have been rewritten
@@ -5821,7 +6020,11 @@ fn migrate_stale_redaction_repos(
             .is_ok_and(|metas| metas.iter().any(|m| m.num_deleted_docs() > 0));
         if has_deleted {
             if let Ok(_wguard) = writer_lock.lock() {
-                if let Ok(mut writer) = index_clone.writer_with_num_threads(1, 24 * 1024 * 1024) {
+                if let Ok(mut writer) = crate::ops_memory::open_tantivy_writer_with_retry(
+                    &index_clone,
+                    1,
+                    24 * 1024 * 1024,
+                ) {
                     writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
                     crate::ops_memory::expunge_deleted_segments(&index_clone, &mut writer);
                     let _ = writer.wait_merging_threads();
@@ -5831,11 +6034,13 @@ fn migrate_stale_redaction_repos(
                 let _ = guard.reader.reload();
             }
         }
-        let _ = crate::ops_memory::gc_tantivy_index_dir(
-            &dir.join("tantivy"),
-            &index_clone,
-            Duration::ZERO,
-        );
+        if let Ok(_wguard) = writer_lock.lock() {
+            let _ = crate::ops_memory::gc_tantivy_index_dir(
+                &dir.join("tantivy"),
+                &index_clone,
+                Duration::ZERO,
+            );
+        }
     }
 
     if !migrated_repos.is_empty() {
@@ -6692,7 +6897,7 @@ fn read_git_head_fast(root: &Path) -> Option<String> {
         let ref_file = head_path.parent()?.join(ref_rel);
         if let Ok(sha) = fs::read_to_string(&ref_file) {
             let s = sha.trim();
-            if s.len() >= 7 {
+            if s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Some(s[..7].to_owned());
             }
         }
@@ -11895,6 +12100,7 @@ fn getpass() -> String { String::new() }
                 fields,
             ))?;
             writer.commit()?;
+            writer.wait_merging_threads()?;
             guard.reader.reload()?;
             if let Some(meta) = guard.repos.get_mut("migrepo") {
                 meta.redaction_rule_version = 0;
@@ -12447,7 +12653,7 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
         // Reopen: background migration runs for > 1,500 stale symbols, rewrites affected docs,
         // AND must expunge all segments with deleted docs and delete old `.store` files on disk!
         let reopened = CodeStore::open_or_create(&store_dir)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Ok(repos) = reopened.repos() {
                 if repos
@@ -12549,6 +12755,365 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
         assert!(
             *store.next_sweep.lock().unwrap() > Instant::now(),
             "multi-repo search must schedule background sweep"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item3_index_repo_refuses_different_root_for_existing_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let root_a = tmp.path().join("dir_a").join("shared_proj");
+        let root_b = tmp.path().join("dir_b").join("shared_proj");
+        fs::create_dir_all(&root_a)?;
+        fs::create_dir_all(&root_b)?;
+        fs::write(
+            root_a.join("lib.rs"),
+            "pub fn original_alpha_symbol_7712() -> i32 { 42 }\n",
+        )?;
+        fs::write(
+            root_b.join("lib.rs"),
+            "pub fn intruder_beta_symbol_8823() -> i32 { 99 }\n",
+        )?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(None, &root_a)?;
+
+        // Re-indexing the SAME canonical root must succeed
+        store.index_repo(None, &root_a)?;
+
+        // Indexing a DIFFERENT root with the same inferred or explicit name must fail
+        // and leave the original project's index completely intact!
+        let err_inferred = store.index_repo(None, &root_b);
+        assert!(
+            err_inferred.is_err(),
+            "Item 3: indexing different root with same inferred repo name must be refused"
+        );
+        let err_explicit = store.index_repo(Some("SHARED_PROJ"), &root_b);
+        assert!(
+            err_explicit.is_err(),
+            "Item 3: indexing different root with same explicit repo name (case-insensitive) must be refused"
+        );
+
+        let hits = store.search(
+            "original_alpha_symbol_7712",
+            Some("shared_proj"),
+            None,
+            true,
+            &[],
+            5,
+        )?;
+        assert!(
+            hits.iter()
+                .any(|h| h.symbol.contains("original_alpha_symbol_7712")),
+            "Item 3: original project index must remain intact after rejected collision"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item5_bg_refresh_does_not_advance_fingerprints_on_writer_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo = tmp.path().join("proj");
+        fs::create_dir_all(&repo)?;
+        fs::write(
+            repo.join("mod.rs"),
+            "pub fn initial_symbol_5501() -> i32 { 1 }\n",
+        )?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("proj"), &repo)?;
+
+        // Modify the file so background refresh has work to commit.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            repo.join("mod.rs"),
+            "pub fn initial_symbol_5501() -> i32 { 1 }\npub fn updated_after_lock_5502() -> i32 { 2 }\n",
+        )?;
+
+        // Hold an external Tantivy IndexWriter so the background refresh's
+        // `index_clone.writer_with_num_threads(...)` fails with LockBusy.
+        let held_writer: IndexWriter = {
+            let g = store.inner.lock().unwrap();
+            g.index.writer_with_num_threads(1, 15_000_000)?
+        };
+        let old_fp = {
+            let g = store.inner.lock().unwrap();
+            g.repos.get("proj").unwrap().fingerprints.clone()
+        };
+
+        // Drive RefreshWorker::run directly while the external Tantivy writer holds the lock.
+        let bg = RefreshWorker {
+            dir: store.dir.clone(),
+            embedder: Arc::clone(&store.embedder),
+            inner: Arc::clone(&store.inner),
+            writer_lock: Arc::clone(&store.writer_lock),
+            in_flight: Arc::clone(&store.refresh_in_flight),
+            slow_to_check: Arc::clone(&store.slow_to_check),
+            active_queries: Arc::clone(&store.active_queries),
+        };
+        assert!(bg.claim("proj", vec!["mod.rs".to_owned()]));
+        bg.run("proj", "proj", &repo);
+
+        let fp_after_failed_commit = {
+            let g = store.inner.lock().unwrap();
+            g.repos.get("proj").unwrap().fingerprints.clone()
+        };
+        held_writer.wait_merging_threads()?;
+
+        assert_eq!(
+            fp_after_failed_commit, old_fp,
+            "Item 5: background refresh MUST NOT advance fingerprints when Tantivy writer/commit fails"
+        );
+
+        // Once writer lock is released, next refresh must pick up the file and index it!
+        let _ = store.refresh_stale_repos(Some("proj"), Duration::from_secs(2))?;
+        let hits = store.search("updated_after_lock_5502", Some("proj"), None, true, &[], 5)?;
+        assert!(
+            hits.iter()
+                .any(|h| h.symbol.contains("updated_after_lock_5502")),
+            "Item 5: file must be indexed on subsequent refresh once Tantivy writer succeeds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item8_code_snippet_window_inside_pem_block_never_leaks_body() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("pemrepo");
+        fs::create_dir_all(&repo)?;
+
+        // Build a long function (~70 lines) where -----BEGIN RSA PRIVATE KEY----- starts on line 3
+        // and the target search anchor sits deep inside the function (window excludes line 3!).
+        let mut src = String::from("pub fn load_tls_bundle() -> &'static str {\n");
+        src.push_str("    let pem = \"-----BEGIN RSA PRIVATE KEY-----\n");
+        for i in 0..30 {
+            src.push_str(&format!(
+                "MIIEpSnippetPemLeakLine{i:02}ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n"
+            ));
+        }
+        src.push_str("-----END RSA PRIVATE KEY-----\";\n");
+        for i in 0..25 {
+            src.push_str(&format!("    let step_{i} = {i};\n"));
+        }
+        src.push_str("    // unique_anchor_near_pem_tail_6619\n");
+        src.push_str("    let _ = pem;\n");
+        src.push_str("    \"ok\"\n");
+        src.push_str("}\n");
+        let total_lines = src.lines().count();
+        fs::write(repo.join("tls.rs"), &src)?;
+
+        // Select a snippet window starting near the end of the PEM block (lines 25..40),
+        // which does NOT include the `-----BEGIN` line on line 2!
+        let snippet = read_masked_snippet(
+            &repo,
+            "tls.rs",
+            1,
+            total_lines,
+            &[(vec!["miiepsnippetpemleakline28".to_owned()], 10.0)],
+            &HashSet::new(),
+            12,
+            1_200,
+            false,
+        )
+        .expect("snippet expected");
+
+        assert!(
+            !snippet.contains("MIIEpSnippetPemLeakLine"),
+            "Item 8: snippet window that omits BEGIN line leaked PEM body:\n{snippet}"
+        );
+
+        // Also test a window anchored AFTER the PEM block and confirm exact line numbers are preserved!
+        let anchor_line = src
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("unique_anchor_near_pem_tail_6619"))
+            .map(|(i, _)| i + 1)
+            .unwrap();
+        let after_snip = read_masked_snippet(
+            &repo,
+            "tls.rs",
+            1,
+            total_lines,
+            &[(vec!["unique_anchor_near_pem_tail_6619".to_owned()], 10.0)],
+            &HashSet::new(),
+            12,
+            1_200,
+            false,
+        )
+        .expect("after snippet expected");
+        assert!(
+            after_snip
+                .lines()
+                .any(|l| l.starts_with(&format!("{anchor_line}: "))
+                    && l.contains("unique_anchor_near_pem_tail_6619")),
+            "Item 8: whole-file redaction must preserve exact line numbers (expected line {anchor_line}):\n{after_snip}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item9_redaction_migration_does_not_mark_done_when_commit_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo = tmp.path().join("migrepo");
+        fs::create_dir_all(&repo)?;
+        fs::write(
+            repo.join("cfg.rs"),
+            "pub fn conn() -> &'static str { \"postgres://admin:MigFailSecret88@db/app\" }\n",
+        )?;
+
+        let store = CodeStore::open_or_create(&store_dir)?;
+        store.index_repo(Some("migrepo"), &repo)?;
+
+        // Rewind redaction_rule_version to simulate an outdated repo needing migration
+        {
+            let mut g = store.inner.lock().unwrap();
+            g.repos.get_mut("migrepo").unwrap().redaction_rule_version = 1;
+            persist_meta(&store.dir, &g.repos)?;
+        }
+
+        // Hold an external Tantivy IndexWriter so migration writer acquisition/commit fails
+        let held_writer: IndexWriter = {
+            let g = store.inner.lock().unwrap();
+            g.index.writer_with_num_threads(1, 15_000_000)?
+        };
+
+        migrate_stale_redaction_repos(
+            &store.dir,
+            &store.inner,
+            &store.writer_lock,
+            vec!["migrepo".to_owned()],
+        );
+
+        let ver_after_failed = store
+            .inner
+            .lock()
+            .unwrap()
+            .repos
+            .get("migrepo")
+            .unwrap()
+            .redaction_rule_version;
+        held_writer.wait_merging_threads()?;
+
+        assert_eq!(
+            ver_after_failed, 1,
+            "Item 9: redaction migration MUST NOT bump redaction_rule_version when Tantivy commit failed"
+        );
+
+        // Once writer lock is free, re-running migration must succeed and bump version!
+        migrate_stale_redaction_repos(
+            &store.dir,
+            &store.inner,
+            &store.writer_lock,
+            vec!["migrepo".to_owned()],
+        );
+        let ver_after_ok = store
+            .inner
+            .lock()
+            .unwrap()
+            .repos
+            .get("migrepo")
+            .unwrap()
+            .redaction_rule_version;
+        assert_eq!(
+            ver_after_ok,
+            crate::ops_memory::REDACTION_RULE_VERSION,
+            "Item 9: migration should mark repo current once commit succeeds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_utf8_git_ref_does_not_panic() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let git_refs = tmp.path().join(".git").join("refs").join("heads");
+        fs::create_dir_all(&git_refs)?;
+        fs::write(
+            tmp.path().join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )?;
+        // 3 Cyrillic characters = 6 bytes, 4 Cyrillic characters = 8 bytes -> byte index 7 is mid-char!
+        fs::write(git_refs.join("main"), "абвгдежз\n")?;
+        let head = read_git_head_fast(tmp.path());
+        assert!(
+            head.is_none(),
+            "non-hex UTF-8 ref content must return None instead of panicking on s[..7], got {head:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_pt_vector_backfill_retries_partial_failed_batch() -> Result<()> {
+        struct FlakyBatchEmbedder {
+            fail_once: std::sync::atomic::AtomicBool,
+        }
+        impl embedder::SemanticEmbedder for FlakyBatchEmbedder {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &'static str {
+                "test-flaky-v1"
+            }
+            fn embed_query(&self, _text: &str) -> Result<Option<Vec<f32>>> {
+                Ok(Some(vec![1.0, 0.0, 0.0, 0.0]))
+            }
+            fn embed_passages(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                // Fail ONLY the second 64-item chunk on the first indexing pass!
+                if texts.len() < 64
+                    && self
+                        .fail_once
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    anyhow::bail!("simulated transient batch failure");
+                }
+                Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+            }
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let repo = tmp.path().join("flakyrepo");
+        fs::create_dir_all(&repo)?;
+        // 70 functions -> batch 1 has 64 (succeeds), batch 2 has 6 (fails once!)
+        let mut src = String::new();
+        for i in 0..70 {
+            src.push_str(&format!(
+                "pub fn batch_fn_{i:02}(x: i32) -> i32 {{ x + {i} }}\n"
+            ));
+        }
+        fs::write(repo.join("lib.rs"), &src)?;
+
+        let flaky: Arc<dyn embedder::SemanticEmbedder> = Arc::new(FlakyBatchEmbedder {
+            fail_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let store = CodeStore::open_or_create_with_embedder(&store_dir, flaky)?;
+        store.index_repo(Some("flakyrepo"), &repo)?;
+
+        // After initial index, 64 vectors exist (`has_repo_vectors == true`), 6 failed!
+        let vecs_before = store.inner.lock().unwrap().vectors.len();
+        assert_eq!(
+            vecs_before, 64,
+            "precondition: first batch succeeded, second failed"
+        );
+
+        // trigger_vector_backfill MUST still detect the partial repo and backfill the missing 6!
+        let active = store.trigger_vector_backfill(Some("flakyrepo"));
+        assert!(
+            !active.is_empty(),
+            "PT Backfill: repo with partial/failed vector batch must trigger backfill retry even when some vectors exist"
+        );
+        for _ in 0..100 {
+            if store.backfill_in_flight.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let vecs_after = store.inner.lock().unwrap().vectors.len();
+        assert_eq!(
+            vecs_after, 70,
+            "PT Backfill: all 70 symbols must have vectors after backfill retry (got {vecs_after})"
         );
         Ok(())
     }

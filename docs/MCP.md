@@ -351,6 +351,7 @@ set the identical value for daemon, CLI, and MCP.
 - Search inputs, result counts, and excerpts are bounded.
 - Document pages are Unicode-safe and bounded to 20,000 characters.
 - Document reads require an exact source already present in memory.
+- File and folder sync/import paths are validated after `canonicalize()` against configured allowed roots (`[security].allowed_roots`, or configured `[vault]`/`[code]` roots in `daemon.toml`), restricted to regular files within `max_import_file_bytes`.
 - The MCP process never exposes a generic file-read tool.
 - Search/status are annotated read-only; sync and learn are annotated mutations.
 - Vault content is not logged to stdout by the MCP server.

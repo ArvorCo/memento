@@ -12,7 +12,7 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 14;
+pub const REDACTION_RULE_VERSION: u32 = 15;
 
 /// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
 /// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
@@ -50,12 +50,202 @@ fn secret_keyword_prefilter() -> &'static BytesRegex {
     })
 }
 
+fn pem_complete_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        )
+        .expect("valid complete PEM redaction regex")
+    })
+}
+
+fn pem_begin_header_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+            .expect("valid PEM BEGIN header regex")
+    })
+}
+
+fn preserve_newlines_redacted(matched: &str) -> String {
+    if !matched.contains('\n') {
+        return REDACTED.to_owned();
+    }
+    matched
+        .split('\n')
+        .map(|seg| {
+            if seg.ends_with('\r') {
+                format!("{REDACTED}\r")
+            } else {
+                REDACTED.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn is_pem_header_or_base64_segment(raw_seg: &str) -> bool {
+    let trimmed = raw_seg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some((hdr, _)) = trimmed.split_once(':') {
+        if matches!(
+            hdr.trim(),
+            "Proc-Type" | "DEK-Info" | "Version" | "Comment" | "Hash" | "Charset"
+        ) {
+            return true;
+        }
+    }
+    let clean = trimmed.trim_end_matches('…');
+    if clean.len() < 4
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return false;
+    }
+    clean.len() >= 16
+        || clean.ends_with('=')
+        || clean
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/'))
+}
+
+/// Mask complete AND unclosed/truncated PEM private key blocks BEFORE named-variable rules run
+/// (Audit Item 7), so `PRIVATE_KEY="-----BEGIN ..."` never loses its `BEGIN` line and leaves the
+/// PEM body exposed. When `preserve_lines` is true (Audit Item 8), every redacted line keeps its
+/// newline so downstream line-number slicing remains 1-to-1 accurate.
+fn redact_pem_private_keys(input: &str, preserve_lines: bool) -> Option<String> {
+    if !input.contains("PRIVATE KEY") {
+        return None;
+    }
+    let mut changed = false;
+    let mut current: Cow<'_, str> = Cow::Borrowed(input);
+
+    // Pass 1: Complete PEM private key blocks (`-----BEGIN ...----- ... -----END ...-----`).
+    let complete_re = pem_complete_pattern();
+    if complete_re.is_match(current.as_ref()) {
+        let replaced = if preserve_lines {
+            complete_re
+                .replace_all(current.as_ref(), |caps: &Captures<'_>| {
+                    preserve_newlines_redacted(&caps[0])
+                })
+                .into_owned()
+        } else {
+            complete_re
+                .replace_all(current.as_ref(), REDACTED)
+                .into_owned()
+        };
+        current = Cow::Owned(replaced);
+        changed = true;
+    }
+
+    // Pass 2: Unclosed / truncated PEM private key blocks (missing `-----END ...-----`).
+    let begin_re = pem_begin_header_pattern();
+    if current.contains("PRIVATE KEY") && begin_re.is_match(current.as_ref()) {
+        let src = current.as_ref();
+        let mut out = String::with_capacity(src.len());
+        let mut cursor = 0usize;
+        let mut did_unclosed = false;
+
+        while let Some(m) = begin_re.find_at(src, cursor) {
+            out.push_str(&src[cursor..m.start()]);
+            let mut end = m.end();
+
+            // Case A: escaped literal `\n` / `\r\n` segments on the same line (e.g. `.env` / JSON)
+            while end < src.len() {
+                let rem = &src[end..];
+                let esc_len = if rem.starts_with(r"\r\n") {
+                    4
+                } else if rem.starts_with(r"\n") {
+                    2
+                } else {
+                    0
+                };
+                if esc_len == 0 {
+                    break;
+                }
+                let seg_start = end + esc_len;
+                let after_esc = &src[seg_start..];
+                // Segment ends at next `\n`, `\r\n`, quote, newline, or EOF
+                let mut seg_len = after_esc.len();
+                for (i, ch) in after_esc.char_indices() {
+                    if ch == '"' || ch == '\'' || ch == '\n' || ch == '\r' {
+                        seg_len = i;
+                        break;
+                    }
+                    if ch == '\\'
+                        && (after_esc[i..].starts_with(r"\n")
+                            || after_esc[i..].starts_with(r"\r\n"))
+                    {
+                        seg_len = i;
+                        break;
+                    }
+                }
+                let seg = &after_esc[..seg_len];
+                if !seg.is_empty() && is_pem_header_or_base64_segment(seg) {
+                    end = seg_start + seg_len;
+                } else {
+                    break;
+                }
+            }
+
+            // Case B: real newline-separated PEM header/base64 lines
+            let mut last_non_blank_end = end;
+            let mut scan = end;
+            while scan < src.len() {
+                let rem = &src[scan..];
+                let nl_len = if rem.starts_with("\r\n") {
+                    2
+                } else if rem.starts_with('\n') {
+                    1
+                } else {
+                    break;
+                };
+                let line_start = scan + nl_len;
+                let line_rel_end = src[line_start..]
+                    .find('\n')
+                    .map(|idx| line_start + idx)
+                    .unwrap_or(src.len());
+                let raw_line = src[line_start..line_rel_end].trim_end_matches('\r');
+                if raw_line.trim().is_empty() {
+                    scan = line_rel_end;
+                    continue;
+                }
+                if is_pem_header_or_base64_segment(raw_line) {
+                    scan = line_rel_end;
+                    last_non_blank_end = line_rel_end;
+                } else {
+                    break;
+                }
+            }
+            end = last_non_blank_end;
+
+            let matched = &src[m.start()..end];
+            if preserve_lines {
+                out.push_str(&preserve_newlines_redacted(matched));
+            } else {
+                out.push_str(REDACTED);
+            }
+            cursor = end;
+            did_unclosed = true;
+        }
+        if did_unclosed {
+            out.push_str(&src[cursor..]);
+            current = Cow::Owned(out);
+            changed = true;
+        }
+    }
+
+    changed.then(|| current.into_owned())
+}
+
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            // PEM private key blocks
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
             // Known API key prefixes (OpenAI, Anthropic, HuggingFace, GitHub, AWS, Google, Slack)
             r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{25,}|xox[baprs]-[0-9A-Za-z-]{16,})\b",
             // Stripe, Supabase, GitLab, npm, SendGrid, Doppler, age, Telegram keys, and JSON Web Tokens
@@ -6035,12 +6225,22 @@ fn redact_tables(input: &str) -> Option<String> {
 }
 
 fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
-    // Tables and structured names come first: raw patterns below match fixed-prefix keys/URLs.
+    redact_secrets_cow_with_mode(input, false)
+}
+
+fn redact_secrets_cow_with_mode<'a>(input: &'a str, preserve_lines: bool) -> (Cow<'a, str>, bool) {
+    // 1. Multi-line PEM private keys MUST run BEFORE named-secret / table rules so an assignment
+    // like `PRIVATE_KEY="-----BEGIN ..."` never strips the BEGIN line and leaks the PEM body.
+    let mut redacted = false;
+    let mut current: Cow<'a, str> = Cow::Borrowed(input);
+    if let Some(clean) = redact_pem_private_keys(current.as_ref(), preserve_lines) {
+        current = Cow::Owned(clean);
+        redacted = true;
+    }
+
     // Compute `has_kw` ONCE up front so clean passages without any secret keyword skip
     // `redact_tables`, `redact_secret_phrases`, `redact_named_secrets`, and `redact_told_passwords`
     // in a single pass with zero allocations.
-    let mut redacted = false;
-    let mut current: Cow<'a, str> = Cow::Borrowed(input);
     let mut has_kw = secret_keyword_prefilter().is_match(current.as_bytes());
     if has_kw && current.as_bytes().contains(&b'|') {
         if let Some(clean) = redact_tables(current.as_ref()) {
@@ -6079,7 +6279,14 @@ fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
                 continue;
             }
             if re.is_match(current.as_ref()) {
-                let replaced = re.replace_all(current.as_ref(), REDACTED).into_owned();
+                let replaced = if preserve_lines {
+                    re.replace_all(current.as_ref(), |caps: &Captures<'_>| {
+                        preserve_newlines_redacted(&caps[0])
+                    })
+                    .into_owned()
+                } else {
+                    re.replace_all(current.as_ref(), REDACTED).into_owned()
+                };
                 current = Cow::Owned(replaced);
                 redacted = true;
             }
@@ -6091,6 +6298,14 @@ fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
 /// Mask all detected secrets in `input`. Returns `(sanitized_text, did_redact)`.
 pub fn redact_secrets(input: &str) -> (String, bool) {
     let (clean, redacted) = redact_secrets_cow(input);
+    (clean.into_owned(), redacted)
+}
+
+/// Mask all detected secrets across a whole source file while preserving 1-to-1 line counts so
+/// subsequent line-number snippet slicing never leaks multi-line secrets (e.g. PEM bodies) or
+/// shifts downstream line numbers (Audit Item 8).
+pub fn redact_secrets_preserving_lines(input: &str) -> (String, bool) {
+    let (clean, redacted) = redact_secrets_cow_with_mode(input, true);
     (clean.into_owned(), redacted)
 }
 
@@ -9137,5 +9352,57 @@ create a report and alter layout without secrets.\n";
                 "0.4.32 Item 4 false positive on innocent control: {safe:?} -> {clean:?}"
             );
         }
+    }
+
+    #[test]
+    fn tdd_0433_item7_pem_inside_named_var_and_unclosed_pem_redacted() {
+        const {
+            assert!(
+                REDACTION_RULE_VERSION >= 15,
+                "Item 7: REDACTION_RULE_VERSION must be bumped to >= 15"
+            );
+        }
+
+        // 1. Named variable holding a multi-line PEM private key (double-quoted)
+        let named_pem = "PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7fakeBodyLineOne1234567890\nSECONDLINEfakePemSecretBody9876543210==\n-----END RSA PRIVATE KEY-----\"\n";
+        let (clean1, did1) = redact_secrets(named_pem);
+        assert!(did1, "expected redaction on named PEM var");
+        assert!(
+            !clean1.contains("MIIEpAIBAAKCAQEA7fakeBodyLineOne1234567890")
+                && !clean1.contains("SECONDLINEfakePemSecretBody9876543210"),
+            "Item 7: PEM body leaked after named-secret rule ate BEGIN line: {clean1:?}"
+        );
+
+        // 2. Single-quoted KEY with generic PRIVATE KEY header
+        let single_pem = "KEY='-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\n-----END PRIVATE KEY-----'";
+        let (clean2, did2) = redact_secrets(single_pem);
+        assert!(did2);
+        assert!(
+            !clean2.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA"),
+            "Item 7: single-quoted PEM body leaked: {clean2:?}"
+        );
+
+        // 3. Unclosed / truncated PEM block (no -----END line), followed by normal code
+        let unclosed_pem = "const K = \"-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nMHcCAQEEIPemTruncatedSecretLine1234567890abcdef\nSecondTruncatedPemBodyLine0987654321==\n\";\npub fn safe_after_pem() -> i32 { 7 }\n";
+        let (clean3, did3) = redact_secrets(unclosed_pem);
+        assert!(did3);
+        assert!(
+            !clean3.contains("MHcCAQEEIPemTruncatedSecretLine1234567890abcdef")
+                && !clean3.contains("SecondTruncatedPemBodyLine0987654321"),
+            "Item 7: unclosed PEM body leaked: {clean3:?}"
+        );
+        assert!(
+            clean3.contains("pub fn safe_after_pem() -> i32 { 7 }"),
+            "Item 7: code following unclosed PEM must be preserved: {clean3:?}"
+        );
+
+        // 4. Escaped literal `\n` PEM inside .env / JSON assignment
+        let escaped_pem = r#"TLS_KEY="-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----""#;
+        let (clean4, did4) = redact_secrets(escaped_pem);
+        assert!(did4);
+        assert!(
+            !clean4.contains("MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"),
+            "Item 7: escaped-newline PEM body leaked: {clean4:?}"
+        );
     }
 }

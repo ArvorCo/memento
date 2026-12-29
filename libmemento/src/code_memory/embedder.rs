@@ -861,6 +861,23 @@ impl VectorStore {
         self.entries.iter().any(|e| e.repo_ci == repo_ci)
     }
 
+    pub fn repo_vector_count(&self, repo_ci: &str) -> usize {
+        self.entries.iter().filter(|e| e.repo_ci == repo_ci).count()
+    }
+
+    pub fn repo_vector_ids(&self, repo_ci: &str) -> HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.repo_ci == repo_ci)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    pub fn retain_repo_ids(&mut self, repo_ci: &str, keep_ids: &HashSet<String>) {
+        self.entries
+            .retain(|e| e.repo_ci != repo_ci || keep_ids.contains(&e.id));
+    }
+
     /// Re-classify `is_test` flags on stored vector entries for `repo_ci` when the `is_test`
     /// path rule version changes, without recomputing any dense embeddings (Item 3a).
     pub fn sync_test_flags<F>(&mut self, repo_ci: &str, mut classify: F) -> bool

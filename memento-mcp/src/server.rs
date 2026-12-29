@@ -642,6 +642,39 @@ impl MementoMcp {
             .map_err(actionable_error)?;
         serde_json::to_string(&val).map_err(|e| e.to_string())
     }
+    /// Show a single agent/bot session and its normalized, paginated turns.
+    #[tool(
+        name = "memento_show_session",
+        annotations(
+            title = "Show Session",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn show_session(
+        &self,
+        Parameters(request): Parameters<ShowSessionToolRequest>,
+    ) -> Result<String, String> {
+        if request.id.trim().is_empty() {
+            return Err("id is required".to_string());
+        }
+        let val: Value = self
+            .client
+            .post(
+                "/sessions/show",
+                &serde_json::json!({
+                    "id": request.id,
+                    "after_turn": request.after_turn,
+                    "limit": request.limit.unwrap_or(20).clamp(1, 100),
+                    "max_chars": request.max_chars,
+                }),
+            )
+            .await
+            .map_err(actionable_error)?;
+        serde_json::to_string(&val).map_err(|e| e.to_string())
+    }
 }
 
 #[tool_handler(
@@ -933,7 +966,7 @@ mod tests {
         let info = server.get_info();
         assert!(info.capabilities.tools.is_some());
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for expected in [
             "memento_search_memory",
             "memento_get_document",
@@ -948,6 +981,7 @@ mod tests {
             "memento_index_code",
             "memento_tool_cache",
             "memento_search_sessions",
+            "memento_show_session",
         ] {
             assert!(
                 tools.iter().any(|t| t.name == expected),
@@ -1011,7 +1045,7 @@ mod tests {
 
         let catalog = client.list_tools(None).await?;
 
-        assert_eq!(catalog.tools.len(), 13);
+        assert_eq!(catalog.tools.len(), 14);
         assert!(catalog
             .tools
             .iter()

@@ -5,6 +5,7 @@
 //! Factory Droid, OpenClaw) without ever copying raw transcripts into the Vault.
 
 pub mod parsers;
+pub mod turns;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -31,7 +32,8 @@ use tantivy::tokenizer::{
 use tantivy::{DocSet, Index, IndexReader, IndexWriter, ReloadPolicy};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-pub use parsers::{SessionDiscoverConfig, SessionRecord};
+pub use parsers::{SessionDiscoverConfig, SessionRecord, SessionTokens};
+pub use turns::{SessionShowRequest, SessionShowResponse, SessionToolCall, SessionTurn};
 
 const TOKENIZER_NAME: &str = "session_folded";
 const META_FILENAME: &str = "session_meta.json";
@@ -98,10 +100,19 @@ fn default_session_limit() -> usize {
 pub struct SessionListRequest {
     #[serde(default)]
     pub recent_days: Option<u64>,
+    /// Only include sessions with `timestamp >= since` (Unix seconds UTC).
+    #[serde(default)]
+    pub since: Option<i64>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    /// Only include currently active/working sessions.
+    #[serde(default)]
+    pub working_only: bool,
+    /// Only include child sessions whose `parent_session_id` matches this ID.
+    #[serde(default)]
+    pub parent: Option<String>,
     #[serde(default = "default_true_val")]
     pub include_archived: bool,
     #[serde(default = "default_session_list_limit")]
@@ -112,8 +123,11 @@ impl Default for SessionListRequest {
     fn default() -> Self {
         Self {
             recent_days: None,
+            since: None,
             repo: None,
             agent: None,
+            working_only: false,
+            parent: None,
             include_archived: true,
             limit: default_session_list_limit(),
         }
@@ -128,7 +142,7 @@ fn default_session_list_limit() -> usize {
     50
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionHit {
     pub id: String,
     pub session_id: String,
@@ -151,7 +165,51 @@ pub struct SessionHit {
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<SessionTokens>,
     pub score: f64,
+}
+
+impl SessionHit {
+    fn from_record(rec: SessionRecord, score: f64) -> Self {
+        Self {
+            id: rec.id,
+            session_id: rec.session_id,
+            agent: rec.agent,
+            repo: rec.repo,
+            title: rec.title,
+            summary: rec.summary,
+            source_path: rec.source_path,
+            checkpoint_id: rec.checkpoint_id,
+            branch: rec.branch,
+            files_touched: rec.files_touched,
+            timestamp: rec.timestamp,
+            timestamp_iso: rec.timestamp_iso,
+            turn_count: rec.turn_count,
+            archived: rec.archived,
+            working: rec.working,
+            is_subagent: rec.is_subagent,
+            parent_session_id: rec.parent_session_id,
+            linked_session_ids: Vec::new(),
+            cwd: rec.cwd,
+            worktree_path: rec.worktree_path,
+            model: rec.model,
+            effort: rec.effort,
+            status: rec.status,
+            tokens: rec.tokens,
+            score,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -619,6 +677,11 @@ impl SessionStore {
                 path: PathBuf,
                 stamp: String,
             },
+            AntigravitySqlite {
+                key: String,
+                path: PathBuf,
+                stamp: String,
+            },
         }
 
         let mut jobs: Vec<PendingJob> = Vec::new();
@@ -1067,9 +1130,50 @@ impl SessionStore {
                 }
             }
         }
+        // 8. Standalone Antigravity (`agy -p`, Antigravity CLI, Antigravity App/IDE)
+        // Reads `conversation_summaries.db` + `<dir>/brain/<id>/.system_generated/logs/transcript.jsonl`.
+        if cfg.allows("antigravity") {
+            let mut ag_dbs: Vec<PathBuf> = vec![
+                home.join(".gemini/antigravity/conversation_summaries.db"),
+                home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+                home.join(".gemini/antigravity-ide/conversation_summaries.db"),
+            ];
+            if let Ok(env_root) = std::env::var("ANTIGRAVITY_HOME") {
+                let p = PathBuf::from(env_root).join("conversation_summaries.db");
+                if !ag_dbs.contains(&p) {
+                    ag_dbs.push(p);
+                }
+            }
+            for db_path in ag_dbs {
+                if !db_path.is_file() {
+                    continue;
+                }
+                let Ok(m) = fs::metadata(&db_path) else {
+                    continue;
+                };
+                sources_scanned += 1;
+                let key = format!("antigravity_db::{}", db_path.display());
+                seen_keys.insert(key.clone());
+                let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+                let wal_stamp = fs::metadata(&wal_path)
+                    .map(|wm| parsers::file_stamp(&wm))
+                    .unwrap_or_default();
+                let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
+                if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
+                    sources_unchanged += 1;
+                } else {
+                    jobs.push(PendingJob::AntigravitySqlite {
+                        key,
+                        path: db_path,
+                        stamp,
+                    });
+                }
+            }
+        }
+
         // Only index standalone Antigravity brain markdown artifacts when explicitly opted in
-        // (real Antigravity sessions are already indexed via T3 SQLite, and brain `.md` artifacts
-        // otherwise pollute OpenClaw/session searches).
+        // (real standalone conversations come from `conversation_summaries.db` above, and brain
+        // `.md` artifacts otherwise pollute OpenClaw/session searches).
         if explicit_antigravity {
             let ag_root = home.join(".gemini/antigravity/brain");
             if ag_root.is_dir() {
@@ -1360,6 +1464,22 @@ impl SessionStore {
                                     repos_ref,
                                     since_ts,
                                     prev_rs,
+                                )
+                                .unwrap_or_default();
+                                local.push(ParsedJob {
+                                    key: key.clone(),
+                                    stamp: stamp.clone(),
+                                    full_replace: batch.full_replace,
+                                    records: batch.records,
+                                    deleted_ids: batch.deleted_ids,
+                                    watermark: Some(batch.max_ts),
+                                    row_stamps: Some(batch.row_stamps),
+                                });
+                            }
+                            PendingJob::AntigravitySqlite { key, path, stamp } => {
+                                let (since_ts, prev_rs) = db_since(key);
+                                let batch = parsers::parse_antigravity_sqlite_incremental(
+                                    path, repos_ref, since_ts, prev_rs,
                                 )
                                 .unwrap_or_default();
                                 local.push(ParsedJob {
@@ -1857,27 +1977,7 @@ impl SessionStore {
             }
 
             scored.push((
-                SessionHit {
-                    id: rec.id,
-                    session_id: rec.session_id,
-                    agent: rec.agent,
-                    repo: rec.repo,
-                    title: rec.title,
-                    summary: rec.summary,
-                    source_path: rec.source_path,
-                    checkpoint_id: rec.checkpoint_id,
-                    branch: rec.branch,
-                    files_touched: rec.files_touched,
-                    timestamp: rec.timestamp,
-                    timestamp_iso: rec.timestamp_iso,
-                    turn_count: rec.turn_count,
-                    archived: rec.archived,
-                    working: rec.working,
-                    is_subagent: rec.is_subagent,
-                    parent_session_id: rec.parent_session_id,
-                    linked_session_ids: Vec::new(),
-                    score,
-                },
+                SessionHit::from_record(rec, score),
                 matched_tokens,
                 title_matched_tokens,
                 idf_cov,
@@ -2082,15 +2182,31 @@ impl SessionStore {
             Box::new(BooleanQuery::new(musts))
         };
 
-        let fetch_limit = limit.saturating_mul(4).max(200);
+        let total_indexed: usize = guard.meta.source_counts.values().sum();
+        let parent_filter = req
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fetch_limit = if req.working_only || parent_filter.is_some() {
+            total_indexed.clamp(limit.saturating_mul(8), 20_000)
+        } else {
+            limit.saturating_mul(4).max(200)
+        };
         let top = searcher.search(
             q.as_ref(),
             &TopDocs::with_limit(fetch_limit)
                 .order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
         )?;
-        let min_ts = req
+        let recent_min_ts = req
             .recent_days
             .map(|days| chrono::Utc::now().timestamp() - (days as i64).saturating_mul(86_400));
+        let min_ts = match (recent_min_ts, req.since) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
         let mut out = Vec::with_capacity(limit.min(top.len()));
@@ -2113,28 +2229,13 @@ impl SessionStore {
             if !req.include_archived && rec.archived {
                 continue;
             }
-            out.push(SessionHit {
-                id: rec.id,
-                session_id: rec.session_id,
-                agent: rec.agent,
-                repo: rec.repo,
-                title: rec.title,
-                summary: rec.summary,
-                source_path: rec.source_path,
-                checkpoint_id: rec.checkpoint_id,
-                branch: rec.branch,
-                files_touched: rec.files_touched,
-                timestamp: rec.timestamp,
-                timestamp_iso: rec.timestamp_iso,
-                turn_count: rec.turn_count,
-                archived: rec.archived,
-                working: rec.working,
-                is_subagent: rec.is_subagent,
-                parent_session_id: rec.parent_session_id,
-                linked_session_ids: Vec::new(),
-                score: 1.0,
-            });
-            if out.len() >= limit.saturating_mul(2) {
+            if let Some(wanted_parent) = parent_filter {
+                if !parent_id_matches(rec.parent_session_id.as_deref(), wanted_parent) {
+                    continue;
+                }
+            }
+            out.push(SessionHit::from_record(rec, 1.0));
+            if !req.working_only && out.len() >= limit.saturating_mul(2) {
                 break;
             }
         }
@@ -2146,6 +2247,9 @@ impl SessionStore {
             }
             out
         };
+        if req.working_only {
+            final_list.retain(|h| h.working);
+        }
         let outdated = !guard.meta.fingerprints.is_empty()
             && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
         drop(guard);
@@ -2154,6 +2258,119 @@ impl SessionStore {
         sanitize_hits_during_upgrade(outdated, &mut final_list);
         Ok(final_list)
     }
+
+    /// Read a single session and its normalized, paginated, secret-redacted turns (`sessions show`).
+    /// Accepts either the full record `id` (e.g. `codex::abc`, `t3::xyz`) or raw `session_id`.
+    pub fn show(&self, req: &SessionShowRequest) -> Result<Option<SessionShowResponse>> {
+        let started = Instant::now();
+        let wanted = req.id.trim();
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        let (rec_opt, outdated) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
+            let fields = guard.fields;
+            let searcher = guard.reader.searcher();
+            let outdated = !guard.meta.fingerprints.is_empty()
+                && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
+
+            // Fast path: exact match on Tantivy `id` field
+            let exact_q = TermQuery::new(
+                Term::from_field_text(fields.id, wanted),
+                IndexRecordOption::Basic,
+            );
+            let mut found: Option<SessionRecord> = None;
+            if let Ok(top) = searcher.search(&exact_q, &TopDocs::with_limit(1).order_by_score()) {
+                if let Some((_, addr)) = top.into_iter().next() {
+                    if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
+                        if let Some(payload) =
+                            doc.get_first(fields.payload).and_then(|v| v.as_str())
+                        {
+                            found = serde_json::from_str::<SessionRecord>(payload).ok();
+                        }
+                    }
+                }
+            }
+
+            // Fallback: scan for matching raw `session_id` (newest match wins)
+            if found.is_none() {
+                let total = guard
+                    .meta
+                    .source_counts
+                    .values()
+                    .sum::<usize>()
+                    .clamp(200, 20_000);
+                if let Ok(top) = searcher.search(
+                    &AllQuery,
+                    &TopDocs::with_limit(total)
+                        .order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
+                ) {
+                    for (_, addr) in top {
+                        let Ok(doc) = searcher.doc::<TantivyDocument>(addr) else {
+                            continue;
+                        };
+                        let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        if !payload.contains(wanted) {
+                            continue;
+                        }
+                        if let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) {
+                            if rec.id == wanted || rec.session_id == wanted {
+                                found = Some(rec);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (found, outdated)
+        };
+
+        let Some(rec) = rec_opt else {
+            return Ok(None);
+        };
+        if is_whatsapp_session_record(&rec) {
+            return Ok(None);
+        }
+
+        let (turns, total_turns, has_more, next_after_turn, truncated) =
+            turns::load_session_turns(&rec, req.after_turn, req.limit, req.max_chars);
+        let returned_turns = turns.len();
+        let mut hit = SessionHit::from_record(rec, 1.0);
+        if total_turns > hit.turn_count {
+            hit.turn_count = total_turns;
+        }
+        let mut hit_slice = [hit];
+        sanitize_hits_during_upgrade(outdated, &mut hit_slice);
+        let [session] = hit_slice;
+
+        Ok(Some(SessionShowResponse {
+            session,
+            turns,
+            total_turns,
+            returned_turns,
+            has_more,
+            next_after_turn,
+            truncated,
+            took_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+}
+
+fn strip_id_prefix(s: &str) -> &str {
+    s.rsplit_once("::").map(|(_, tail)| tail).unwrap_or(s)
+}
+
+fn parent_id_matches(parent_opt: Option<&str>, wanted: &str) -> bool {
+    let Some(parent) = parent_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    parent == wanted || strip_id_prefix(parent) == strip_id_prefix(wanted)
 }
 
 /// Re-parse small JSONL/Markdown hits directly from disk during the brief window after an
@@ -2229,11 +2446,26 @@ fn reparse_single_session_file_for_upgrade(
 
 /// Sessions are masked when they are read. Those read before a rule existed are masked here.
 fn mask_secrets(hits: &mut [SessionHit]) {
-    for text in hits
-        .iter_mut()
-        .flat_map(|hit| [&mut hit.title, &mut hit.summary])
-    {
-        *text = crate::ops_memory::redact_secrets(text).0;
+    for hit in hits.iter_mut() {
+        hit.title = crate::ops_memory::redact_secrets(&hit.title).0;
+        hit.summary = crate::ops_memory::redact_secrets(&hit.summary).0;
+        if let Some(ref mut branch) = hit.branch {
+            *branch = crate::ops_memory::redact_secrets(branch).0;
+        }
+        if let Some(ref mut cwd) = hit.cwd {
+            *cwd = crate::ops_memory::redact_secrets(cwd).0;
+        }
+        if let Some(ref mut wt) = hit.worktree_path {
+            *wt = crate::ops_memory::redact_secrets(wt).0;
+        }
+        if let Some(ref mut model) = hit.model {
+            *model = crate::ops_memory::redact_secrets(model).0;
+        }
+        hit.files_touched
+            .retain(|p| !p.contains("://") && !p.contains('@'));
+        for fp in &mut hit.files_touched {
+            *fp = crate::ops_memory::redact_secrets(fp).0;
+        }
     }
 }
 
@@ -2315,6 +2547,29 @@ fn dedupe_t3_and_provider_sessions(hits: Vec<SessionHit>) -> Vec<SessionHit> {
             let parent = &mut merged[ti];
             parent.working = parent.working || child.working;
             parent.archived = parent.archived && child.archived;
+            if parent.cwd.is_none() {
+                parent.cwd = child.cwd;
+            }
+            if parent.worktree_path.is_none() {
+                parent.worktree_path = child.worktree_path;
+            }
+            if parent.branch.is_none() {
+                parent.branch = child.branch;
+            }
+            if parent.model.is_none() {
+                parent.model = child.model;
+            }
+            if parent.effort.is_none() {
+                parent.effort = child.effort;
+            }
+            if parent.tokens.is_none() {
+                parent.tokens = child.tokens;
+            }
+            if parent.status.is_none()
+                || (child.working && parent.status.as_deref() == Some("completed"))
+            {
+                parent.status = child.status;
+            }
             if child.timestamp > parent.timestamp {
                 parent.timestamp = child.timestamp;
                 parent.timestamp_iso = child.timestamp_iso;
@@ -2506,6 +2761,11 @@ fn should_purge_missing_source_key(key: &str, cfg: &SessionDiscoverConfig, home:
         "pi" => vec![home.join(".pi/agent/sessions")],
         "openclaw" => vec![home.join(".openclaw/agents")],
         "antigravity" => vec![home.join(".gemini/antigravity/brain")],
+        "antigravity_db" => vec![
+            home.join(".gemini/antigravity"),
+            home.join(".gemini/antigravity-cli"),
+            home.join(".gemini/antigravity-ide"),
+        ],
         _ => Vec::new(),
     };
     for sr in &store_roots {
@@ -2877,6 +3137,7 @@ mod tests {
                 working: false,
                 is_subagent: false,
                 parent_session_id: None,
+                ..Default::default()
             };
             let r2 = SessionRecord {
                 id: "entire::PNAD::abc123".to_owned(),
@@ -2899,6 +3160,7 @@ mod tests {
                 working: false,
                 is_subagent: false,
                 parent_session_id: None,
+                ..Default::default()
             };
             writer.add_document(session_to_doc(&r1, "t3::db", f))?;
             writer.add_document(session_to_doc(&r2, "entire::pnad", f))?;
@@ -3276,6 +3538,7 @@ mod tests {
                 working: false,
                 is_subagent: false,
                 parent_session_id: None,
+                ..Default::default()
             };
             writer.add_document(session_to_doc(
                 &make_rec(
@@ -4628,6 +4891,7 @@ mod tests {
             is_subagent: false,
             parent_session_id: None,
             linked_session_ids: Vec::new(),
+            ..Default::default()
         }];
         mask_secrets(&mut hits);
         let summary = &hits[0].summary;
@@ -5100,6 +5364,576 @@ mod tests {
             "freshness must never mask low_confidence on weak unrelated match: {:?}",
             weak.hits
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_item6_credential_url_never_leaks_in_files_touched_or_branch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let fake_home = tmp.path().join("home");
+        let store_dir = tmp.path().join("sessions_store");
+
+        // 1. Codex JSONL mentioning a credential URL ending in .toml/.sql alongside a real path
+        let codex_dir = fake_home.join(".codex").join("sessions").join("2026/12/28");
+        fs::create_dir_all(&codex_dir)?;
+        let codex_file = codex_dir.join("rollout-url-leak.jsonl");
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-url-leak-1",
+                    "cwd": "/workspace/demo",
+                    "git": { "branch": "fix/API_KEY=ZkBranchLeak7799" }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "Check https://admin:TopSecretUrlPass99@git.example.com/org/config.toml and postgres://dbuser:DbPass8877@db.internal/app/schema.sql and src/auth/login.rs"
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(&codex_file, format!("{codex_lines}\n"))?;
+
+        // 2. OpenClaw markdown mentioning a credential URL
+        let oc_dir = fake_home
+            .join(".openclaw")
+            .join("agents")
+            .join("ops")
+            .join("sessions");
+        fs::create_dir_all(&oc_dir)?;
+        fs::write(
+            oc_dir.join("oc-url-leak.md"),
+            "# Deploy notes\nFetched ftp://ops:FtpSecretLeak55@files.example.com/deploy/run.sh and updated scripts/build.sh\n",
+        )?;
+
+        let store = SessionStore::open_or_create(&store_dir)?;
+        let cfg = SessionDiscoverConfig::default();
+        let _ = store.index_all_in_home(&cfg, &fake_home)?;
+
+        let listed = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(listed.len() >= 2, "expected indexed sessions");
+        let serialized = serde_json::to_string(&listed)?;
+        for secret in [
+            "TopSecretUrlPass99",
+            "DbPass8877",
+            "FtpSecretLeak55",
+            "ZkBranchLeak7799",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "Item 6: secret {secret:?} leaked in session list JSON: {serialized}"
+            );
+        }
+        for hit in &listed {
+            for fp in &hit.files_touched {
+                assert!(
+                    !fp.contains("://") && !fp.contains('@'),
+                    "Item 6: URL/credential token leaked into files_touched: {fp:?}"
+                );
+            }
+        }
+        let codex_hit = listed
+            .iter()
+            .find(|h| h.session_id == "codex-url-leak-1")
+            .expect("codex session indexed");
+        assert!(
+            codex_hit
+                .files_touched
+                .iter()
+                .any(|p| p == "src/auth/login.rs"),
+            "real file path must still be extracted: {:?}",
+            codex_hit.files_touched
+        );
+
+        // 3. Secondary defense: mask_secrets must also mask stale hits from older index versions
+        let mut stale = vec![SessionHit {
+            id: "stale::1".to_owned(),
+            session_id: "stale-1".to_owned(),
+            agent: "codex".to_owned(),
+            repo: "demo".to_owned(),
+            title: "safe".to_owned(),
+            summary: "safe".to_owned(),
+            source_path: "/tmp/s.jsonl".to_owned(),
+            checkpoint_id: None,
+            branch: Some("feat/TOKEN=StaleBranchLeak44".to_owned()),
+            files_touched: vec![
+                "https://u:StaleFileLeak33@example.com/a/b.toml".to_owned(),
+                "src/lib.rs".to_owned(),
+            ],
+            timestamp: 1,
+            timestamp_iso: "1970-01-01T00:00:01Z".to_owned(),
+            turn_count: 1,
+            score: 1.0,
+            archived: false,
+            working: false,
+            is_subagent: false,
+            parent_session_id: None,
+            linked_session_ids: Vec::new(),
+            ..Default::default()
+        }];
+        mask_secrets(&mut stale);
+        let stale_json = serde_json::to_string(&stale)?;
+        assert!(
+            !stale_json.contains("StaleBranchLeak44") && !stale_json.contains("StaleFileLeak33"),
+            "Item 6: mask_secrets must redact files_touched and branch: {stale_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_feature_a_b_c_d_sessions_show_metadata_filters_and_standalone_antigravity(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let fake_home = tmp.path().join("home");
+        let store_dir = tmp.path().join("sessions_store");
+        let now = chrono::Utc::now().timestamp();
+        let now_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let old_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now - 7200, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // 1) Claude session with multi-turn tool calls, tokens, model, effort, cwd, branch + secret in tool output
+        let claude_dir = fake_home.join(".claude/projects/-tmp-ws-alpha");
+        fs::create_dir_all(&claude_dir)?;
+        let claude_lines = [
+            serde_json::json!({
+                "type": "user",
+                "cwd": "/tmp/ws/alpha",
+                "gitBranch": "feat/session-show",
+                "timestamp": old_iso,
+                "message": { "role": "user", "content": "Inspect src/lib.rs for auth bug" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "cwd": "/tmp/ws/alpha",
+                "gitBranch": "feat/session-show",
+                "effort": "high",
+                "timestamp": old_iso,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "tool_use",
+                    "usage": { "input_tokens": 1200, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 50, "output_tokens": 210 },
+                    "content": [
+                        { "type": "text", "text": "Reading src/lib.rs now." },
+                        { "type": "tool_use", "id": "tu-1", "name": "Read", "input": { "file_path": "src/lib.rs", "note": "API_KEY=ZkClaudeToolIn99" } }
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "cwd": "/tmp/ws/alpha",
+                "timestamp": old_iso,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "tu-1", "is_error": true, "content": "error: postgres://u:ZkClaudeToolOut88@db/app" }
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "cwd": "/tmp/ws/alpha",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 800, "output_tokens": 140 },
+                    "content": [{ "type": "text", "text": "Fixed the auth validation in src/lib.rs." }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(
+            claude_dir.join("claude-s1.jsonl"),
+            format!("{claude_lines}\n"),
+        )?;
+
+        // 2) Codex subagent session with parent_thread_id, model, effort, tokens, cwd, branch
+        let codex_dir = fake_home.join(".codex/sessions/2026/12/29");
+        fs::create_dir_all(&codex_dir)?;
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": {
+                    "id": "codex-child-1",
+                    "cwd": "/tmp/ws/alpha",
+                    "source": { "subagent": { "thread_spawn": { "parent_thread_id": "parent-root-42" } } },
+                    "git": { "branch": "feat/codex-sub" }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "turn_context",
+                "timestamp": now_iso,
+                "payload": { "model": "gpt-5.3-codex", "effort": "xhigh", "cwd": "/tmp/ws/alpha" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": "Audit src/auth.rs" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{\"cmd\":\"cat src/auth.rs\"}" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "function_call_output", "call_id": "c1", "output": "ok DB_PASS=ZkCodexToolOut77" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "agent_message", "message": "Audit complete." }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "token_usage_record",
+                "model": "gpt-5.3-codex",
+                "thread_token_usage": { "input_tokens": 5000, "cached_input_tokens": 1200, "output_tokens": 450 }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(
+            codex_dir.join("rollout-codex-child-1.jsonl"),
+            format!("{codex_lines}\n"),
+        )?;
+
+        // 3) Droid subagent session with sibling .settings.json (branch, model, effort, parent, tokens)
+        let droid_dir = fake_home.join(".factory/sessions/-tmp-ws-alpha");
+        fs::create_dir_all(&droid_dir)?;
+        fs::write(
+            droid_dir.join("droid-sub-1.settings.json"),
+            serde_json::json!({
+                "cwd": "/tmp/ws/alpha",
+                "gitBranch": "feat/droid-branch",
+                "model": "droid-opus-1",
+                "reasoningEffort": "medium",
+                "parentSessionId": "parent-root-42",
+                "tokenUsage": { "input_tokens": 900, "output_tokens": 300 }
+            })
+            .to_string(),
+        )?;
+        let droid_lines = [
+            serde_json::json!({ "type": "session_start", "id": "droid-sub-1", "title": "Droid review", "cwd": "/tmp/ws/alpha" }).to_string(),
+            serde_json::json!({ "timestamp": now_iso, "message": { "role": "user", "content": "Review parser" } }).to_string(),
+            serde_json::json!({ "timestamp": now_iso, "message": { "role": "assistant", "content": "Looks good." } }).to_string(),
+        ]
+        .join("\n");
+        fs::write(
+            droid_dir.join("droid-sub-1.jsonl"),
+            format!("{droid_lines}\n"),
+        )?;
+
+        // 4) T3 SQLite session with branch, worktreePath, modelSelection, pending approval, turn_items, tokens
+        let t3_dir = fake_home.join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let t3_payload = serde_json::json!({
+            "branch": "feat/t3-worktree",
+            "worktreePath": "/tmp/wt/alpha-feat",
+            "modelSelection": { "model": "claude-opus-4-7", "options": { "reasoningEffort": "high" } }
+        })
+        .to_string()
+        .replace('\'', "''");
+        let t3_tok_payload = serde_json::json!({
+            "turnTokenUsage": { "inputTokens": 4000, "cachedInputTokens": 1500, "cacheCreationTokens": 200, "outputTokens": 600 }
+        })
+        .to_string()
+        .replace('\'', "''");
+        let t3_cmd_payload = serde_json::json!({
+            "input": "cargo test -- TOKEN=ZkT3CmdSecret66",
+            "output": "test result: ok",
+            "exitCode": 0
+        })
+        .to_string()
+        .replace('\'', "''");
+        let t3_sql = format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT);
+             CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT);
+             CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, kind TEXT, status TEXT, created_at TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT, run_attempt_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, search_text TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('p1', 'alpha', '/tmp/ws/alpha');
+             INSERT INTO orchestration_v2_projection_threads VALUES ('t3-thr-1', 'p1', 'T3 worktree thread', 'claudeAgent', '{now_iso}', '{now_iso}', NULL, NULL, '{t3_payload}');
+             INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't3-thr-1', 1, 'running');
+             INSERT INTO orchestration_v2_projection_run_attempts VALUES ('att1', 't3-thr-1', 'r1');
+             INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr1', 't3-thr-1', 'command_approval', 'pending', '{now_iso}');
+             INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pt1', 't3-thr-1', 'att1', '{t3_tok_payload}');
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 't3-thr-1', 'r1', 'user', 0, '{old_iso}', 'Run tests on worktree', '{{}}');
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 't3-thr-1', 'r1', 'assistant', 0, '{now_iso}', 'Waiting for approval to run tests.', '{{}}');
+             INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti1', 't3-thr-1', 'r1', 1, 'command_execution', 'completed', '{t3_cmd_payload}');"
+        );
+        run_sql(&t3_db, &t3_sql)?;
+
+        // 5) Standalone Antigravity (`agy -p`) DB + brain transcript.jsonl
+        let ag_dir = fake_home.join(".gemini/antigravity");
+        let ag_conv_logs = ag_dir.join("brain/ag-cli-99/.system_generated/logs");
+        fs::create_dir_all(&ag_conv_logs)?;
+        let ag_db = ag_dir.join("conversation_summaries.db");
+        let ag_sql = format!(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT, parent_conversation_id TEXT, not_fully_idle INTEGER, killed INTEGER);
+             INSERT INTO conversation_summaries VALUES ('ag-cli-99', 'Standalone agy run', 'Checked metrics', 4, '{now_iso}', '[\"file:///tmp/ws/beta\"]', 'CASCADE_RUN_STATUS_IDLE', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'parent-root-42', 0, 0);"
+        );
+        run_sql(&ag_db, &ag_sql)?;
+        let ag_tr = [
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "created_at": old_iso,
+                "text": "Check crates/core/src/metrics.rs"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 3100,
+                "cache_read_tokens": 1100,
+                "output_tokens": 280,
+                "content": "Verified metrics collector.",
+                "tool_calls": [
+                    { "name": "read_file", "args": { "Path": "crates/core/src/metrics.rs" }, "result": "API_KEY=ZkAgyToolLeak55" }
+                ]
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(ag_conv_logs.join("transcript.jsonl"), format!("{ag_tr}\n"))?;
+
+        let store = SessionStore::open_or_create(&store_dir)?;
+        let stats = store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        assert!(
+            stats.total_sessions >= 5,
+            "expected all 5 runtimes indexed (claude, codex, droid, t3, antigravity), got {stats:?}"
+        );
+
+        // --- Feature B assertions on list_recent ---
+        let all = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        let t3_hit = all
+            .iter()
+            .find(|h| h.session_id == "t3-thr-1")
+            .expect("T3 session present");
+        assert_eq!(t3_hit.branch.as_deref(), Some("feat/t3-worktree"));
+        assert_eq!(t3_hit.worktree_path.as_deref(), Some("/tmp/wt/alpha-feat"));
+        assert_eq!(t3_hit.cwd.as_deref(), Some("/tmp/wt/alpha-feat"));
+        assert_eq!(t3_hit.model.as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(t3_hit.effort.as_deref(), Some("high"));
+        assert_eq!(t3_hit.status.as_deref(), Some("awaiting_approval"));
+        assert!(t3_hit.working);
+        assert_eq!(t3_hit.tokens.as_ref().map(|t| t.input), Some(4000));
+        assert_eq!(t3_hit.tokens.as_ref().map(|t| t.cache_read), Some(1500));
+
+        let codex_hit = all
+            .iter()
+            .find(|h| h.session_id == "codex-child-1")
+            .expect("Codex subagent present");
+        assert_eq!(codex_hit.cwd.as_deref(), Some("/tmp/ws/alpha"));
+        assert_eq!(codex_hit.branch.as_deref(), Some("feat/codex-sub"));
+        assert_eq!(codex_hit.model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(codex_hit.effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            codex_hit.parent_session_id.as_deref(),
+            Some("parent-root-42")
+        );
+        assert_eq!(codex_hit.tokens.as_ref().map(|t| t.input), Some(5000));
+
+        let droid_hit = all
+            .iter()
+            .find(|h| h.session_id == "droid-sub-1")
+            .expect("Droid subagent present");
+        assert_eq!(droid_hit.cwd.as_deref(), Some("/tmp/ws/alpha"));
+        assert_eq!(droid_hit.branch.as_deref(), Some("feat/droid-branch"));
+        assert_eq!(droid_hit.model.as_deref(), Some("droid-opus-1"));
+        assert_eq!(droid_hit.effort.as_deref(), Some("medium"));
+        assert_eq!(
+            droid_hit.parent_session_id.as_deref(),
+            Some("parent-root-42")
+        );
+        assert_eq!(droid_hit.tokens.as_ref().map(|t| t.output), Some(300));
+
+        // --- Feature D assertions: standalone Antigravity appears under --agent antigravity ---
+        let ag_list = store.list_recent(&SessionListRequest {
+            agent: Some("antigravity".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(ag_list.len(), 1, "expected standalone antigravity session");
+        assert_eq!(ag_list[0].session_id, "ag-cli-99");
+        assert_eq!(ag_list[0].cwd.as_deref(), Some("/tmp/ws/beta"));
+        assert_eq!(ag_list[0].repo, "beta");
+        assert_eq!(ag_list[0].model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(ag_list[0].effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            ag_list[0].parent_session_id.as_deref(),
+            Some("parent-root-42")
+        );
+        assert_eq!(ag_list[0].tokens.as_ref().map(|t| t.input), Some(3100));
+
+        // --- Feature C assertions: --since, --working, --parent ---
+        let working_only = store.list_recent(&SessionListRequest {
+            working_only: true,
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            working_only.iter().any(|h| h.session_id == "t3-thr-1")
+                && working_only.iter().all(|h| h.working),
+            "Feature C --working must return only active sessions: {working_only:?}"
+        );
+
+        let children = store.list_recent(&SessionListRequest {
+            parent: Some("parent-root-42".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            children.len(),
+            3,
+            "Feature C --parent must return codex + droid + antigravity children: {:?}",
+            children.iter().map(|h| &h.session_id).collect::<Vec<_>>()
+        );
+
+        let since_future = store.list_recent(&SessionListRequest {
+            since: Some(now + 3600),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            since_future.is_empty(),
+            "Feature C --since in future must return empty"
+        );
+
+        let since_recent = store.list_recent(&SessionListRequest {
+            since: Some(now - 300),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            since_recent.len() >= 4,
+            "Feature C --since recent must return updated sessions"
+        );
+
+        // --- Feature A assertions: sessions show (raw ID & full ID, pagination, tool calls, secrets redacted) ---
+        let page1 = store
+            .show(&SessionShowRequest {
+                id: "claude-s1".to_owned(), // raw session_id lookup!
+                after_turn: None,
+                limit: 2,
+                max_chars: None,
+            })?
+            .expect("claude session found");
+        assert_eq!(page1.total_turns, 3);
+        assert_eq!(page1.returned_turns, 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_after_turn, Some(2));
+        assert_eq!(page1.turns[1].tool_calls.len(), 1);
+        assert_eq!(page1.turns[1].tool_calls[0].name, "Read");
+        assert!(page1.turns[1].tool_calls[0].is_error);
+        let page1_json = serde_json::to_string(&page1)?;
+        assert!(
+            !page1_json.contains("ZkClaudeToolIn99") && !page1_json.contains("ZkClaudeToolOut88"),
+            "Feature A: secrets inside tool calls must be redacted: {page1_json}"
+        );
+
+        let page2 = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-s1".to_owned(), // full id lookup!
+                after_turn: page1.next_after_turn,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("claude page 2");
+        assert_eq!(page2.returned_turns, 1);
+        assert_eq!(page2.turns[0].turn_index, 3);
+        assert!(!page2.has_more);
+        assert_eq!(page2.next_after_turn, None);
+
+        // T3 show: verifies command_execution tool call + redaction + tokens
+        let t3_show = store
+            .show(&SessionShowRequest {
+                id: "t3::t3-thr-1".to_owned(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("t3 show");
+        assert_eq!(t3_show.total_turns, 2);
+        assert_eq!(t3_show.turns[1].tool_calls.len(), 1);
+        let t3_json = serde_json::to_string(&t3_show)?;
+        assert!(
+            !t3_json.contains("ZkT3CmdSecret66"),
+            "Feature A: T3 tool command secret must be redacted: {t3_json}"
+        );
+
+        // Codex show: verifies tool call pairing + redaction
+        let codex_show = store
+            .show(&SessionShowRequest {
+                id: "codex-child-1".to_owned(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("codex show");
+        let codex_json = serde_json::to_string(&codex_show)?;
+        assert!(
+            codex_show.turns.iter().any(|t| !t.tool_calls.is_empty()),
+            "Feature A: Codex show must include tool_calls"
+        );
+        assert!(
+            !codex_json.contains("ZkCodexToolOut77"),
+            "Feature A: Codex tool output secret must be redacted: {codex_json}"
+        );
+
+        // Antigravity show: verifies turns + tool calls + tokens + redaction
+        let ag_show = store
+            .show(&SessionShowRequest {
+                id: "antigravity::ag-cli-99".to_owned(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("antigravity show");
+        assert_eq!(ag_show.total_turns, 2);
+        assert_eq!(ag_show.turns[1].tool_calls.len(), 1);
+        assert_eq!(
+            ag_show.turns[1].tokens.as_ref().map(|t| t.input),
+            Some(3100)
+        );
+        let ag_json = serde_json::to_string(&ag_show)?;
+        assert!(
+            !ag_json.contains("ZkAgyToolLeak55"),
+            "Feature D/A: Antigravity tool output secret must be redacted: {ag_json}"
+        );
+
         Ok(())
     }
 }

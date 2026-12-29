@@ -31,7 +31,166 @@ const MAX_TURNS_PER_SESSION: usize = 60;
 /// How long to wait for the program that owns a database to finish writing to it.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTokens {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub input: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_read: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub output: u64,
+}
+
+impl SessionTokens {
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.cache_read == 0 && self.cache_write == 0 && self.output == 0
+    }
+
+    pub fn add_assign(&mut self, other: &SessionTokens) {
+        self.input = self.input.saturating_add(other.input);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.output = self.output.saturating_add(other.output);
+    }
+}
+
+fn extract_usage_tokens_json(usage: &Value) -> Option<SessionTokens> {
+    let input = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("inputTokens"))
+        .or_else(|| usage.get("prompt_tokens"))
+        .or_else(|| usage.get("input"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .or_else(|| usage.get("cached_input_tokens"))
+        .or_else(|| usage.get("cachedInputTokens"))
+        .or_else(|| usage.get("cache_read_tokens"))
+        .or_else(|| usage.get("cacheReadTokens"))
+        .or_else(|| usage.get("cache_read"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .or_else(|| usage.get("cache_write_tokens"))
+        .or_else(|| usage.get("cacheCreationTokens"))
+        .or_else(|| usage.get("cacheWriteTokens"))
+        .or_else(|| usage.get("cache_write"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("outputTokens"))
+        .or_else(|| usage.get("completion_tokens"))
+        .or_else(|| usage.get("output"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tok = SessionTokens {
+        input,
+        cache_read,
+        cache_write,
+        output,
+    };
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn normalize_status_str(raw: &str) -> Option<&'static str> {
+    let l = raw.trim().to_ascii_lowercase();
+    if l.is_empty() {
+        return None;
+    }
+    if l.contains("approval") || l.contains("permission") {
+        return Some("awaiting_approval");
+    }
+    if l.contains("awaiting_user")
+        || l.contains("waiting_for_user")
+        || l.contains("waiting_user")
+        || l.contains("user_input")
+        || l.contains("question")
+        || l == "paused"
+    {
+        return Some("awaiting_user");
+    }
+    if l.contains("error") || l.contains("failed") || l == "fail" {
+        return Some("error");
+    }
+    if l.contains("running")
+        || l == "working"
+        || l == "streaming"
+        || l == "in_progress"
+        || l == "active"
+    {
+        return Some("running");
+    }
+    if l.contains("complete")
+        || l.contains("idle")
+        || l == "done"
+        || l == "finished"
+        || l == "cancelled"
+        || l == "canceled"
+        || l == "interrupted"
+        || l == "closed"
+        || l == "archived"
+    {
+        return Some("completed");
+    }
+    None
+}
+
+fn derive_effort_from_model(model: &str) -> Option<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    for level in ["xhigh", "high", "medium", "low", "max", "minimal"] {
+        if lower.ends_with(&format!("-{level}"))
+            || lower.ends_with(&format!("({level})"))
+            || lower.ends_with(&format!(" {level}"))
+        {
+            return Some(level.to_owned());
+        }
+    }
+    None
+}
+
+fn decode_file_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    if raw_path.is_empty() {
+        return None;
+    }
+    // Percent-decode `%XX` sequences into UTF-8 bytes
+    let bytes = raw_path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&out).into_owned();
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
     pub session_id: String,
@@ -61,6 +220,24 @@ pub struct SessionRecord {
     pub is_subagent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Absolute working directory where the session runs (redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Absolute git worktree path when the session runs inside a dedicated worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// Model identifier when recorded by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Finer lifecycle status: `running`, `awaiting_approval`, `awaiting_user`, `completed`, `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Cumulative token usage across the session when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<SessionTokens>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -150,7 +327,13 @@ pub fn parse_claude_jsonl(
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let mut repo = infer_repo_from_path(parent_dir, known_repos);
+    let mut cwd_val: Option<String> = None;
     let mut branch: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut tokens = SessionTokens::default();
+    let mut last_stop_reason: Option<String> = None;
+    let mut had_error = false;
     let mut is_subagent =
         session_id.starts_with("agent-") || path.components().any(|c| c.as_os_str() == "subagents");
     let mut parent_session_id: Option<String> = if path
@@ -205,7 +388,13 @@ pub fn parse_claude_jsonl(
                 }
             }
         }
-        if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
+        if let Some(cwd) = val
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cwd_val = Some(cwd.to_owned());
             repo = infer_repo_from_path(cwd, known_repos);
         }
         if branch.is_none() {
@@ -214,6 +403,15 @@ pub fn parse_claude_jsonl(
                     branch = Some(b.to_owned());
                 }
             }
+        }
+        if let Some(eff) = val
+            .get("perTurnEffort")
+            .or_else(|| val.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effort = Some(eff.to_owned());
         }
         if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
@@ -230,6 +428,29 @@ pub fn parse_claude_jsonl(
         let Some(msg) = val.get("message") else {
             continue;
         };
+        if msg_type == "assistant" {
+            if let Some(m) = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            if let Some(sr) = msg.get("stop_reason").and_then(Value::as_str) {
+                last_stop_reason = Some(sr.to_owned());
+            }
+            if let Some(usage) = msg.get("usage").and_then(extract_usage_tokens_json) {
+                tokens.add_assign(&usage);
+            }
+        }
+        if val
+            .get("isApiErrorMessage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            had_error = true;
+        }
         let (text, touched) = extract_anthropic_message_content(msg);
         for f in touched {
             files_touched.insert(f);
@@ -246,9 +467,6 @@ pub fn parse_claude_jsonl(
             let clipped = truncate_chars(&clean_turn, 500);
             total_chars += clipped.len();
             turns.push(format!("{role_tag}: {clipped}"));
-            if turns.len() >= MAX_TURNS_PER_SESSION || total_chars >= MAX_DISTILLED_CHARS {
-                break;
-            }
         }
     }
 
@@ -256,6 +474,16 @@ pub fn parse_claude_jsonl(
         return Ok(None);
     }
 
+    let ts = parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta));
+    let recent_live = (Utc::now().timestamp() - ts).abs() <= 300;
+    let working = recent_live && last_stop_reason.as_deref() == Some("tool_use");
+    let status = if had_error {
+        Some("error".to_owned())
+    } else if working {
+        Some("running".to_owned())
+    } else {
+        Some("completed".to_owned())
+    };
     let raw_title = if first_user.is_empty() {
         format!("Claude session {session_id}")
     } else {
@@ -272,10 +500,16 @@ pub fn parse_claude_jsonl(
         None,
         branch,
         files_touched.into_iter().take(40).collect(),
-        parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
+        ts,
     );
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;
+    rec.working = working;
+    rec.status = status;
+    rec.cwd = cwd_val.map(|c| redact_secrets(&c).0);
+    rec.model = model.map(|m| redact_secrets(&m).0);
+    rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
+    rec.tokens = (!tokens.is_empty()).then_some(tokens);
     Ok(Some(rec))
 }
 
@@ -378,7 +612,12 @@ pub fn parse_codex_jsonl_with_archived(
             .unwrap_or_else(|| "codex-session".to_owned())
     });
     let mut repo = "global".to_owned();
+    let mut cwd_val: Option<String> = None;
     let mut branch: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut total_tokens: Option<SessionTokens> = None;
+    let mut summed_tokens = SessionTokens::default();
     let mut is_subagent = false;
     let mut parent_session_id: Option<String> = None;
     let mut first_user = String::new();
@@ -392,7 +631,12 @@ pub fn parse_codex_jsonl_with_archived(
         if line.is_empty() || line.len() > MAX_LINE_BYTES {
             continue;
         }
-        let is_meta = line_idx < 5 || line.contains("\"session_meta\"") || line.contains("\"cwd\"");
+        let is_meta = line_idx < 5
+            || line.contains("\"session_meta\"")
+            || line.contains("\"turn_context\"")
+            || line.contains("\"token_usage_record\"")
+            || line.contains("\"token_count\"")
+            || line.contains("\"cwd\"");
         let maybe_msg = line.contains("\"role\":\"user\"")
             || line.contains("\"role\":\"assistant\"")
             || line.contains("\"user_message\"")
@@ -418,7 +662,30 @@ pub fn parse_codex_jsonl_with_archived(
                 parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
             }
         }
-        // Codex v2 `session_meta` payload (NEVER overwrite session_id with `response_item` `msg_...` IDs!)
+        if top_type == "token_usage_record" {
+            if let Some(m) = val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            if let Some(tok) = val
+                .get("thread_token_usage")
+                .and_then(extract_usage_tokens_json)
+            {
+                total_tokens = Some(tok);
+            } else if let Some(tok) = val
+                .get("turn_token_usage")
+                .or_else(|| val.get("usage"))
+                .and_then(extract_usage_tokens_json)
+            {
+                summed_tokens.add_assign(&tok);
+            }
+            continue;
+        }
+        // Codex v2 `session_meta` / `turn_context` / `event_msg(token_count)`
         if let Some(payload) = val.get("payload") {
             if top_type == "session_meta" {
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {
@@ -427,6 +694,7 @@ pub fn parse_codex_jsonl_with_archived(
                     }
                 }
                 if payload.get("parent_thread_id").is_some()
+                    || payload.get("parent_session_id").is_some()
                     || payload.get("agent_role").is_some()
                     || payload
                         .get("source")
@@ -436,19 +704,34 @@ pub fn parse_codex_jsonl_with_archived(
                         .get("source")
                         .and_then(Value::as_object)
                         .is_some_and(|o| o.contains_key("subagent"))
+                    || payload
+                        .get("thread_source")
+                        .and_then(Value::as_object)
+                        .is_some_and(|o| o.contains_key("subagent"))
                 {
                     is_subagent = true;
                 }
                 let extracted_parent = payload
                     .get("parent_thread_id")
+                    .or_else(|| payload.get("parent_session_id"))
                     .and_then(Value::as_str)
                     .or_else(|| {
-                        payload
+                        let sub = payload
                             .get("source")
                             .and_then(|s| s.get("subagent"))
-                            .and_then(|s| s.get("thread_spawn"))
-                            .and_then(|s| s.get("parent_thread_id"))
-                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                payload.get("thread_source").and_then(|s| s.get("subagent"))
+                            });
+                        sub.and_then(|s| {
+                            s.get("thread_spawn")
+                                .and_then(|ts| {
+                                    ts.get("parent_thread_id")
+                                        .or_else(|| ts.get("parent_session_id"))
+                                })
+                                .or_else(|| s.get("parent_thread_id"))
+                                .or_else(|| s.get("parent_session_id"))
+                                .and_then(Value::as_str)
+                        })
                     })
                     .or_else(|| {
                         if is_subagent {
@@ -464,18 +747,61 @@ pub fn parse_codex_jsonl_with_archived(
                     }
                 }
             }
-            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+            if top_type == "turn_context" {
+                if let Some(m) = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    model = Some(m.to_owned());
+                }
+                if let Some(e) = payload
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    effort = Some(e.to_owned());
+                }
+            }
+            if top_type == "event_msg"
+                && payload.get("type").and_then(Value::as_str) == Some("token_count")
+            {
+                if let Some(tok) = payload
+                    .get("info")
+                    .and_then(|i| i.get("total_token_usage"))
+                    .and_then(extract_usage_tokens_json)
+                {
+                    total_tokens = Some(tok);
+                }
+            }
+            if let Some(cwd) = payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cwd_val = Some(cwd.to_owned());
                 repo = infer_repo_from_path(cwd, known_repos);
             }
             if let Some(b) = payload
                 .get("git")
                 .and_then(|g| g.get("branch"))
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 branch = Some(b.to_owned());
             }
         }
-        if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
+        if let Some(cwd) = val
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cwd_val = Some(cwd.to_owned());
             repo = infer_repo_from_path(cwd, known_repos);
         }
 
@@ -514,11 +840,11 @@ pub fn parse_codex_jsonl_with_archived(
         {
             continue;
         }
-        collect_path_mentions(&text, &mut files_touched);
         let clean = clean_turn_text(&text);
         if clean.is_empty() {
             continue;
         }
+        collect_path_mentions(&clean, &mut files_touched);
         if role == "user" && first_user.is_empty() {
             first_user = truncate_chars(&clean, 140);
         }
@@ -527,9 +853,6 @@ pub fn parse_codex_jsonl_with_archived(
             let clipped = truncate_chars(&clean, 500);
             total_chars += clipped.len();
             turns.push(format!("{tag}: {clipped}"));
-            if turns.len() >= MAX_TURNS_PER_SESSION || total_chars >= MAX_DISTILLED_CHARS {
-                break;
-            }
         }
     }
 
@@ -545,6 +868,7 @@ pub fn parse_codex_jsonl_with_archived(
         || path
             .components()
             .any(|c| c.as_os_str() == "archived_sessions");
+    let ts = parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta));
     let mut rec = finalize_record(
         format!("codex::{session_id}"),
         session_id,
@@ -556,15 +880,20 @@ pub fn parse_codex_jsonl_with_archived(
         None,
         branch,
         files_touched.into_iter().take(40).collect(),
-        parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
+        ts,
     );
     rec.archived = archived;
+    rec.status = Some("completed".to_owned());
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;
+    rec.cwd = cwd_val.map(|c| redact_secrets(&c).0);
+    rec.model = model.map(|m| redact_secrets(&m).0);
+    rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
+    rec.tokens = total_tokens.or_else(|| (!summed_tokens.is_empty()).then_some(summed_tokens));
     Ok(Some(rec))
 }
 
-/// Parse a Factory Droid `.jsonl` session file.
+/// Parse a Factory Droid `.jsonl` session file (plus optional sibling `<id>.settings.json`).
 pub fn parse_droid_jsonl(
     path: &Path,
     known_repos: &HashMap<String, String>,
@@ -584,11 +913,83 @@ pub fn parse_droid_jsonl(
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let mut repo = infer_repo_from_path(parent_dir, known_repos);
+    let mut cwd_val: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut is_subagent = false;
+    let mut parent_session_id: Option<String> = None;
+    let mut tokens = SessionTokens::default();
     let mut title = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
+
+    // Optional sibling `<stem>.settings.json` written by Factory Droid with model/effort/branch/tokens
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let settings_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{stem}.settings.json"));
+        if let Ok(raw_s) = fs::read_to_string(&settings_path) {
+            if let Ok(sv) = serde_json::from_str::<Value>(&raw_s) {
+                if let Some(c) = sv
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cwd_val = Some(c.to_owned());
+                    repo = infer_repo_from_path(c, known_repos);
+                }
+                if let Some(b) = sv
+                    .get("gitBranch")
+                    .or_else(|| sv.get("branch"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    branch = Some(b.to_owned());
+                }
+                if let Some(m) = sv
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    model = Some(m.to_owned());
+                }
+                if let Some(e) = sv
+                    .get("reasoningEffort")
+                    .or_else(|| sv.get("effort"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    effort = Some(e.to_owned());
+                }
+                if let Some(pid) = sv
+                    .get("parentSessionId")
+                    .or_else(|| sv.get("parent_session_id"))
+                    .or_else(|| sv.get("parentId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parent_session_id = Some(pid.to_owned());
+                    is_subagent = true;
+                }
+                if let Some(tok) = sv
+                    .get("tokenUsage")
+                    .or_else(|| sv.get("usage"))
+                    .and_then(extract_usage_tokens_json)
+                {
+                    tokens = tok;
+                }
+            }
+        }
+    }
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { continue };
@@ -607,8 +1008,63 @@ pub fn parse_droid_jsonl(
                     title = t.to_owned();
                 }
             }
-            if let Some(cwd) = val.get("cwd").and_then(Value::as_str) {
+            if let Some(cwd) = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cwd_val = Some(cwd.to_owned());
                 repo = infer_repo_from_path(cwd, known_repos);
+            }
+            if let Some(b) = val
+                .get("gitBranch")
+                .or_else(|| val.get("branch"))
+                .or_else(|| val.get("git").and_then(|g| g.get("branch")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                branch = Some(b.to_owned());
+            }
+            if let Some(m) = val
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            if let Some(e) = val
+                .get("reasoningEffort")
+                .or_else(|| val.get("effort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                effort = Some(e.to_owned());
+            }
+            if val
+                .get("isSubagent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || val
+                    .get("subagent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                is_subagent = true;
+            }
+            if let Some(pid) = val
+                .get("parentSessionId")
+                .or_else(|| val.get("parent_session_id"))
+                .or_else(|| val.get("parentId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != session_id)
+            {
+                parent_session_id = Some(pid.to_owned());
+                is_subagent = true;
             }
             continue;
         }
@@ -622,6 +1078,19 @@ pub fn parse_droid_jsonl(
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
         if role != "user" && role != "assistant" {
             continue;
+        }
+        if role == "assistant" {
+            if let Some(m) = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            if let Some(usage) = msg.get("usage").and_then(extract_usage_tokens_json) {
+                tokens.add_assign(&usage);
+            }
         }
         let (text, touched) = extract_anthropic_message_content(msg);
         for f in touched {
@@ -639,9 +1108,6 @@ pub fn parse_droid_jsonl(
             let clipped = truncate_chars(&clean, 500);
             total_chars += clipped.len();
             turns.push(format!("{tag}: {clipped}"));
-            if turns.len() >= MAX_TURNS_PER_SESSION || total_chars >= MAX_DISTILLED_CHARS {
-                break;
-            }
         }
     }
 
@@ -651,7 +1117,7 @@ pub fn parse_droid_jsonl(
     if title.is_empty() {
         title = format!("Droid session {session_id}");
     }
-    let rec = finalize_record(
+    let mut rec = finalize_record(
         format!("droid::{session_id}"),
         session_id,
         "droid".to_owned(),
@@ -660,10 +1126,17 @@ pub fn parse_droid_jsonl(
         turns,
         path.display().to_string(),
         None,
-        None,
+        branch,
         files_touched.into_iter().take(40).collect(),
         parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
     );
+    rec.status = Some("completed".to_owned());
+    rec.is_subagent = is_subagent || parent_session_id.is_some();
+    rec.parent_session_id = parent_session_id;
+    rec.cwd = cwd_val.map(|c| redact_secrets(&c).0);
+    rec.model = model.map(|m| redact_secrets(&m).0);
+    rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
+    rec.tokens = (!tokens.is_empty()).then_some(tokens);
     Ok(Some(rec))
 }
 
@@ -1015,8 +1488,9 @@ pub fn parse_openclaw_markdown(path: &Path, agent_name: &str) -> Result<Option<S
             .unwrap_or(&session_id),
         140,
     );
+    let (masked_trimmed, _) = redact_secrets(trimmed);
     let mut files_touched = BTreeSet::new();
-    collect_path_mentions(trimmed, &mut files_touched);
+    collect_path_mentions(&masked_trimmed, &mut files_touched);
     let ts = meta_unix_secs(&meta);
 
     let (id_prefix, agent_label) = if agent_name.eq_ignore_ascii_case("antigravity") {
@@ -1323,7 +1797,22 @@ pub fn parse_t3_sqlite_incremental(
         }
     }
     let parent_payload_expr = if has_payload_json {
-        "COALESCE(json_extract(t.payload_json, '$.parentThreadId'), json_extract(t.payload_json, '$.parent_thread_id'), '')"
+        "COALESCE(json_extract(t.payload_json, '$.lineage.parentThreadId'), json_extract(t.payload_json, '$.parentThreadId'), json_extract(t.payload_json, '$.parent_thread_id'), '')"
+    } else {
+        "''"
+    };
+    let branch_expr = if has_payload_json {
+        "COALESCE(json_extract(t.payload_json, '$.branch'), '')"
+    } else {
+        "''"
+    };
+    let worktree_expr = if has_payload_json {
+        "COALESCE(json_extract(t.payload_json, '$.worktreePath'), '')"
+    } else {
+        "''"
+    };
+    let model_sel_expr = if has_payload_json {
+        "COALESCE(json_extract(t.payload_json, '$.modelSelection'), '')"
     } else {
         "''"
     };
@@ -1337,10 +1826,77 @@ pub fn parse_t3_sqlite_incremental(
     } else {
         "0"
     };
+    let has_run_ordinal = run_cols.iter().any(|c| c == "ordinal");
+    let latest_run_status_expr = if has_runs {
+        if has_run_ordinal {
+            "COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC LIMIT 1), '')"
+        } else {
+            "COALESCE((SELECT r.status FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id ORDER BY r.rowid DESC LIMIT 1), '')"
+        }
+    } else {
+        "''"
+    };
+    let rr_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_runtime_requests");
+    let pending_req_kind_expr = if rr_cols.iter().any(|c| c == "status")
+        && rr_cols.iter().any(|c| c == "kind")
+    {
+        if rr_cols.iter().any(|c| c == "created_at") {
+            "COALESCE((SELECT rr.kind FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id AND rr.status = 'pending' ORDER BY rr.created_at DESC LIMIT 1), '')"
+        } else {
+            "COALESCE((SELECT rr.kind FROM orchestration_v2_projection_runtime_requests rr WHERE rr.thread_id = t.thread_id AND rr.status = 'pending' ORDER BY rr.rowid DESC LIMIT 1), '')"
+        }
+    } else {
+        "''"
+    };
+    let ps_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_provider_sessions");
+    let ps_model_expr = if ps_cols.iter().any(|c| c == "model")
+        && ps_cols.iter().any(|c| c == "thread_id")
+    {
+        if ps_cols.iter().any(|c| c == "updated_at") {
+            "COALESCE((SELECT ps.model FROM orchestration_v2_projection_provider_sessions ps WHERE ps.thread_id = t.thread_id AND ps.model IS NOT NULL ORDER BY ps.updated_at DESC LIMIT 1), '')"
+        } else {
+            "COALESCE((SELECT ps.model FROM orchestration_v2_projection_provider_sessions ps WHERE ps.thread_id = t.thread_id AND ps.model IS NOT NULL ORDER BY ps.rowid DESC LIMIT 1), '')"
+        }
+    } else {
+        "''"
+    };
     let thread_filter = match &target_thread_ids {
         Some(ids) => format!("AND t.thread_id IN ({})", sql_in_list(ids)),
         None => String::new(),
     };
+
+    // Pre-aggregate cumulative token usage per thread from orchestration_v2_projection_provider_turns
+    let mut t3_tokens_by_thread: HashMap<String, SessionTokens> = HashMap::new();
+    let pt_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_provider_turns");
+    if pt_cols.iter().any(|c| c == "payload_json") && pt_cols.iter().any(|c| c == "thread_id") {
+        let pt_filter = match &target_thread_ids {
+            Some(ids) => format!("WHERE thread_id IN ({})", sql_in_list(ids)),
+            None => String::new(),
+        };
+        let pt_sql = format!(
+            "SELECT thread_id, COALESCE(json_extract(payload_json, '$.turnTokenUsage'), '') AS tok_json \
+             FROM orchestration_v2_projection_provider_turns {pt_filter};"
+        );
+        if let Ok(Some(pt_rows)) = run_sqlite_json(db_path, &pt_sql) {
+            for r in pt_rows {
+                let Some(tid) = r.get("thread_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let raw_tok = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
+                if !raw_tok.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw_tok) {
+                        if let Some(tok) = extract_usage_tokens_json(&v) {
+                            t3_tokens_by_thread
+                                .entry(tid.to_owned())
+                                .or_default()
+                                .add_assign(&tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let sql = format!(
         r#"
 SELECT
@@ -1350,7 +1906,13 @@ SELECT
   COALESCE(t.updated_at, t.created_at, '') AS updated_at,
   {archived_expr} AS is_archived,
   {working_expr} AS is_working,
+  {latest_run_status_expr} AS latest_run_status,
+  {pending_req_kind_expr} AS pending_req_kind,
   {parent_payload_expr} AS parent_thread_id,
+  {branch_expr} AS branch,
+  {worktree_expr} AS worktree_path,
+  {model_sel_expr} AS model_selection_json,
+  {ps_model_expr} AS ps_model,
   COALESCE(p.title, '') AS project_title,
   COALESCE(p.workspace_root, '') AS workspace_root,
   m.role,
@@ -1379,6 +1941,12 @@ ORDER BY t.thread_id, m.created_at;
         title: String,
         provider: String,
         repo: String,
+        cwd: Option<String>,
+        worktree_path: Option<String>,
+        branch: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        status: Option<String>,
         updated_at: i64,
         archived: bool,
         working: bool,
@@ -1403,7 +1971,17 @@ ORDER BY t.thread_id, m.created_at;
             let ws = row
                 .get("workspace_root")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or("");
+            let wt = row
+                .get("worktree_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let cwd = wt
+                .clone()
+                .or_else(|| (!ws.is_empty()).then(|| ws.to_owned()));
             let proj_title = row
                 .get("project_title")
                 .and_then(Value::as_str)
@@ -1415,6 +1993,56 @@ ORDER BY t.thread_id, m.created_at;
             } else {
                 "global".to_owned()
             };
+            let branch = row
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut model: Option<String> = None;
+            let mut effort: Option<String> = None;
+            let ms_raw = row
+                .get("model_selection_json")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !ms_raw.is_empty() {
+                if let Ok(ms_val) = serde_json::from_str::<Value>(ms_raw) {
+                    model = ms_val
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    effort = ms_val
+                        .get("options")
+                        .and_then(|o| {
+                            o.get("reasoningEffort")
+                                .or_else(|| o.get("effort"))
+                                .or_else(|| o.get("reasoning_effort"))
+                                .and_then(Value::as_str)
+                        })
+                        .or_else(|| {
+                            ms_val
+                                .get("reasoningEffort")
+                                .or_else(|| ms_val.get("effort"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            if model.is_none() {
+                model = row
+                    .get("ps_model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if effort.is_none() {
+                effort = model.as_deref().and_then(derive_effort_from_model);
+            }
             let ts = row
                 .get("updated_at")
                 .and_then(Value::as_str)
@@ -1422,8 +2050,27 @@ ORDER BY t.thread_id, m.created_at;
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0);
             let archived = row.get("is_archived").and_then(Value::as_i64).unwrap_or(0) != 0;
-            let working =
-                !archived && row.get("is_working").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let run_working = row.get("is_working").and_then(Value::as_i64).unwrap_or(0) != 0;
+            let pending_req = row
+                .get("pending_req_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let latest_run_status = row
+                .get("latest_run_status")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let status_str = if !archived && !pending_req.is_empty() {
+                normalize_status_str(pending_req).unwrap_or("awaiting_user")
+            } else if !archived && run_working {
+                "running"
+            } else {
+                normalize_status_str(latest_run_status).unwrap_or("completed")
+            };
+            let working = !archived
+                && matches!(
+                    status_str,
+                    "running" | "awaiting_approval" | "awaiting_user"
+                );
             let parent_thread_id = subagent_parent_map.get(tid).cloned().or_else(|| {
                 row.get("parent_thread_id")
                     .and_then(Value::as_str)
@@ -1443,6 +2090,12 @@ ORDER BY t.thread_id, m.created_at;
                     .unwrap_or("t3")
                     .to_owned(),
                 repo,
+                cwd,
+                worktree_path: wt,
+                branch,
+                model,
+                effort,
+                status: Some(status_str.to_owned()),
                 updated_at: ts,
                 archived,
                 working,
@@ -1487,14 +2140,20 @@ ORDER BY t.thread_id, m.created_at;
             acc.turns,
             format!("{}#thread:{tid}", db_path.display()),
             None,
-            None,
+            acc.branch,
             acc.files.into_iter().take(40).collect(),
             acc.updated_at,
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
+        rec.status = acc.status;
         rec.is_subagent = is_subagent;
         rec.parent_session_id = acc.parent_thread_id;
+        rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
+        rec.worktree_path = acc.worktree_path.map(|w| redact_secrets(&w).0);
+        rec.model = acc.model.map(|m| redact_secrets(&m).0);
+        rec.effort = acc.effort;
+        rec.tokens = t3_tokens_by_thread.remove(&tid).filter(|t| !t.is_empty());
         out.push(rec);
     }
     let max_ts = out
@@ -1581,6 +2240,47 @@ pub fn parse_hermes_sqlite_incremental(
     } else {
         "''"
     };
+    let cwd_expr = match (has("cwd"), has("git_repo_root")) {
+        (true, true) => "COALESCE(NULLIF(s.cwd, ''), s.git_repo_root, '')",
+        (true, false) => "COALESCE(s.cwd, '')",
+        (false, true) => "COALESCE(s.git_repo_root, '')",
+        (false, false) => "''",
+    };
+    let model_expr = if has("model") {
+        "COALESCE(s.model, '')"
+    } else {
+        "''"
+    };
+    let model_cfg_expr = if has("model_config") {
+        "COALESCE(s.model_config, '')"
+    } else {
+        "''"
+    };
+    let end_reason_expr = if has("end_reason") {
+        "COALESCE(s.end_reason, '')"
+    } else {
+        "''"
+    };
+    let in_tok_expr = if has("input_tokens") {
+        "CAST(COALESCE(s.input_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let out_tok_expr = if has("output_tokens") {
+        "CAST(COALESCE(s.output_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let cr_tok_expr = if has("cache_read_tokens") {
+        "CAST(COALESCE(s.cache_read_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let cw_tok_expr = if has("cache_write_tokens") {
+        "CAST(COALESCE(s.cache_write_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
     let whatsapp_filter = if has("source") {
         "AND LOWER(COALESCE(s.source, '')) NOT LIKE 'whatsapp%'"
     } else {
@@ -1650,7 +2350,15 @@ SELECT
   {parent_expr} AS parent_session_id,
   {title_expr} AS title,
   {repo_expr} AS repo_path,
+  {cwd_expr} AS cwd_path,
   {branch_expr} AS branch,
+  {model_expr} AS model,
+  {model_cfg_expr} AS model_config,
+  {end_reason_expr} AS end_reason,
+  {in_tok_expr} AS input_tokens,
+  {cr_tok_expr} AS cache_read_tokens,
+  {cw_tok_expr} AS cache_write_tokens,
+  {out_tok_expr} AS output_tokens,
   {ts_expr} AS updated_at,
   {archived_expr} AS is_archived,
   {ended_null_expr} AS is_open,
@@ -1679,7 +2387,12 @@ ORDER BY s.id, m.id;
         parent_session_id: Option<String>,
         title: String,
         repo: String,
+        cwd: Option<String>,
         branch: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        end_reason: String,
+        tokens: SessionTokens,
         updated_at: i64,
         archived: bool,
         is_open: bool,
@@ -1701,6 +2414,12 @@ ORDER BY s.id, m.id;
         }
         let acc = by_session.entry(sid.to_owned()).or_insert_with(|| {
             let rp = row.get("repo_path").and_then(Value::as_str).unwrap_or("");
+            let cwd = row
+                .get("cwd_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let repo = if !rp.is_empty() {
                 infer_repo_from_path(rp, known_repos)
             } else {
@@ -1709,8 +2428,45 @@ ORDER BY s.id, m.id;
             let b = row
                 .get("branch")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let model = row
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let effort = row
+                .get("model_config")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| {
+                    v.get("reasoning_effort")
+                        .or_else(|| v.get("reasoningEffort"))
+                        .or_else(|| v.get("effort"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| model.as_deref().and_then(derive_effort_from_model));
+            let tokens = SessionTokens {
+                input: row.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                cache_read: row
+                    .get("cache_read_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cache_write: row
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output: row
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            };
             let raw_ts = row.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
             let ts = if raw_ts > 10_000_000_000 {
                 raw_ts / 1000
@@ -1738,7 +2494,16 @@ ORDER BY s.id, m.id;
                     .unwrap_or("")
                     .to_owned(),
                 repo,
+                cwd,
                 branch: b,
+                model,
+                effort,
+                end_reason: row
+                    .get("end_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                tokens,
                 updated_at: ts,
                 archived,
                 is_open,
@@ -1779,6 +2544,15 @@ ORDER BY s.id, m.id;
             None => (format!("hermes::{sid}"), format!("hermes/{}", acc.src)),
         };
         let working = !acc.archived && acc.is_open && (now_ts - acc.updated_at).abs() <= 900;
+        let status = if normalize_status_str(&acc.end_reason) == Some("error") {
+            Some("error".to_owned())
+        } else if working {
+            Some("running".to_owned())
+        } else if !acc.archived && acc.is_open {
+            Some("awaiting_user".to_owned())
+        } else {
+            Some("completed".to_owned())
+        };
         let is_subagent =
             acc.parent_session_id.is_some() || acc.src.to_ascii_lowercase().contains("subagent");
         let mut rec = finalize_record(
@@ -1796,8 +2570,13 @@ ORDER BY s.id, m.id;
         );
         rec.archived = acc.archived;
         rec.working = working;
+        rec.status = status;
         rec.is_subagent = is_subagent;
         rec.parent_session_id = acc.parent_session_id;
+        rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
+        rec.model = acc.model.map(|m| redact_secrets(&m).0);
+        rec.effort = acc.effort;
+        rec.tokens = (!acc.tokens.is_empty()).then_some(acc.tokens);
         out.push(rec);
     }
     let max_ts = out
@@ -2442,6 +3221,11 @@ WHERE session_id IS NOT NULL {win_filter};
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
+        rec.status = Some(if acc.working {
+            "running".to_owned()
+        } else {
+            "completed".to_owned()
+        });
         rec.is_subagent = acc.is_subagent || acc.parent_session_id.is_some();
         rec.parent_session_id = acc.parent_session_id;
         out.push(rec);
@@ -2479,10 +3263,64 @@ pub fn parse_aginus_sqlite_incremental(
     if cols.is_empty() {
         return Ok(IncrementalDbBatch::default());
     }
-    let status_expr = if cols.iter().any(|c| c == "status") {
+    let has = |name: &str| cols.iter().any(|c| c == name);
+    let status_expr = if has("status") {
         "COALESCE(s.status, '')"
     } else {
         "''"
+    };
+    let cwd_expr = match (has("cwd"), has("workspace_root")) {
+        (true, true) => "COALESCE(NULLIF(s.cwd, ''), s.workspace_root, '')",
+        (true, false) => "COALESCE(s.cwd, '')",
+        (false, true) => "COALESCE(s.workspace_root, '')",
+        (false, false) => "''",
+    };
+    let wt_expr = if has("worktree_path") {
+        "COALESCE(s.worktree_path, '')"
+    } else {
+        "''"
+    };
+    let branch_expr = match (has("branch"), has("git_branch")) {
+        (true, true) => "COALESCE(NULLIF(s.branch, ''), s.git_branch, '')",
+        (true, false) => "COALESCE(s.branch, '')",
+        (false, true) => "COALESCE(s.git_branch, '')",
+        (false, false) => "''",
+    };
+    let model_expr = if has("model") {
+        "COALESCE(s.model, '')"
+    } else {
+        "''"
+    };
+    let effort_expr = match (has("effort"), has("reasoning_effort")) {
+        (true, true) => "COALESCE(NULLIF(s.effort, ''), s.reasoning_effort, '')",
+        (true, false) => "COALESCE(s.effort, '')",
+        (false, true) => "COALESCE(s.reasoning_effort, '')",
+        (false, false) => "''",
+    };
+    let parent_expr = if has("parent_session_id") {
+        "COALESCE(s.parent_session_id, '')"
+    } else {
+        "''"
+    };
+    let in_tok_expr = if has("input_tokens") {
+        "CAST(COALESCE(s.input_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let cr_tok_expr = if has("cache_read_tokens") {
+        "CAST(COALESCE(s.cache_read_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let cw_tok_expr = if has("cache_write_tokens") {
+        "CAST(COALESCE(s.cache_write_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
+    };
+    let out_tok_expr = if has("output_tokens") {
+        "CAST(COALESCE(s.output_tokens, 0) AS INTEGER)"
+    } else {
+        "0"
     };
     let mut full_replace = true;
     let mut deleted_ids: Vec<String> = Vec::new();
@@ -2544,6 +3382,16 @@ SELECT
   COALESCE(s.title, '') AS title,
   COALESCE(s.summary, '') AS summary,
   {status_expr} AS status,
+  {cwd_expr} AS cwd,
+  {wt_expr} AS worktree_path,
+  {branch_expr} AS branch,
+  {model_expr} AS model,
+  {effort_expr} AS effort,
+  {parent_expr} AS parent_session_id,
+  {in_tok_expr} AS input_tokens,
+  {cr_tok_expr} AS cache_read_tokens,
+  {cw_tok_expr} AS cache_write_tokens,
+  {out_tok_expr} AS output_tokens,
   CAST(COALESCE(s.updated_at, s.created_at, 0) AS INTEGER) AS updated_at,
   COALESCE(m.role, '') AS role,
   COALESCE(m.content, '') AS msg_text
@@ -2567,6 +3415,14 @@ ORDER BY s.id, m.created_at;
         bot_id: String,
         title: String,
         summary: String,
+        cwd: Option<String>,
+        worktree_path: Option<String>,
+        branch: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        parent_session_id: Option<String>,
+        tokens: SessionTokens,
+        status: Option<String>,
         archived: bool,
         working: bool,
         updated_at: i64,
@@ -2581,17 +3437,44 @@ ORDER BY s.id, m.created_at;
             continue;
         };
         let acc = by_session.entry(sid.to_owned()).or_insert_with(|| {
-            let status = row
+            let status_raw = row
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let archived = matches!(status.as_str(), "archived" | "deleted" | "closed");
+            let archived = matches!(status_raw.as_str(), "archived" | "deleted" | "closed");
+            let norm_status = normalize_status_str(&status_raw).unwrap_or("completed");
             let working = !archived
                 && matches!(
-                    status.as_str(),
-                    "running" | "working" | "streaming" | "in_progress"
+                    norm_status,
+                    "running" | "awaiting_approval" | "awaiting_user"
                 );
+            let model = row
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let effort = row
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| model.as_deref().and_then(derive_effort_from_model));
+            let wt = row
+                .get("worktree_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let cwd = wt.clone().or_else(|| {
+                row.get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
             Acc {
                 bot_id: row
                     .get("bot_id")
@@ -2608,6 +3491,38 @@ ORDER BY s.id, m.created_at;
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
+                cwd,
+                worktree_path: wt,
+                branch: row
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                model,
+                effort,
+                parent_session_id: row
+                    .get("parent_session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != sid)
+                    .map(str::to_owned),
+                tokens: SessionTokens {
+                    input: row.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cache_read: row
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cache_write: row
+                        .get("cache_write_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    output: row
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                },
+                status: Some(norm_status.to_owned()),
                 archived,
                 working,
                 updated_at: row.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
@@ -2646,21 +3561,35 @@ ORDER BY s.id, m.created_at;
         } else {
             acc.updated_at
         };
+        let repo = acc
+            .cwd
+            .as_deref()
+            .map(|c| infer_repo_from_path(c, &HashMap::new()))
+            .filter(|r| r != "global")
+            .unwrap_or_else(|| "aginus".to_owned());
         let mut rec = finalize_record(
             format!("aginus::{}::{sid}", acc.bot_id),
             sid.clone(),
             format!("aginus/{}", acc.bot_id),
-            "aginus".to_owned(),
+            repo,
             truncate_chars(&acc.title, 140),
             acc.turns,
             format!("{}#session:{sid}", db_path.display()),
             None,
-            None,
+            acc.branch,
             acc.files.into_iter().take(30).collect(),
             ts,
         );
         rec.archived = acc.archived;
         rec.working = acc.working;
+        rec.status = acc.status;
+        rec.is_subagent = acc.parent_session_id.is_some();
+        rec.parent_session_id = acc.parent_session_id;
+        rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
+        rec.worktree_path = acc.worktree_path.map(|w| redact_secrets(&w).0);
+        rec.model = acc.model.map(|m| redact_secrets(&m).0);
+        rec.effort = acc.effort;
+        rec.tokens = (!acc.tokens.is_empty()).then_some(acc.tokens);
         out.push(rec);
     }
     let max_ts = out
@@ -2676,6 +3605,446 @@ ORDER BY s.id, m.created_at;
         max_ts,
         row_stamps,
     })
+}
+
+/// Row-level incremental **Antigravity** standalone SQLite parser (`~/.gemini/antigravity/conversation_summaries.db`,
+/// `~/.gemini/antigravity-cli/conversation_summaries.db`, `~/.gemini/antigravity-ide/conversation_summaries.db`)
+/// combined with `<db_dir>/brain/<id>/.system_generated/logs/transcript.jsonl` for turns, model, and tokens.
+pub fn parse_antigravity_sqlite_incremental(
+    db_path: &Path,
+    known_repos: &HashMap<String, String>,
+    since_ts: Option<i64>,
+    prev_row_stamps: Option<&HashMap<String, String>>,
+) -> Result<IncrementalDbBatch> {
+    if !db_path.is_file() {
+        return Ok(IncrementalDbBatch::default());
+    }
+    let cols = sqlite_table_columns(db_path, "conversation_summaries");
+    if cols.is_empty() {
+        return Ok(IncrementalDbBatch::default());
+    }
+    let has = |c: &str| cols.iter().any(|x| x == c);
+    let status_expr = if has("status") {
+        "COALESCE(status, '')"
+    } else {
+        "''"
+    };
+    let parent_expr = if has("parent_conversation_id") {
+        "COALESCE(parent_conversation_id, '')"
+    } else {
+        "''"
+    };
+    let idle_expr = if has("not_fully_idle") {
+        "COALESCE(not_fully_idle, 0)"
+    } else {
+        "0"
+    };
+    let killed_expr = if has("killed") {
+        "COALESCE(killed, 0)"
+    } else {
+        "0"
+    };
+    let ws_expr = if has("workspace_uris") {
+        "COALESCE(workspace_uris, '')"
+    } else {
+        "''"
+    };
+
+    let meta_sql = format!(
+        "SELECT conversation_id, COALESCE(last_modified_time, '') AS upd, {status_expr} AS status, \
+         COALESCE(step_count, 0) AS steps, {idle_expr} AS not_idle, {killed_expr} AS killed \
+         FROM conversation_summaries;"
+    );
+    let mut full_replace = true;
+    let mut deleted_ids: Vec<String> = Vec::new();
+    let mut target_cids: Option<Vec<String>> = None;
+    let mut row_stamps: HashMap<String, String> = HashMap::new();
+
+    if let Some(mrows) = run_sqlite_json(db_path, &meta_sql)? {
+        let mut changed: Vec<String> = Vec::new();
+        for r in mrows {
+            let Some(cid) = r.get("conversation_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let upd = r.get("upd").and_then(Value::as_str).unwrap_or("");
+            let st = r.get("status").and_then(Value::as_str).unwrap_or("");
+            let steps = r.get("steps").and_then(Value::as_i64).unwrap_or(0);
+            let idle = r.get("not_idle").and_then(Value::as_i64).unwrap_or(0);
+            let killed = r.get("killed").and_then(Value::as_i64).unwrap_or(0);
+            let rec_id = format!("antigravity::{cid}");
+            let stamp = format!("{upd}|{st}|{steps}|{idle}|{killed}");
+            if let Some(prev) = prev_row_stamps {
+                if prev.get(&rec_id).map(String::as_str) != Some(stamp.as_str()) {
+                    changed.push(cid.to_owned());
+                }
+            }
+            row_stamps.insert(rec_id, stamp);
+        }
+        if let Some(prev) = prev_row_stamps {
+            for pid in prev.keys() {
+                if !row_stamps.contains_key(pid) {
+                    deleted_ids.push(pid.clone());
+                }
+            }
+            if changed.is_empty() {
+                return Ok(IncrementalDbBatch {
+                    full_replace: false,
+                    records: Vec::new(),
+                    deleted_ids,
+                    max_ts: since_ts.unwrap_or(0),
+                    row_stamps,
+                });
+            }
+            if changed.len() <= 200 {
+                full_replace = false;
+                target_cids = Some(changed);
+            }
+        }
+    }
+
+    // Optional parent links from conversation_parents table
+    let mut parent_map: HashMap<String, String> = HashMap::new();
+    if !sqlite_table_columns(db_path, "conversation_parents").is_empty() {
+        if let Ok(Some(prows)) = run_sqlite_json(
+            db_path,
+            "SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id != '';",
+        ) {
+            for r in prows {
+                if let (Some(c), Some(p)) = (
+                    r.get("conversation_id").and_then(Value::as_str),
+                    r.get("parent_id").and_then(Value::as_str),
+                ) {
+                    if !c.is_empty() && !p.is_empty() && c != p {
+                        parent_map.insert(c.to_owned(), p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional archived flag + text snippets from conversations_fts
+    let mut fts_archived: HashMap<String, bool> = HashMap::new();
+    let mut fts_snippets: HashMap<String, Vec<String>> = HashMap::new();
+    let fts_cols = sqlite_table_columns(db_path, "conversations_fts");
+    if !fts_cols.is_empty() {
+        let fts_filter = match &target_cids {
+            Some(ids) => format!("WHERE conversation_id IN ({})", sql_in_list(ids)),
+            None => String::new(),
+        };
+        let fts_sql = format!(
+            "SELECT conversation_id, COALESCE(archived, 0) AS archived, \
+             COALESCE(user_body, '') AS user_body, COALESCE(agent_body, '') AS agent_body \
+             FROM conversations_fts {fts_filter} ORDER BY chunk_index;"
+        );
+        if let Ok(Some(frows)) = run_sqlite_json(db_path, &fts_sql) {
+            for r in frows {
+                let Some(cid) = r.get("conversation_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if r.get("archived").and_then(Value::as_i64).unwrap_or(0) != 0 {
+                    fts_archived.insert(cid.to_owned(), true);
+                }
+                let entry = fts_snippets.entry(cid.to_owned()).or_default();
+                if entry.len() < 20 {
+                    let ub =
+                        clean_turn_text(r.get("user_body").and_then(Value::as_str).unwrap_or(""));
+                    if !ub.is_empty() {
+                        entry.push(format!("U: {}", truncate_chars(&ub, 500)));
+                    }
+                    let ab =
+                        clean_turn_text(r.get("agent_body").and_then(Value::as_str).unwrap_or(""));
+                    if !ab.is_empty() {
+                        entry.push(format!("A: {}", truncate_chars(&ab, 500)));
+                    }
+                }
+            }
+        }
+    }
+
+    let cid_filter = match &target_cids {
+        Some(ids) => format!("WHERE conversation_id IN ({})", sql_in_list(ids)),
+        None => String::new(),
+    };
+    let sql = format!(
+        "SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, \
+         COALESCE(step_count, 0) AS step_count, COALESCE(last_modified_time, '') AS upd, \
+         {ws_expr} AS workspace_uris, {status_expr} AS status, {parent_expr} AS parent_id, \
+         {idle_expr} AS not_idle, {killed_expr} AS killed \
+         FROM conversation_summaries {cid_filter};"
+    );
+    let Some(rows) = run_sqlite_json(db_path, &sql)? else {
+        return Ok(IncrementalDbBatch {
+            full_replace,
+            records: Vec::new(),
+            deleted_ids,
+            max_ts: since_ts.unwrap_or(0),
+            row_stamps,
+        });
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(cid) = row.get("conversation_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let raw_title = row
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_preview = row
+            .get("preview")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let step_count = row.get("step_count").and_then(Value::as_i64).unwrap_or(0);
+
+        // Parse workspace_uris JSON array (e.g. `["file:///path/to/repo"]`)
+        let ws_raw = row
+            .get("workspace_uris")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cwd: Option<String> = serde_json::from_str::<Value>(ws_raw)
+            .ok()
+            .and_then(|v| {
+                v.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .and_then(decode_file_uri)
+            })
+            .or_else(|| {
+                (!ws_raw.trim().is_empty() && !ws_raw.trim().starts_with('['))
+                    .then(|| decode_file_uri(ws_raw))
+                    .flatten()
+            });
+        let repo = cwd
+            .as_deref()
+            .map(|c| infer_repo_from_path(c, known_repos))
+            .unwrap_or_else(|| "global".to_owned());
+
+        // Inspect optional transcript.jsonl for turns, model, tokens, files_touched, and timestamp
+        let tr_path = super::turns::antigravity_transcript_path(db_path, cid);
+        let mut turns: Vec<String> = Vec::new();
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        let mut model: Option<String> = None;
+        let mut tokens = SessionTokens::default();
+        let mut tr_ts: Option<i64> = None;
+        let mut first_user = String::new();
+        let mut total_chars = 0usize;
+
+        if tr_path.is_file() {
+            if let Ok(file) = File::open(&tr_path) {
+                let reader = BufReader::with_capacity(32 * 1024, file);
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else { continue };
+                    if line.is_empty() || line.len() > MAX_LINE_BYTES {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(ts_s) = v.get("created_at").and_then(Value::as_str) {
+                        if let Ok(dt) = DateTime::parse_from_rfc3339(ts_s) {
+                            let t = dt.timestamp();
+                            tr_ts = Some(tr_ts.map_or(t, |cur| cur.max(t)));
+                        }
+                    }
+                    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "USER_INPUT" => {
+                            let txt = v
+                                .get("text")
+                                .or_else(|| v.get("content"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let clean = clean_turn_text(txt);
+                            if !clean.is_empty() {
+                                collect_path_mentions(&clean, &mut files);
+                                if first_user.is_empty() {
+                                    first_user = truncate_chars(&clean, 140);
+                                }
+                                if turns.len() < MAX_TURNS_PER_SESSION
+                                    && total_chars < MAX_DISTILLED_CHARS
+                                {
+                                    let clipped = truncate_chars(&clean, 500);
+                                    total_chars += clipped.len();
+                                    turns.push(format!("U: {clipped}"));
+                                }
+                            }
+                        }
+                        "PLANNER_RESPONSE" => {
+                            if let Some(m) = v
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                model = Some(m.to_owned());
+                            }
+                            let tok = SessionTokens {
+                                input: v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                                cache_read: v
+                                    .get("cache_read_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                cache_write: v
+                                    .get("cache_write_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                output: v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            };
+                            tokens.add_assign(&tok);
+                            let txt = v
+                                .get("response")
+                                .or_else(|| v.get("content"))
+                                .or_else(|| v.get("text"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let clean = clean_turn_text(txt);
+                            if !clean.is_empty() {
+                                collect_path_mentions(&clean, &mut files);
+                                if turns.len() < MAX_TURNS_PER_SESSION
+                                    && total_chars < MAX_DISTILLED_CHARS
+                                {
+                                    let clipped = truncate_chars(&clean, 500);
+                                    total_chars += clipped.len();
+                                    turns.push(format!("A: {clipped}"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if turns.is_empty() {
+            if let Some(fts_turns) = fts_snippets.remove(cid) {
+                for t in fts_turns {
+                    collect_path_mentions(&t, &mut files);
+                    turns.push(t);
+                }
+            }
+        }
+        if turns.is_empty() && !raw_preview.is_empty() {
+            let clean_prev = clean_turn_text(raw_preview);
+            if !clean_prev.is_empty() {
+                collect_path_mentions(&clean_prev, &mut files);
+                turns.push(format!("A: {}", truncate_chars(&clean_prev, 500)));
+            }
+        }
+        if turns.is_empty() && !raw_title.is_empty() {
+            let clean_t = clean_turn_text(raw_title);
+            if !clean_t.is_empty() {
+                turns.push(format!("U: {}", truncate_chars(&clean_t, 500)));
+            }
+        }
+        if turns.is_empty() && step_count <= 0 {
+            // Skip completely empty placeholder conversations
+            continue;
+        }
+        if turns.is_empty() {
+            turns.push(format!("U: Antigravity session {cid}"));
+        }
+
+        let upd_raw = row.get("upd").and_then(Value::as_str).unwrap_or("").trim();
+        // Antigravity stores `2026-12-29 06:42:07.282933+00:00` (space separator) or RFC3339
+        let parsed_upd = DateTime::parse_from_rfc3339(upd_raw)
+            .or_else(|_| DateTime::parse_from_rfc3339(&upd_raw.replace(' ', "T")))
+            .ok()
+            .map(|dt| dt.timestamp())
+            .filter(|&t| t > 946_684_800); // ignore Go zero-time 0001-01-01
+        let ts = tr_ts.or(parsed_upd).unwrap_or_else(|| {
+            fs::metadata(db_path)
+                .map(|m| meta_unix_secs(&m))
+                .unwrap_or(0)
+        });
+
+        let title_clean = clean_turn_text(raw_title);
+        let title = if !title_clean.is_empty() {
+            title_clean
+        } else if !first_user.is_empty() {
+            first_user
+        } else {
+            format!("Antigravity session {cid}")
+        };
+
+        let status_raw = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let not_idle = row.get("not_idle").and_then(Value::as_i64).unwrap_or(0) != 0;
+        let killed = row.get("killed").and_then(Value::as_i64).unwrap_or(0) != 0;
+        let archived = fts_archived.get(cid).copied().unwrap_or(false);
+        let norm_status = if killed {
+            "completed"
+        } else if let Some(s) = normalize_status_str(status_raw) {
+            if s == "completed" && not_idle && !archived {
+                "running"
+            } else {
+                s
+            }
+        } else if not_idle && !archived {
+            "running"
+        } else {
+            "completed"
+        };
+        let working = !archived
+            && matches!(
+                norm_status,
+                "running" | "awaiting_approval" | "awaiting_user"
+            );
+        let parent_session_id = parent_map.get(cid).cloned().or_else(|| {
+            row.get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != cid)
+                .map(str::to_owned)
+        });
+        let effort = model.as_deref().and_then(derive_effort_from_model);
+
+        let mut rec = finalize_record(
+            format!("antigravity::{cid}"),
+            cid.to_owned(),
+            "antigravity".to_owned(),
+            repo,
+            truncate_chars(&title, 140),
+            turns,
+            format!("{}#conv:{cid}", db_path.display()),
+            None,
+            None,
+            files.into_iter().take(40).collect(),
+            ts,
+        );
+        rec.archived = archived;
+        rec.working = working;
+        rec.status = Some(norm_status.to_owned());
+        rec.is_subagent = parent_session_id.is_some();
+        rec.parent_session_id = parent_session_id;
+        rec.cwd = cwd.map(|c| redact_secrets(&c).0);
+        rec.model = model.map(|m| redact_secrets(&m).0);
+        rec.effort = effort;
+        rec.tokens = (!tokens.is_empty()).then_some(tokens);
+        out.push(rec);
+    }
+
+    let max_ts = out
+        .iter()
+        .map(|r| r.timestamp)
+        .max()
+        .unwrap_or(0)
+        .max(since_ts.unwrap_or(0));
+    Ok(IncrementalDbBatch {
+        full_replace,
+        records: out,
+        deleted_ids,
+        max_ts,
+        row_stamps,
+    })
+}
+
+pub(super) fn sqlite_table_columns_pub(db_path: &Path, table: &str) -> Vec<String> {
+    sqlite_table_columns(db_path, table)
+}
+
+pub(super) fn query_sqlite_json_pub(db_path: &Path, sql: &str) -> Result<Option<Vec<Value>>> {
+    run_sqlite_json(db_path, sql)
 }
 
 fn sqlite_table_columns(db_path: &Path, table: &str) -> Vec<String> {
@@ -2966,6 +4335,14 @@ fn clean_turn_text(raw: &str) -> String {
     masked.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(super) fn clean_turn_text_pub(raw: &str) -> String {
+    clean_turn_text(raw)
+}
+
+pub(super) fn collect_path_mentions_pub(text: &str, out: &mut BTreeSet<String>) {
+    collect_path_mentions(text, out);
+}
+
 fn collect_path_mentions(text: &str, out: &mut BTreeSet<String>) {
     for token in text
         .split(|c: char| c.is_whitespace() || matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ';'))
@@ -2977,6 +4354,8 @@ fn collect_path_mentions(text: &str, out: &mut BTreeSet<String>) {
             && token.len() >= 5
             && token.len() <= 140
             && !token.starts_with("http")
+            && !token.contains("://")
+            && !token.contains('@')
             && [
                 ".rs", ".ts", ".tsx", ".js", ".py", ".swift", ".md", ".toml", ".json", ".sql",
                 ".sh",
@@ -3007,8 +4386,24 @@ fn finalize_record(
     let joined = turns.join("\n");
     let (clean_title, r1) = redact_secrets(&raw_title);
     let (clean_body, r2) = redact_secrets(&truncate_chars(&joined, MAX_DISTILLED_CHARS));
+    let mut r3 = false;
+    let clean_branch = branch.map(|b| {
+        let (masked, did) = redact_secrets(&b);
+        r3 |= did;
+        masked
+    });
+    let clean_files: Vec<String> = files_touched
+        .into_iter()
+        .filter(|p| !p.contains("://") && !p.contains('@'))
+        .map(|p| {
+            let (masked, did) = redact_secrets(&p);
+            r3 |= did;
+            masked
+        })
+        .collect();
     let was_redacted = r1
         || r2
+        || r3
         || clean_title.contains("[REDACTED_SECRET]")
         || clean_body.contains("[REDACTED_SECRET]");
     // Use ` · ` (not ` | `) to join lines in `summary` so Markdown tables inside one turn
@@ -3027,8 +4422,8 @@ fn finalize_record(
         transcript: clean_body,
         source_path,
         checkpoint_id,
-        branch,
-        files_touched,
+        branch: clean_branch,
+        files_touched: clean_files,
         timestamp,
         timestamp_iso,
         turn_count,
@@ -3037,6 +4432,12 @@ fn finalize_record(
         working: false,
         is_subagent: false,
         parent_session_id: None,
+        cwd: None,
+        worktree_path: None,
+        model: None,
+        effort: None,
+        status: None,
+        tokens: None,
     }
 }
 

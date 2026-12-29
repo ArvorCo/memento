@@ -159,3 +159,15 @@ pub struct SearchSessionsToolRequest {
     pub before: Option<String>,
     pub limit: Option<usize>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShowSessionToolRequest {
+    /// Full session record id (e.g. `t3::...`, `codex::...`) or raw session_id
+    pub id: String,
+    /// Return only turns after this 1-based turn_index (for live tailing)
+    pub after_turn: Option<usize>,
+    /// Max turns to return in this page (default 20, max 100)
+    pub limit: Option<usize>,
+    /// Max character budget for returned turns (default 32000)
+    pub max_chars: Option<usize>,
+}

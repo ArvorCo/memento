@@ -492,18 +492,44 @@ pub enum SessionsSubcommand {
         /// Only include sessions active within the last N days
         #[arg(long)]
         recent: Option<u64>,
+        /// Only include sessions updated at or after this Unix timestamp (seconds UTC)
+        #[arg(long)]
+        since: Option<i64>,
         /// Filter by repository name or absolute path
         #[arg(long)]
         repo: Option<String>,
-        /// Filter by agent runtime (hermes, t3, aginus, entire, claude, codex, droid, pi, openclaw)
+        /// Filter by agent runtime (hermes, t3, aginus, entire, claude, codex, droid, pi, openclaw, antigravity)
         #[arg(long)]
         agent: Option<String>,
+        /// Only include sessions that are currently working/active
+        #[arg(long, default_value_t = false)]
+        working: bool,
+        /// Only include child sessions of this parent session ID
+        #[arg(long)]
+        parent: Option<String>,
         /// Exclude archived sessions
         #[arg(long, default_value_t = false)]
         hide_archived: bool,
         /// Max sessions to return
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+        /// Emit raw daemon JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show a single session and its normalized, paginated conversation turns
+    Show {
+        /// Full session record ID (e.g. t3::..., codex::...) or raw session_id
+        id: String,
+        /// Return only turns after this 1-based turn index (for live tailing)
+        #[arg(long = "after-turn")]
+        after_turn: Option<usize>,
+        /// Max turns to return per page (1..=100)
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+        /// Max character budget for returned turns
+        #[arg(long = "max-chars")]
+        max_chars: Option<usize>,
         /// Emit raw daemon JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1388,16 +1414,22 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
         }
         SessionsSubcommand::List {
             recent,
+            since,
             repo,
             agent,
+            working,
+            parent,
             hide_archived,
             limit,
             json: as_json,
         } => {
             let payload = json!({
                 "recent_days": recent,
+                "since": since,
                 "repo": repo,
                 "agent": agent,
+                "working_only": working,
+                "parent": parent,
                 "include_archived": !hide_archived,
                 "limit": limit,
             });
@@ -1421,7 +1453,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                     .and_then(|d| d.get(..16))
                     .unwrap_or("");
                 let mut badges = String::new();
-                if s["working"].as_bool().unwrap_or(false) {
+                if let Some(st) = s["status"].as_str().filter(|st| *st != "completed") {
+                    badges.push_str(&format!(" [{st}]"));
+                } else if s["working"].as_bool().unwrap_or(false) {
                     badges.push_str(" [working]");
                 }
                 if s["archived"].as_bool().unwrap_or(false) {
@@ -1439,6 +1473,71 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                     date,
                     badges,
                 );
+            }
+            Ok(())
+        }
+        SessionsSubcommand::Show {
+            id,
+            after_turn,
+            limit,
+            max_chars,
+            json: as_json,
+        } => {
+            let payload = json!({
+                "id": id,
+                "after_turn": after_turn,
+                "limit": limit,
+                "max_chars": max_chars,
+            });
+            let raw = client::post("/sessions/show", &payload.to_string()).await?;
+            if as_json {
+                println!("{raw}");
+                return Ok(());
+            }
+            let val: Value = serde_json::from_str(&raw)?;
+            let s = &val["session"];
+            println!(
+                "[{}|{}] {} (turns: {}/{}, {:.2} ms)",
+                s["agent"].as_str().unwrap_or(""),
+                s["repo"].as_str().unwrap_or(""),
+                s["title"].as_str().unwrap_or(""),
+                val["returned_turns"].as_u64().unwrap_or(0),
+                val["total_turns"].as_u64().unwrap_or(0),
+                val["took_ms"].as_f64().unwrap_or(0.0),
+            );
+            if let Some(cwd) = s["cwd"].as_str() {
+                println!("  cwd: {cwd}");
+            }
+            if let Some(branch) = s["branch"].as_str() {
+                println!("  branch: {branch}");
+            }
+            if let Some(model) = s["model"].as_str() {
+                let eff = s["effort"]
+                    .as_str()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                println!("  model: {model}{eff}");
+            }
+            for t in val["turns"].as_array().into_iter().flatten() {
+                let idx = t["turn_index"].as_u64().unwrap_or(0);
+                let role = t["role"].as_str().unwrap_or("?");
+                let text = t["text"].as_str().unwrap_or("");
+                println!("\n#{idx} [{role}] {text}");
+                if let Some(tcs) = t["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let name = tc["name"].as_str().unwrap_or("tool");
+                        let err = if tc["is_error"].as_bool().unwrap_or(false) {
+                            " [error]"
+                        } else {
+                            ""
+                        };
+                        let inp = tc["input_summary"].as_str().unwrap_or("");
+                        println!("  tool: {name}{err} {inp}");
+                    }
+                }
+            }
+            if let Some(next) = val["next_after_turn"].as_u64() {
+                println!("\n-- more turns available: pass --after-turn {next}");
             }
             Ok(())
         }

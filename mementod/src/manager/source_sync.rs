@@ -199,16 +199,31 @@ impl MementoManager {
         source_key: &str,
         manifest: &SourceManifest,
     ) -> Result<()> {
-        fs::create_dir_all(self.manifests_dir())?;
+        let dir = self.manifests_dir();
+        fs::create_dir_all(&dir)?;
         let path = self.manifest_path(source_type, source_key);
         let content = serde_json::to_string_pretty(manifest)?;
-        fs::write(path, content)?;
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, &path)?;
         Ok(())
     }
 
     fn build_manifest(&self, source_type: &SourceType, source_key: &str) -> Result<SourceManifest> {
         let files = match source_type {
-            SourceType::File => vec![fingerprint_file(Path::new(source_key))?],
+            SourceType::File => {
+                let (canon, _) = self.validate_import_file_path(source_key)?;
+                vec![fingerprint_file(&canon)?]
+            }
             SourceType::Folder => self.collect_folder_files(source_key)?,
             SourceType::Obsidian => self.collect_obsidian_files(source_key)?,
             _ => Vec::new(),
@@ -222,10 +237,23 @@ impl MementoManager {
     }
 
     pub(super) fn collect_folder_files(&self, source_key: &str) -> Result<Vec<FileFingerprint>> {
+        let (_canon_dir, allowed_roots, max_bytes) = self.validate_import_dir_path(source_key)?;
         libmemento::sync::discovery::discover_documents_for_sync(Path::new(source_key)).map(
             |documents| {
                 documents
                     .into_iter()
+                    .filter(|document| {
+                        let Ok(canon) = fs::canonicalize(&document.path) else {
+                            return false;
+                        };
+                        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                            return false;
+                        }
+                        let Ok(meta) = fs::metadata(&canon) else {
+                            return false;
+                        };
+                        meta.is_file() && meta.len() <= max_bytes
+                    })
                     .map(|document| FileFingerprint {
                         path: document.path.to_string_lossy().to_string(),
                         size: document.size,
@@ -314,8 +342,9 @@ impl MementoManager {
             .collect();
         changed_files.sort_by_key(|file| (file.size, file.path.clone()));
         let changed_paths: HashSet<String> = diff
-            .modified
+            .added
             .iter()
+            .chain(diff.modified.iter())
             .chain(diff.removed.iter())
             .map(|file| file.path.clone())
             .collect();
@@ -438,8 +467,8 @@ impl MementoManager {
                 let mut state = self.state.write().await;
                 state.document_graph = DocumentGraph::build(&state.documents);
             }
-            self.save_manifest(source_type, source_path, &current_manifest)?;
             let learn = self.learn_with_cap(Some(8)).await?;
+            self.save_manifest(source_type, source_path, &current_manifest)?;
 
             Ok(SyncResponse {
                 chunks_synced: synced_chunks,

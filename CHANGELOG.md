@@ -5,6 +5,62 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.33] - 2026-12-29
+
+### Added
+
+- unified session reader `memento sessions show <id> --json [--after-turn N] [--limit M] [--max-chars C]`,
+  daemon `POST /sessions/show`, and MCP `memento_show_session`:
+  - normalizes turns across Claude Code, Codex, Factory Droid, T3 Code, Hermes, Aginus, OpenClaw,
+    and standalone Antigravity into a single schema (`turn_index`, `role`, `text`, `tool_calls` with
+    `name`/`input_summary`/`output_summary`/`is_error`, `files_touched`, `timestamp`, `tokens`)
+  - paginated with `--after-turn` for live tailing, bounded by a configurable character ceiling, and
+    redacted across all fields
+- richer session metadata in `sessions list`, `sessions search`, and `sessions show`:
+  - `cwd` and `worktree_path`, `branch` (now populated for T3, Hermes, Droid, and Aginus when
+    recorded), `model` and `effort`, finer lifecycle `status` (`running`, `awaiting_approval`,
+    `awaiting_user`, `completed`, `error`), `parent_session_id` (including Codex and Droid subagents),
+    and cumulative `tokens` (`input`, `cache_read`, `cache_write`, `output`)
+- incremental session list filters `memento sessions list --since <unix> --working --parent <id>`
+  (exposed in `memento capabilities --json` alongside `sessions show`)
+- automatic discovery and indexing of standalone Antigravity CLI/app sessions
+  (`conversation_summaries.db` + `brain/<id>/.system_generated/logs/transcript.jsonl`) under agent
+  `antigravity`
+- daemon `/health` now reports `version`, `commit`, and `build_version`
+- configurable `[security]` section in `daemon.toml` (`allowed_roots` and `max_import_file_bytes`)
+  enforcing canonicalized root boundaries, regular-file checks, and size caps on `import`/`sync`
+
+### Fixed
+
+- **Data integrity**:
+  - preserved inline content of `>= 5 MiB` (`span: None`) chunks during `rebuild_state_from_chunks`
+  - backed up unreadable `ops_records.json` and `tool_cache.json` to `.corrupt-<timestamp>` and
+    returned an explicit error instead of silently resetting and overwriting them
+  - refused `code index` when an existing project name maps to a different canonical root directory
+  - included `diff.added` in `changed_paths` during incremental source sync and wrote manifests
+    atomically (`tmp` + `fsync` + `rename`) after `learn_with_cap` completes
+  - refused to advance background code-refresh fingerprints or `redaction_rule_version` unless the
+    Tantivy writer commit succeeded, serialized Tantivy GC under `writer_lock`, and ensured GC
+    waits for merging threads before releasing its writer lock
+- **Secret redaction (`REDACTION_RULE_VERSION = 15`) & scoping**:
+  - rejected `://` and `@` tokens from session `files_touched`, collected paths from redacted text,
+    and masked `files_touched`, `branch`, `cwd`, `worktree_path`, and `model` on ingest and read
+  - ran complete and unclosed/truncated PEM private-key redaction before named-variable rules so
+    assignments like `PRIVATE_KEY="-----BEGIN ..."` never expose key bodies
+  - masked whole code files while preserving 1-to-1 line counts before slicing code snippets or
+    running code redaction migration
+  - scoped decision superseding by `decision_id` strictly to the matching repository
+- **Daemon, installer, UTF-8 & Portuguese search**:
+  - held the daemon lock and runtime file guards in synchronous `main()` until Tokio
+    `shutdown_timeout` finishes draining in-flight writes
+  - fixed `scripts/install.sh` when invoked as installed `memento-agent-install --program release`,
+    restarted or warned on stale running daemons during upgrades, and added safe rename-aside
+    binary replacement for running `.exe` files in `scripts/install.ps1`
+  - fixed UTF-8 slicing panics on non-ASCII git refs and Cyrillic/CJK `preflight` queries
+  - enabled deterministic single-word Romance glossary translation (e.g. `senha` -> `password`),
+    restored English lexical weight parity for deterministic glossary translations, and tracked
+    incomplete/failed embedding batches so vector backfill retries missing symbols cleanly
+
 ## [0.4.32] - 2026-12-28
 
 ### Fixed

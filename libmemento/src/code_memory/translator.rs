@@ -108,8 +108,8 @@ pub fn needs_translation(query: &str) -> bool {
         return true;
     }
 
-    if prose_words.len() < 2 {
-        return false;
+    if prose_words.len() == 1 {
+        return translate_single_technical_word(prose_words[0]).is_some();
     }
 
     // Any unambiguous non-English function word (e.g. "de", "da", "para", "como",
@@ -1710,10 +1710,28 @@ fn singularize_noun_modifier(word: &str) -> &str {
     }
 }
 
-/// Fast deterministic technical glossary for short (2-5 word) non-English software queries
-/// (`mover arquivo` -> `move file`, `limite de tokens` -> `token limit`, `fila de jobs` ->
-/// `job queue`, `erro de login` -> `login error`, `tamanho do buffer` -> `buffer size`,
-/// `ejecutar pruebas` -> `run tests`, `excluir sessão` -> `delete session`,
+/// Deterministic single-word translation for unambiguous Romance technical terms (e.g.
+/// `senha` -> `password`, `arquivo` -> `file`, `erro` -> `error`) while never translating
+/// English words or bilingual cognates (`data`, `status`, `config`, `token`).
+fn translate_single_technical_word(word: &str) -> Option<&'static str> {
+    if is_code_like_token(word)
+        || is_common_english_word(word)
+        || is_preserved_english_tech_term(word)
+    {
+        return None;
+    }
+    let folded = fold_romance_word(word);
+    let (en, _) = short_glossary_lookup(&folded)?;
+    if word.eq_ignore_ascii_case(en) {
+        return None;
+    }
+    Some(en)
+}
+
+/// Fast deterministic technical glossary for short (1-5 word) non-English software queries
+/// (`senha` -> `password`, `mover arquivo` -> `move file`, `limite de tokens` -> `token limit`,
+/// `fila de jobs` -> `job queue`, `erro de login` -> `login error`, `tamanho do buffer` ->
+/// `buffer size`, `ejecutar pruebas` -> `run tests`, `excluir sessão` -> `delete session`,
 /// `validar token` -> `validate token`). Returns `None` for full sentences or words outside
 /// the glossary so MarianMT handles rich natural prose.
 pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
@@ -1722,8 +1740,11 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
         .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.'))
         .filter(|w| !w.is_empty())
         .collect();
-    if raw_words.len() < 2 || raw_words.len() > 5 {
+    if raw_words.is_empty() || raw_words.len() > 5 {
         return None;
+    }
+    if raw_words.len() == 1 {
+        return translate_single_technical_word(raw_words[0]).map(str::to_owned);
     }
     let first_folded = fold_romance_word(raw_words[0]);
     if matches!(
@@ -3240,5 +3261,44 @@ mod tests {
             assert!(en.as_ref().is_some_and(|s| !s.is_empty()));
         }
         Ok(())
+    }
+
+    #[test]
+    fn tdd_0433_pt_single_word_translation() {
+        for (pt, expected_en) in [
+            ("senha", "password"),
+            ("arquivo", "file"),
+            ("erro", "error"),
+            ("busca", "search"),
+            ("sessao", "session"),
+            ("chave", "key"),
+            ("fila", "queue"),
+            ("usuario", "user"),
+        ] {
+            assert!(
+                needs_translation(pt),
+                "PT single word {pt:?} must trigger needs_translation"
+            );
+            assert_eq!(
+                translate_short_technical_query(pt).as_deref(),
+                Some(expected_en),
+                "PT single word {pt:?} must translate deterministically to {expected_en:?}"
+            );
+        }
+        // English single words (including cognates like "data" and "status") must NEVER translate!
+        for en in [
+            "password", "file", "error", "data", "status", "config", "token", "cache", "server",
+            "limit", "queue",
+        ] {
+            assert!(
+                !needs_translation(en),
+                "English single word {en:?} must NOT trigger translation"
+            );
+            assert_eq!(
+                translate_short_technical_query(en),
+                None,
+                "English single word {en:?} must NOT be translated by glossary"
+            );
+        }
     }
 }

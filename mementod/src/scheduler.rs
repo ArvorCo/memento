@@ -14,6 +14,8 @@ const STARTUP_JOB_GRACE: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DaemonConfigFile {
     pub vault: Option<VaultConfig>,
+    pub code: Option<CodeConfig>,
+    pub security: Option<SecurityConfig>,
     pub vault_sync_runner: Option<VaultSyncRunnerConfig>,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
@@ -22,9 +24,40 @@ pub struct DaemonConfigFile {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultConfig {
     pub root: String,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
     pub vault_sync_config: String,
     #[serde(default)]
     pub index_db: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CodeConfig {
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+    #[serde(default)]
+    pub max_import_file_bytes: Option<u64>,
+}
+
+pub fn expand_config_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -52,10 +52,11 @@ pub fn routes(state: Arc<MementoManager>) -> Router {
         .route("/code/graph", post(ops::code_graph_post))
         .route("/code/repos", get(ops::code_repos_get))
         .route("/code/backfill", post(ops::code_backfill_post))
-        // Agent & Bot Session Traces (Hermes + profiles, T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw)
+        // Agent & Bot Session Traces (Hermes + profiles, T3, Aginus, Entire, Claude, Codex, Droid, Pi, OpenClaw, Antigravity)
         .route("/sessions/index", post(ops::sessions_index_post))
         .route("/sessions/search", post(ops::sessions_search_post))
         .route("/sessions/list", post(ops::sessions_list_post))
+        .route("/sessions/show", post(ops::sessions_show_post))
         .route("/sessions/stats", get(ops::sessions_stats_get))
         .with_state(state)
 }

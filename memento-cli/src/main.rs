@@ -425,7 +425,11 @@ async fn main() -> Result<()> {
                         ]
                     },
                     "sessions": {
-                        "subcommands": ["index", "search", "list", "stats"]
+                        "subcommands": ["index", "search", "list", "show", "stats"],
+                        "options": [
+                            "--recent", "--since", "--working", "--parent", "--hide-archived",
+                            "--after-turn", "--limit", "--max-chars", "--repo", "--agent", "--json"
+                        ]
                     },
                     "code": {
                         "subcommands": ["index", "search", "graph", "repos"]

@@ -335,7 +335,18 @@ install_release_payload() {
     run_command cp -R "$payload_root/tools" "$memento_prefix/lib/memento/"
     write_vault_sync_wrapper
   fi
-  run_command install -m 755 "$memento_script_dir/install.sh" "$memento_prefix/bin/memento-agent-install"
+  local installer_src=""
+  local installer_dst="$memento_prefix/bin/memento-agent-install"
+  if [[ -f "$payload_root/scripts/install.sh" ]]; then
+    installer_src="$payload_root/scripts/install.sh"
+  elif [[ -f "$memento_script_dir/install.sh" ]]; then
+    installer_src="$memento_script_dir/install.sh"
+  elif [[ -f "${BASH_SOURCE[0]:-$0}" ]]; then
+    installer_src="${BASH_SOURCE[0]:-$0}"
+  fi
+  if [[ -n "$installer_src" ]] && ! [[ "$installer_src" -ef "$installer_dst" ]]; then
+    run_command install -m 755 "$installer_src" "$installer_dst"
+  fi
   run_command cp -R "$memento_skill_source/." "$memento_prefix/share/memento/skills/$MEMENTO_SKILL_NAME/"
   if [[ "$memento_dry_run" -eq 0 ]]; then
     memento_skill_source="$memento_prefix/share/memento/skills/$MEMENTO_SKILL_NAME"
@@ -662,6 +673,42 @@ start_persistent_service() {
   esac
 }
 
+restart_persistent_service() {
+  local data_dir brew_prefix="" binary
+  binary="$(command -v mementod || printf '%s/bin/mementod' "$memento_prefix")"
+  data_dir="${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}"
+  case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
+  if [[ "$data_dir" == "$memento_user_home/.memento" ]] && command_exists brew; then
+    brew_prefix="$(brew --prefix arvorco/tap/memento 2>/dev/null || true)"
+    if [[ "$memento_program_source" == "brew" ]] || [[ -n "$brew_prefix" && "$binary" -ef "$brew_prefix/bin/mementod" ]]; then
+      run_command brew services restart memento && return 0
+    fi
+  fi
+  case "$(uname -s)" in
+    Darwin)
+      local domain label
+      domain="gui/$(id -u)"
+      label="co.arvor.memento.$(printf '%s' "$data_dir" | shasum -a 256 | cut -c1-16)"
+      if launchctl print "$domain/$label" >/dev/null 2>&1; then
+        run_command launchctl kickstart -k "$domain/$label" && return 0
+      fi
+      if [[ "$data_dir" == "$memento_user_home/.memento" ]] && launchctl print "$domain/co.arvor.memento.production" >/dev/null 2>&1; then
+        run_command launchctl kickstart -k "$domain/co.arvor.memento.production" && return 0
+      fi
+      return 1
+      ;;
+    Linux)
+      local unit
+      unit="memento-$(printf '%s' "$data_dir" | sha256sum | cut -c1-16).service"
+      if command_exists systemctl && systemctl --user is-active "$unit" >/dev/null 2>&1; then
+        run_command systemctl --user restart "$unit" && return 0
+      fi
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 initialize_runtime() {
   if [[ "$memento_skip_init" -eq 1 ]]; then
     log "runtime initialization skipped"
@@ -684,7 +731,15 @@ initialize_runtime() {
 
   if [[ "$memento_manage_service" -eq 1 ]]; then
     if [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
-      log "daemon already running; leaving its supervision unchanged"
+      if [[ "$memento_program_source" != "existing" ]]; then
+        if restart_persistent_service; then
+          log "restarted managed daemon to pick up newly installed $(mementod --version)"
+        else
+          warn "an older mementod process is still running; restart it manually to activate $(mementod --version)"
+        fi
+      else
+        log "daemon already running; leaving its supervision unchanged"
+      fi
       if [[ "$configured_now" -eq 1 ]]; then
         warn "restart the existing Memento daemon to load the new vault schedule"
       fi

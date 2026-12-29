@@ -104,6 +104,8 @@ pub(super) fn prepare_document_from_grouped_chunks(
     }
 }
 
+const DEFAULT_MAX_IMPORT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
 impl MementoManager {
     async fn import_claude(&self) -> Result<Vec<Chunk>> {
         let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot find home dir"))?;
@@ -143,13 +145,138 @@ impl MementoManager {
         Ok(all_chunks)
     }
 
+    pub(super) fn load_import_security_policy(&self) -> Result<(Vec<PathBuf>, u64)> {
+        let cfg = crate::scheduler::load_daemon_config(&self.data_dir)?;
+        let max_bytes = cfg
+            .as_ref()
+            .and_then(|c| c.security.as_ref())
+            .and_then(|s| s.max_import_file_bytes)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_IMPORT_FILE_BYTES);
+
+        let mut raw_roots: Vec<PathBuf> = Vec::new();
+        let explicit_roots: Vec<String> = cfg
+            .as_ref()
+            .and_then(|c| c.security.as_ref())
+            .map(|s| s.allowed_roots.clone())
+            .unwrap_or_default();
+
+        if !explicit_roots.is_empty() {
+            for r in explicit_roots {
+                if !r.trim().is_empty() {
+                    raw_roots.push(crate::scheduler::expand_config_path(&r));
+                }
+            }
+        } else {
+            if let Some(cfg) = &cfg {
+                if let Some(vault) = &cfg.vault {
+                    if !vault.root.trim().is_empty() {
+                        raw_roots.push(crate::scheduler::expand_config_path(&vault.root));
+                    }
+                    for r in &vault.roots {
+                        if !r.trim().is_empty() {
+                            raw_roots.push(crate::scheduler::expand_config_path(r));
+                        }
+                    }
+                }
+                if let Some(code) = &cfg.code {
+                    if let Some(ws) = &code.workspace_root {
+                        if !ws.trim().is_empty() {
+                            raw_roots.push(crate::scheduler::expand_config_path(ws));
+                        }
+                    }
+                    for ws in &code.workspace_roots {
+                        if !ws.trim().is_empty() {
+                            raw_roots.push(crate::scheduler::expand_config_path(ws));
+                        }
+                    }
+                    for repo in &code.repos {
+                        if !repo.trim().is_empty() {
+                            raw_roots.push(crate::scheduler::expand_config_path(repo));
+                        }
+                    }
+                }
+            }
+            raw_roots.push(self.data_dir.clone());
+        }
+
+        let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(raw_roots.len());
+        for root in raw_roots {
+            if let Ok(canon) = fs::canonicalize(&root) {
+                if !canon_roots.contains(&canon) {
+                    canon_roots.push(canon);
+                }
+            }
+        }
+        Ok((canon_roots, max_bytes))
+    }
+
+    pub(super) fn validate_import_file_path(&self, raw_path: &str) -> Result<(PathBuf, u64)> {
+        let (allowed_roots, max_bytes) = self.load_import_security_policy()?;
+        let normalized = normalize_path(raw_path);
+        let canon = fs::canonicalize(&normalized).map_err(|err| {
+            anyhow::anyhow!(
+                "access denied: cannot resolve path '{}': {err}",
+                normalized.display()
+            )
+        })?;
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            anyhow::bail!(
+                "access denied: path '{}' is outside configured allowed roots — configure [security].allowed_roots or [vault].roots in daemon.toml",
+                canon.display()
+            );
+        }
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "access denied: path '{}' is not a regular file",
+                canon.display()
+            );
+        }
+        if meta.len() > max_bytes {
+            anyhow::bail!(
+                "access denied: file '{}' ({} bytes) exceeds max_import_file_bytes ({})",
+                canon.display(),
+                meta.len(),
+                max_bytes
+            );
+        }
+        Ok((canon, meta.len()))
+    }
+
+    pub(super) fn validate_import_dir_path(
+        &self,
+        raw_path: &str,
+    ) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
+        let (allowed_roots, max_bytes) = self.load_import_security_policy()?;
+        let normalized = normalize_path(raw_path);
+        let canon = fs::canonicalize(&normalized).map_err(|err| {
+            anyhow::anyhow!(
+                "access denied: cannot resolve directory '{}': {err}",
+                normalized.display()
+            )
+        })?;
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            anyhow::bail!(
+                "access denied: directory '{}' is outside configured allowed roots — configure [security].allowed_roots or [vault].roots in daemon.toml",
+                canon.display()
+            );
+        }
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_dir() {
+            anyhow::bail!(
+                "access denied: path '{}' is not a directory",
+                canon.display()
+            );
+        }
+        Ok((canon, allowed_roots, max_bytes))
+    }
+
     pub(super) async fn import_file(&self, path: &str) -> Result<Vec<PreparedDocument>> {
+        let (canon_path, size) = self.validate_import_file_path(path)?;
         let normalized_path = normalize_path(path);
         let parser = libmemento::parser::document::DocumentParser::new();
-        let text = parser.parse_file(&normalized_path)?;
-        let size = fs::metadata(&normalized_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
+        let text = parser.parse_file(&canon_path)?;
         let (max_tokens, overlap_tokens) = chunker_profile_for_file_size(size);
         let chunker = SmartChunker::new(max_tokens, overlap_tokens);
         Ok(prepare_documents_from_chunks(

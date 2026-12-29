@@ -918,3 +918,207 @@ async fn relative_date_query_uses_historical_reference_date() {
         .ends_with("2023-05-20-kitchen.md"));
     assert!(response.results[0].content.contains("blender"));
 }
+
+#[tokio::test]
+async fn tdd_0433_item1_large_inline_chunk_survives_rebuild() {
+    let dir = tempdir().unwrap();
+    let mgr = MementoManager::new(dir.path()).unwrap();
+    let huge_prefix = "x".repeat(EXTRA_LARGE_FILE_THRESHOLD_BYTES as usize);
+    let huge_body = format!("{huge_prefix}\n\nuniq_five_megabyte_anchor_phrase_9911");
+    let prepared = prepare_documents_from_chunks(vec![Chunk {
+        content: huge_body,
+        chunk_index: 0,
+        token_count: 1024,
+        metadata: libmemento::chunker::ChunkMetadata {
+            source_path: dir.path().join("huge.md").to_string_lossy().to_string(),
+            section_title: Some("Huge".to_string()),
+            chunk_type: libmemento::chunker::ChunkType::DocumentSection,
+        },
+    }]);
+    assert!(prepared[0].chunks[0].span.is_none());
+
+    {
+        let mut state = mgr.state.write().await;
+        mgr.ingest_prepared_documents(&prepared, &mut state);
+        assert!(
+            state.chunks[0]
+                .content
+                .contains("uniq_five_megabyte_anchor_phrase_9911"),
+            "precondition: inline chunk must hold content before rebuild"
+        );
+        rebuild_state_from_chunks(&mut state);
+        assert!(
+            !state.chunks[0].content.is_empty(),
+            "Item 1: span:None inline chunk content must NOT be cleared during rebuild_state_from_chunks"
+        );
+        assert!(
+            state.chunks[0]
+                .content
+                .contains("uniq_five_megabyte_anchor_phrase_9911"),
+            "Item 1: inline content of >=5 MiB chunk was destroyed on rebuild"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tdd_0433_item4_repeated_sync_does_not_duplicate_added_chunks() {
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("vault");
+    fs::create_dir_all(&vault_path).unwrap();
+    fs::write(
+        vault_path.join("alpha.md"),
+        "# Alpha\n\nRepeated sync uniqueness test body 4421.",
+    )
+    .unwrap();
+
+    let mgr = MementoManager::new(dir.path()).unwrap();
+    let req = ImportRequest {
+        source: "obsidian".to_string(),
+        path: Some(vault_path.to_string_lossy().to_string()),
+    };
+
+    let first = mgr.sync(&req).await.unwrap();
+    assert_eq!(first.chunks_synced, 1);
+    let count_after_first = mgr.status().await.total_chunks;
+    assert_eq!(count_after_first, 1);
+
+    // Simulate missing/stale manifest (e.g. crash before manifest write or repeated sync):
+    // alpha.md reappears in `diff.added` even though it is already present in state.chunks.
+    let manifest_dir = mgr.manifests_dir();
+    if manifest_dir.exists() {
+        for entry in fs::read_dir(&manifest_dir).unwrap().flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let second = mgr.sync(&req).await.unwrap();
+    assert_eq!(second.added_files, 1);
+    let count_after_second = mgr.status().await.total_chunks;
+    assert_eq!(
+        count_after_second, 1,
+        "Item 4: repeated sync duplicated added file chunks (got {count_after_second})"
+    );
+}
+
+#[tokio::test]
+async fn tdd_0433_item10_sync_and_import_enforce_allowed_roots_regular_file_and_size_cap() {
+    let data_dir = tempdir().unwrap();
+    let outside_dir = tempdir().unwrap();
+    let vault_dir = data_dir.path().join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+    fs::create_dir_all(data_dir.path().join("config")).unwrap();
+
+    // Configure daemon.toml with vault root and a small max_import_file_bytes cap
+    fs::write(
+        data_dir.path().join("config").join("daemon.toml"),
+        format!(
+            "[vault]\nroot = \"{}\"\nvault_sync_config = \"{}\"\n\n[security]\nallowed_roots = [\"{}\"]\nmax_import_file_bytes = 512\n",
+            vault_dir.display().to_string().replace('\\', "/"),
+            data_dir
+                .path()
+                .join("config")
+                .join("vault_sync.toml")
+                .display()
+                .to_string()
+                .replace('\\', "/"),
+            vault_dir.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+
+    let outside_file = outside_dir.path().join("private.txt");
+    fs::write(&outside_file, "TOP_SECRET_OUTSIDE_FILE_9911").unwrap();
+
+    let inside_ok = vault_dir.join("allowed.md");
+    fs::write(&inside_ok, "# Allowed\nInside configured vault root.").unwrap();
+
+    let inside_big = vault_dir.join("too_big.md");
+    fs::write(&inside_big, "a".repeat(2048)).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, vault_dir.join("escape_link.md")).unwrap();
+    }
+
+    let mgr = MementoManager::new(data_dir.path()).unwrap();
+
+    // 1. Direct sync/import on a file outside allowed_roots must fail!
+    let err_outside = mgr
+        .sync(&ImportRequest {
+            source: "file".to_string(),
+            path: Some(outside_file.to_string_lossy().to_string()),
+        })
+        .await;
+    assert!(
+        err_outside.is_err(),
+        "Item 10: sync_source on file outside allowed_roots must be rejected"
+    );
+
+    // 2. Symlink inside vault pointing outside allowed_roots must be rejected for `file`
+    #[cfg(unix)]
+    {
+        let err_symlink = mgr
+            .sync(&ImportRequest {
+                source: "file".to_string(),
+                path: Some(
+                    vault_dir
+                        .join("escape_link.md")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+            })
+            .await;
+        assert!(
+            err_symlink.is_err(),
+            "Item 10: symlink escaping allowed_roots must be rejected after canonicalize"
+        );
+    }
+
+    // 3. Directory passed as `file` source must be rejected (regular files only)
+    let err_dir_as_file = mgr
+        .sync(&ImportRequest {
+            source: "file".to_string(),
+            path: Some(vault_dir.to_string_lossy().to_string()),
+        })
+        .await;
+    assert!(
+        err_dir_as_file.is_err(),
+        "Item 10: directory passed to source=file must be rejected"
+    );
+
+    // 4. File exceeding max_import_file_bytes must be rejected
+    let err_oversize = mgr
+        .sync(&ImportRequest {
+            source: "file".to_string(),
+            path: Some(inside_big.to_string_lossy().to_string()),
+        })
+        .await;
+    assert!(
+        err_oversize.is_err(),
+        "Item 10: file exceeding max_import_file_bytes must be rejected"
+    );
+
+    // 5. Folder/obsidian sync inside allowed root ingests allowed.md, skips oversize & escaping symlink!
+    let sync_ok = mgr
+        .sync(&ImportRequest {
+            source: "obsidian".to_string(),
+            path: Some(vault_dir.to_string_lossy().to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(sync_ok.chunks_synced >= 1);
+    let q = mgr
+        .query(&QueryRequest {
+            query: "TOP_SECRET_OUTSIDE_FILE_9911".to_string(),
+            top_k: 5,
+            reference_date: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&q)
+            .unwrap()
+            .contains("TOP_SECRET_OUTSIDE_FILE_9911"),
+        "Item 10: symlink target outside allowed_roots must never be ingested during folder/obsidian sync"
+    );
+}

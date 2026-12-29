@@ -52,7 +52,9 @@ pub(super) fn rebuild_state_from_chunks(state: &mut EngineState) {
 
         chunk.token_count = token_ids.len();
         chunk.token_ids = token_ids;
-        chunk.content.clear();
+        if chunk.span.is_some() {
+            chunk.content.clear();
+        }
     }
     state.lexical_index = LexicalIndex::build(&state.chunks, &state.documents);
     state.document_graph = DocumentGraph::build(&state.documents);

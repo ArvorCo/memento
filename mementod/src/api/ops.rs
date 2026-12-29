@@ -23,7 +23,7 @@ use libmemento::ops_memory::{
 };
 use libmemento::session_memory::{
     SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionListRequest, SessionSearchRequest,
-    SessionStats, SessionStore,
+    SessionShowRequest, SessionShowResponse, SessionStats, SessionStore,
 };
 use libmemento::vault_search::TextHit;
 use serde::{Deserialize, Serialize};
@@ -552,6 +552,7 @@ pub async fn preflight_post(
             agent: None,
             include_archived: false,
             limit: 8,
+            ..Default::default()
         }) {
             for s in recent {
                 if (is_resume || s.working) && seen_ids.insert(s.id.clone()) {
@@ -1490,6 +1491,13 @@ fn split_code_tokens_folded(text: &str) -> Vec<String> {
     out
 }
 
+fn utf8_char_prefix(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 fn filter_preflight_code_hits(
     hits: Vec<CodeHit>,
     task: &str,
@@ -1507,13 +1515,15 @@ fn filter_preflight_code_hits(
     let mut collect_concepts = |src: &str| {
         for tok in extract_preflight_content_tokens(src) {
             let f = fold_ascii_lower(&tok);
-            if f.len() < 3 || repo_folded.as_deref() == Some(f.as_str()) {
+            if f.chars().count() < 3 || repo_folded.as_deref() == Some(f.as_str()) {
                 continue;
             }
-            let stem = if f.len() >= 5 { &f[..5] } else { &f };
-            if !concept_stems.iter().any(|existing| {
-                existing == &f || (existing.len() >= 5 && existing.starts_with(stem))
-            }) {
+            let stem = utf8_char_prefix(&f, 5);
+            let stem_chars = stem.chars().count();
+            if !concept_stems
+                .iter()
+                .any(|existing| existing == &f || (stem_chars >= 5 && existing.starts_with(stem)))
+            {
                 concept_stems.push(f);
             }
         }
@@ -1539,10 +1549,11 @@ fn filter_preflight_code_hits(
             let matched = concept_stems
                 .iter()
                 .filter(|c| {
-                    let prefix = if c.len() >= 5 { &c[..5] } else { c.as_str() };
-                    hit_tokens.iter().any(|ht| {
-                        ht == *c || (prefix.len() >= 5 && ht.len() >= 5 && ht.starts_with(prefix))
-                    })
+                    let prefix = utf8_char_prefix(c.as_str(), 5);
+                    let prefix_chars = prefix.chars().count();
+                    hit_tokens
+                        .iter()
+                        .any(|ht| ht == *c || (prefix_chars >= 5 && ht.starts_with(prefix)))
                 })
                 .count();
 
@@ -2094,6 +2105,31 @@ pub async fn sessions_list_post(
     }))
 }
 
+pub async fn sessions_show_post(
+    layer: Option<Extension<OpsLayer>>,
+    Json(req): Json<SessionShowRequest>,
+) -> Result<Json<SessionShowResponse>, (StatusCode, String)> {
+    let layer = require_layer(layer)?;
+    if req.id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "session id is required".to_owned()));
+    }
+    let sessions_store = Arc::clone(&layer.sessions);
+    let resp_opt = tokio::task::spawn_blocking(move || -> Result<Option<SessionShowResponse>> {
+        let _ = sessions_store.trigger_background_refresh(
+            SessionDiscoverConfig::default(),
+            std::time::Duration::from_secs(5),
+        );
+        sessions_store.show(&req)
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(internal_err)?;
+    match resp_opt {
+        Some(resp) => Ok(Json(resp)),
+        None => Err((StatusCode::NOT_FOUND, "session not found".to_owned())),
+    }
+}
+
 pub async fn sessions_stats_get(
     layer: Option<Extension<OpsLayer>>,
 ) -> Result<Json<SessionStats>, (StatusCode, String)> {
@@ -2327,6 +2363,7 @@ mod tests {
             parent_session_id: None,
             linked_session_ids: Vec::new(),
             score: 0.50,
+            ..Default::default()
         };
         let active_mac_session = SessionHit {
             id: "s-active".to_owned(),
@@ -2348,6 +2385,7 @@ mod tests {
             parent_session_id: None,
             linked_session_ids: Vec::new(),
             score: 0.50,
+            ..Default::default()
         };
 
         let weak_global_pitfall = OpsHit {
@@ -2472,6 +2510,7 @@ mod tests {
                 parent_session_id: None,
                 linked_session_ids: Vec::new(),
                 score: 0.80,
+                ..Default::default()
             },
             SessionHit {
                 id: "s-2".to_owned(),
@@ -2493,6 +2532,7 @@ mod tests {
                 parent_session_id: None,
                 linked_session_ids: Vec::new(),
                 score: 0.72,
+                ..Default::default()
             },
         ];
 
@@ -2705,5 +2745,41 @@ mod tests {
             Some(&serde_json::Value::Bool(false)),
             "Item 5: CodeSearchResponse JSON must always include low_confidence even when false: {val}"
         );
+    }
+
+    #[test]
+    fn tdd_0433_utf8_preflight_cyrillic_and_cjk_do_not_panic() {
+        let sample = CodeHit {
+            lang: "rust".to_owned(),
+            repo: "demo".to_owned(),
+            file_path: "src/auth.rs".to_owned(),
+            symbol: "check".to_owned(),
+            qualified_name: "check".to_owned(),
+            kind: "fn".to_owned(),
+            signature: "pub fn check()".to_owned(),
+            doc: "Пароль и проверка доступа 密码验证".to_owned(),
+            line_start: 1,
+            line_end: 5,
+            is_test: false,
+            callers: Vec::new(),
+            related_tests: Vec::new(),
+            score: 0.8,
+            snippet: None,
+            other_symbols: Vec::new(),
+        };
+        let cyrillic = filter_preflight_code_hits(
+            vec![sample.clone()],
+            "поиск пароль конфигурация",
+            Some("search password config"),
+            Some("demo"),
+        );
+        assert!(cyrillic.len() <= 1);
+        let cjk = filter_preflight_code_hits(
+            vec![sample],
+            "密码 验证 配置",
+            Some("password verify config"),
+            Some("demo"),
+        );
+        assert!(cjk.len() <= 1);
     }
 }
