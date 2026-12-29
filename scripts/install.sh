@@ -594,9 +594,21 @@ configure_integrations() {
   done
 }
 
-run_memento() {
+effective_data_dir() {
   if [[ -n "$memento_data_dir" ]]; then
-    run_command env "MEMENTO_DATA_DIR=$memento_data_dir" "$@"
+    printf '%s\n' "$memento_data_dir"
+  elif is_isolated_install_home; then
+    printf '%s\n' "${MEMENTO_DATA_DIR:-$memento_user_home/.memento}"
+  elif [[ -n "${MEMENTO_DATA_DIR:-}" ]]; then
+    printf '%s\n' "$MEMENTO_DATA_DIR"
+  fi
+}
+
+run_memento() {
+  local eff_data_dir
+  eff_data_dir="$(effective_data_dir)"
+  if [[ -n "$eff_data_dir" ]]; then
+    run_command env "MEMENTO_DATA_DIR=$eff_data_dir" "$@"
   else
     run_command "$@"
   fi
@@ -745,7 +757,9 @@ initialize_runtime() {
   fi
 
   if [[ "$memento_manage_service" -eq 1 ]]; then
-    if [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
+    if is_isolated_install_home; then
+      log "isolated MEMENTO_INSTALL_HOME active; skipping host persistent service registration"
+    elif [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
       if [[ "$memento_program_source" != "existing" ]]; then
         if restart_persistent_service; then
           log "restarted managed daemon to pick up newly installed $(mementod --version)"
@@ -776,7 +790,11 @@ initialize_runtime() {
 
   if [[ -n "$memento_vault_root" ]]; then
     run_memento memento doctor
-    run_memento memento status --no-start
+    if ! is_isolated_install_home; then
+      run_memento memento status --no-start
+    elif [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
+      run_memento memento status --no-start
+    fi
   fi
 }
 

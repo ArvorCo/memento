@@ -533,8 +533,12 @@ pub(crate) fn quarantine_corrupt_json_file(path: &Path) -> Result<PathBuf> {
         seq = seq.saturating_add(1);
     }
     if fs::rename(path, &candidate).is_err() {
-        fs::copy(path, &candidate)?;
-        let _ = fs::remove_file(path);
+        if path.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::copy(path, &candidate)?;
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(candidate)
 }
@@ -550,7 +554,7 @@ impl OpsStore {
 
         let records_path = dir.join(RECORDS_FILENAME);
         let mut quarantined_records = false;
-        let records: HashMap<String, OpsRecord> = if records_path.is_file() {
+        let records: HashMap<String, OpsRecord> = if fs::symlink_metadata(&records_path).is_ok() {
             match fs::read(&records_path)
                 .map_err(anyhow::Error::from)
                 .and_then(|raw| {
@@ -1751,6 +1755,54 @@ mod tests {
             corrupt_payload,
             "Item 3: quarantined backup must remain intact after subsequent remember()"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0437_item8c_ops_records_and_tool_cache_as_directory_are_quarantined() -> Result<()> {
+        let dir = tempdir()?;
+        let rec_dir = dir.path().join(RECORDS_FILENAME);
+        let cache_dir = dir.path().join("tool_cache.json");
+        fs::create_dir_all(rec_dir.join("nested"))?;
+        fs::write(rec_dir.join("nested/marker.txt"), b"keep")?;
+        fs::create_dir_all(&cache_dir)?;
+
+        let store = OpsStore::open_or_create(dir.path())?;
+        assert!(
+            !rec_dir.exists(),
+            "Item 8c: ops_records.json directory must be quarantined out of the way"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "Item 8c: tool_cache.json directory must be quarantined out of the way"
+        );
+        let rec_backups: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ops_records.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(rec_backups.len(), 1);
+        assert!(rec_backups[0].path().join("nested/marker.txt").is_file());
+
+        // Subsequent remember() must persist cleanly to a regular ops_records.json file!
+        let rec = store.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Works after dir quarantine".to_owned(),
+            content: "Persisting after ops_records.json directory quarantine.".to_owned(),
+            repo: Some("demo".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: None,
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+        assert!(!rec.id.is_empty());
+        assert!(rec_dir.is_file());
         Ok(())
     }
 }

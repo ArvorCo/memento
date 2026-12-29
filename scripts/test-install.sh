@@ -216,4 +216,73 @@ if [[ -s "$memento_item9b_log" ]]; then
   exit 1
 fi
 
+# Item 7 (0.4.37): isolated MEMENTO_INSTALL_HOME with `--vault` and NO `--data-dir` and NO running
+# daemon MUST pass MEMENTO_DATA_DIR=$MEMENTO_INSTALL_HOME/.memento to every `memento` invocation
+# (never writing into $HOME/.memento/config) and MUST NOT invoke `launchctl bootstrap` / host
+# service registration (and must exit 0!).
+memento_item7_home="$memento_test_temp/item7-home"
+memento_item7_prefix="$memento_test_temp/item7-prefix"
+memento_item7_vault="$memento_test_temp/item7-vault"
+memento_item7_stub="$memento_test_temp/item7-stub"
+memento_item7_svc_log="$memento_test_temp/item7-service.log"
+memento_item7_env_log="$memento_test_temp/item7-memento-env.log"
+mkdir -p "$memento_item7_home" "$memento_item7_prefix/bin" "$memento_item7_vault" "$memento_item7_stub"
+cp "$memento_test_root/scripts/install.sh" "$memento_item7_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item7_prefix/bin/memento-agent-install"
+
+cat >"$memento_item7_stub/memento" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then
+  printf 'memento 0.1.0\n'
+  exit 0
+fi
+printf 'DATA_DIR=%s ARGS=%s\n' "\${MEMENTO_DATA_DIR:-UNSET}" "\$*" >>"$memento_item7_env_log"
+if [[ "\${1:-}" == "status" && "\$*" == *"--no-start"* ]]; then
+  exit 1
+fi
+exit 0
+EOF
+cat >"$memento_item7_stub/mementod" <<'EOF'
+#!/usr/bin/env bash
+printf 'mementod 0.1.0\n'
+EOF
+cat >"$memento_item7_stub/memento-mcp" <<'EOF'
+#!/usr/bin/env bash
+printf 'memento-mcp 0.1.0\n'
+EOF
+cat >"$memento_item7_stub/launchctl" <<EOF
+#!/usr/bin/env bash
+printf 'launchctl %s\n' "\$*" >>"$memento_item7_svc_log"
+exit 1
+EOF
+cat >"$memento_item7_stub/systemctl" <<EOF
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "\$*" >>"$memento_item7_svc_log"
+exit 1
+EOF
+chmod 755 "$memento_item7_stub/memento" "$memento_item7_stub/mementod" "$memento_item7_stub/memento-mcp" "$memento_item7_stub/launchctl" "$memento_item7_stub/systemctl"
+
+env -u MEMENTO_DATA_DIR \
+  PATH="$memento_item7_stub:/usr/bin:/bin" \
+  MEMENTO_INSTALL_HOME="$memento_item7_home" \
+  MEMENTO_INSTALL_PREFIX="$memento_item7_prefix" \
+  MEMENTO_SKILL_SOURCE="$memento_test_root/.agents/skills/memento-runtime" \
+  "$memento_item7_prefix/bin/memento-agent-install" \
+  --program auto \
+  --agent generic \
+  --integration cli \
+  --vault "$memento_item7_vault"
+
+if [[ -s "$memento_item7_svc_log" ]]; then
+  printf 'FAIL (Item 7): isolated MEMENTO_INSTALL_HOME called host service manager:\n' >&2
+  cat "$memento_item7_svc_log" >&2
+  exit 1
+fi
+if grep -q 'DATA_DIR=UNSET' "$memento_item7_env_log"; then
+  printf 'FAIL (Item 7): run_memento did not pass MEMENTO_DATA_DIR for isolated home:\n' >&2
+  cat "$memento_item7_env_log" >&2
+  exit 1
+fi
+grep -q "DATA_DIR=$memento_item7_home/.memento ARGS=init --vault-root $memento_item7_vault --configure-only" "$memento_item7_env_log"
+
 printf 'Agent installer tests passed.\n'

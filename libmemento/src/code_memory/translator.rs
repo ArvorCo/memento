@@ -1574,6 +1574,26 @@ fn short_glossary_lookup(folded: &str) -> Option<(&'static str, bool)> {
         "mostrar" | "exibir" | "afficher" => ("show", true),
         "retomar" | "continuar" | "reprendre" => ("resume", true),
         "trocar" | "mudar" | "alterar" | "cambiar" => ("change", true),
+        "redefinir" | "resetar" | "restaurar" | "restablecer" | "reinitialiser" => ("reset", true),
+        "criptografar" | "cifrar" | "chiffrer" => ("encrypt", true),
+        "descriptografar" | "descifrar" | "dechiffrer" => ("decrypt", true),
+        "autenticar" | "authentifier" => ("authenticate", true),
+        "corrigir" | "arreglar" | "corriger" => ("fix", true),
+        "importar" | "importer" => ("import", true),
+        "exportar" | "exporter" => ("export", true),
+        "desinstalar" | "desinstaller" => ("uninstall", true),
+        "receber" | "recibir" | "recevoir" => ("receive", true),
+        "bloquear" | "bloquer" => ("lock", true),
+        "desbloquear" | "debloquer" => ("unlock", true),
+        "expirar" | "expirer" => ("expire", true),
+        "renovar" | "renouveler" => ("renew", true),
+        "revogar" | "revocar" | "revoquer" => ("revoke", true),
+        "codificar" | "encoder" => ("encode", true),
+        "decodificar" | "decoder" => ("decode", true),
+        "formatar" | "formatear" | "formater" => ("format", true),
+        "comprimir" | "compresser" => ("compress", true),
+        "agendar" | "programar" => ("schedule", true),
+        "notificar" | "notifier" => ("notify", true),
         "renomear" | "renombrar" | "renommer" => ("rename", true),
         "sincronizar" | "synchroniser" => ("sync", true),
         "indexar" | "indexer" => ("index", true),
@@ -1839,6 +1859,71 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
         }
     }
     Some(words.join(" "))
+}
+
+/// Partial deterministic technical glossary fallback used when no neural ONNX translator is
+/// active (or when ONNX returned `None`): translates every known Romance technical term in a
+/// phrase while preserving unknown words instead of dropping the entire translation (e.g.
+/// `descalibrar senha` -> `descalibrar password`).
+pub(crate) fn translate_partial_technical_query(query: &str) -> Option<String> {
+    if !needs_translation(query) {
+        return None;
+    }
+    let raw_words: Vec<&str> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if raw_words.is_empty() || raw_words.len() > 8 {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(raw_words.len());
+    let mut translated_count = 0usize;
+    for raw in &raw_words {
+        if is_code_like_token(raw)
+            || is_common_english_word(raw)
+            || is_preserved_english_tech_term(raw)
+        {
+            out.push(raw.to_ascii_lowercase());
+            continue;
+        }
+        let folded = fold_romance_word(raw);
+        if matches!(
+            folded.as_str(),
+            "a" | "o"
+                | "os"
+                | "as"
+                | "um"
+                | "uma"
+                | "de"
+                | "do"
+                | "da"
+                | "dos"
+                | "das"
+                | "del"
+                | "el"
+                | "la"
+                | "los"
+                | "las"
+                | "un"
+                | "una"
+        ) {
+            continue;
+        }
+        if let Some((en, _)) = short_glossary_lookup(&folded) {
+            if !raw.eq_ignore_ascii_case(en) {
+                translated_count += 1;
+            }
+            out.push(en.to_owned());
+        } else {
+            out.push(folded);
+        }
+    }
+    if translated_count == 0 || out.is_empty() {
+        return None;
+    }
+    let joined = out.join(" ");
+    (!joined.eq_ignore_ascii_case(query.trim())).then_some(joined)
 }
 
 /// Unambiguous Romance software nouns that MarianMT routinely mistranslates in longer sentences

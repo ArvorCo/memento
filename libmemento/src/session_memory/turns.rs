@@ -5,7 +5,7 @@
 //! projects conversation history into a single normalized turn schema with tool calls,
 //! per-turn touched files, timestamps, and token usage.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,8 @@ use crate::ops_memory::redact_secrets;
 
 use super::parsers::{
     clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, query_sqlite_json_pub,
-    sqlite_table_columns_pub, SessionRecord, SessionTokens,
+    sqlite_table_columns_pub, t3_keep_message_turn, CodexTurnEvent, CodexTurnReducer,
+    SessionRecord, SessionTokens, T3_TOOL_ITEM_TYPES_SQL,
 };
 use super::SessionHit;
 
@@ -32,6 +33,9 @@ const MAX_SHOW_MAX_CHARS: usize = 128_000;
 const MAX_TURN_TEXT_CHARS: usize = 4_000;
 const MAX_TOOL_SUMMARY_CHARS: usize = 400;
 const MAX_LINE_BYTES: usize = 512 * 1024;
+/// Bound per-run T3 tool items fetched for `sessions show` (a single giant run can hold 10,000+
+/// items / 45+ MB of JSON, far above the 32–128 KB page budget).
+const MAX_T3_TOOLS_PER_RUN: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionToolCall {
@@ -123,20 +127,23 @@ struct T3MsgStub {
     run_id: String,
     clean: String,
     ts: Option<i64>,
+    owns_run_tools: bool,
 }
 
-type T3RunCacheValue = (
-    Vec<SessionToolCall>,
-    BTreeSet<String>,
+type T3SanitizedRunValue = (
+    Arc<Vec<SessionToolCall>>,
+    Arc<Vec<String>>,
     Option<SessionTokens>,
 );
 
 struct T3CachedSession {
     db_path: PathBuf,
     thread_id: String,
+    thread_stamp: String,
     has_items_table: bool,
     stubs: Vec<T3MsgStub>,
-    run_cache: Mutex<HashMap<String, T3RunCacheValue>>,
+    run_cache: Mutex<HashMap<String, T3SanitizedRunValue>>,
+    turn_cache: Mutex<HashMap<usize, SessionTurn>>,
 }
 
 enum CachedTurnsEntry {
@@ -147,8 +154,8 @@ enum CachedTurnsEntry {
 const SHOW_CACHE_MAX_ENTRIES: usize = 16;
 
 struct ShowTurnCache {
-    order: VecDeque<(String, String)>,
-    entries: HashMap<(String, String), CachedTurnsEntry>,
+    order: VecDeque<String>,
+    entries: HashMap<String, (String, CachedTurnsEntry)>,
 }
 
 impl ShowTurnCache {
@@ -159,35 +166,41 @@ impl ShowTurnCache {
         }
     }
 
-    fn get(&mut self, key: &(String, String)) -> Option<CachedTurnsEntry> {
-        let entry = self.entries.get(key)?;
-        let cloned = match entry {
+    fn clone_entry(entry: &CachedTurnsEntry) -> CachedTurnsEntry {
+        match entry {
             CachedTurnsEntry::Flat(v) => CachedTurnsEntry::Flat(Arc::clone(v)),
             CachedTurnsEntry::T3(v) => CachedTurnsEntry::T3(Arc::clone(v)),
-        };
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
+        }
+    }
+
+    fn touch(&mut self, src: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == src) {
             if let Some(k) = self.order.remove(pos) {
                 self.order.push_back(k);
             }
         }
-        Some(cloned)
     }
 
-    fn insert(&mut self, key: (String, String), value: CachedTurnsEntry) {
-        let src = key.0.clone();
-        self.order.retain(|k| {
-            if k.0 == src && k != &key {
-                self.entries.remove(k);
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+    fn get_with_stamp(&mut self, src: &str) -> Option<(String, CachedTurnsEntry)> {
+        let (st, entry) = self.entries.get(src)?;
+        let res = (st.clone(), Self::clone_entry(entry));
+        self.touch(src);
+        Some(res)
+    }
+
+    fn update_stamp(&mut self, src: &str, new_stamp: String) {
+        if let Some((st, _)) = self.entries.get_mut(src) {
+            *st = new_stamp;
+        }
+        self.touch(src);
+    }
+
+    fn insert(&mut self, src: String, stamp: String, value: CachedTurnsEntry) {
+        if let Some(pos) = self.order.iter().position(|k| k == &src) {
             self.order.remove(pos);
         }
-        self.entries.insert(key.clone(), value);
-        self.order.push_back(key);
+        self.entries.insert(src.clone(), (stamp, value));
+        self.order.push_back(src);
         while self.order.len() > SHOW_CACHE_MAX_ENTRIES {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -423,6 +436,10 @@ pub fn load_session_turns(
     let cursor = after_turn.unwrap_or(0);
 
     let cached_entry = load_or_cache_entry(rec);
+    if let Some(CachedTurnsEntry::T3(t3)) = cached_entry {
+        return materialize_t3_page_sanitized(&t3, cursor, eff_limit, eff_max_chars);
+    }
+
     let (total_turns, page_raw): (usize, Vec<(usize, RawTurn)>) = match cached_entry {
         Some(CachedTurnsEntry::Flat(all)) => {
             let total = all.len();
@@ -435,11 +452,7 @@ pub fn load_session_turns(
                 .collect();
             (total, slice)
         }
-        Some(CachedTurnsEntry::T3(t3)) => {
-            let total = t3.stubs.len();
-            let slice = materialize_t3_page(&t3, cursor, eff_limit);
-            (total, slice)
-        }
+        Some(CachedTurnsEntry::T3(_)) => unreachable!(),
         None => {
             let fallback = fallback_turns_from_transcript(rec);
             let total = fallback.len();
@@ -481,23 +494,33 @@ pub fn load_session_turns(
 
 fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
     let stamp = compute_source_stamp(rec)?;
-    let key = (rec.source_path.clone(), stamp);
+    let src = rec.source_path.clone();
     let cache = SHOW_TURN_CACHE.get_or_init(|| Mutex::new(ShowTurnCache::new()));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
+    let existing = cache.lock().ok().and_then(|mut g| g.get_with_stamp(&src));
+    if let Some((cached_stamp, entry)) = existing {
+        if cached_stamp == stamp {
             SHOW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            return Some(hit);
+            return Some(entry);
+        }
+        // For T3 SQLite, the shared WAL changes whenever ANY other T3 thread runs; validate this
+        // thread's own indexed message/item stamp (<0.5 ms) before invalidating its cached turns.
+        if let CachedTurnsEntry::T3(ref t3) = entry {
+            let live_thread_stamp =
+                compute_t3_thread_stamp(&t3.db_path, &t3.thread_id, t3.has_items_table);
+            if !live_thread_stamp.is_empty() && live_thread_stamp == t3.thread_stamp {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.update_stamp(&src, stamp);
+                }
+                SHOW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Some(entry);
+            }
         }
     }
 
     SHOW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     let built = build_native_entry(rec)?;
     if let Ok(mut guard) = cache.lock() {
-        let to_store = match &built {
-            CachedTurnsEntry::Flat(v) => CachedTurnsEntry::Flat(Arc::clone(v)),
-            CachedTurnsEntry::T3(v) => CachedTurnsEntry::T3(Arc::clone(v)),
-        };
-        guard.insert(key, to_store);
+        guard.insert(src, stamp, ShowTurnCache::clone_entry(&built));
     }
     Some(built)
 }
@@ -602,6 +625,28 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
         } else {
             msg.get("role").and_then(Value::as_str).unwrap_or("")
         };
+        // Pi emits standalone `role: "toolResult"` messages pairing with assistant `toolCall` blocks.
+        if is_droid && role == "toolResult" {
+            let is_error = msg
+                .get("isError")
+                .or_else(|| msg.get("is_error"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output_summary = extract_tool_result_text_raw(msg.get("content"));
+            if let Some(tid) = msg
+                .get("toolCallId")
+                .or_else(|| msg.get("tool_call_id"))
+                .and_then(Value::as_str)
+            {
+                if let Some(&(ti, ci)) = tool_index.get(tid) {
+                    if let Some(tc) = turns.get_mut(ti).and_then(|t| t.tool_calls.get_mut(ci)) {
+                        tc.output_summary = output_summary;
+                        tc.is_error = is_error;
+                    }
+                }
+            }
+            continue;
+        }
         if role != "user" && role != "assistant" {
             continue;
         }
@@ -631,15 +676,23 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
                                 }
                             }
                         }
-                        "tool_use" => {
+                        "tool_use" | "toolCall" => {
                             let name = item
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("tool")
                                 .to_owned();
-                            let input_val = item.get("input").unwrap_or(&Value::Null);
-                            extract_paths_from_tool_input_raw(input_val, &mut files);
-                            let input_summary = raw_json_value(input_val);
+                            let raw_input = item
+                                .get("input")
+                                .or_else(|| item.get("arguments"))
+                                .unwrap_or(&Value::Null);
+                            let parsed_input = match raw_input {
+                                Value::String(s) => serde_json::from_str::<Value>(s)
+                                    .unwrap_or_else(|_| raw_input.clone()),
+                                other => other.clone(),
+                            };
+                            extract_paths_from_tool_input_raw(&parsed_input, &mut files);
+                            let input_summary = raw_json_value(&parsed_input);
                             let tc_idx = tool_calls.len();
                             tool_calls.push(SessionToolCall {
                                 name,
@@ -774,6 +827,7 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
     let reader = BufReader::with_capacity(64 * 1024, boxed);
     let mut turns: Vec<RawTurn> = Vec::new();
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut reducer = CodexTurnReducer::default();
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { continue };
@@ -801,134 +855,87 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
         }
 
         let target = val.get("payload").unwrap_or(&val);
-        let target_type = target.get("type").and_then(Value::as_str).unwrap_or("");
+        match reducer.step_target(target) {
+            CodexTurnEvent::ToolCall {
+                starts_new_assistant_turn,
+            } => {
+                let name = target
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let raw_arg = target
+                    .get("arguments")
+                    .or_else(|| target.get("input"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let parsed_arg = match &raw_arg {
+                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(raw_arg.clone()),
+                    other => other.clone(),
+                };
+                let mut files = BTreeSet::new();
+                extract_paths_from_tool_input_raw(&parsed_arg, &mut files);
+                let input_summary = raw_json_value(&parsed_arg);
+                let call_id = target
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
 
-        // Tool calls (function_call / custom_tool_call)
-        if matches!(target_type, "function_call" | "custom_tool_call") {
-            let name = target
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_owned();
-            let raw_arg = target
-                .get("arguments")
-                .or_else(|| target.get("input"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            let parsed_arg = match &raw_arg {
-                Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(raw_arg.clone()),
-                other => other.clone(),
-            };
-            let mut files = BTreeSet::new();
-            extract_paths_from_tool_input_raw(&parsed_arg, &mut files);
-            let input_summary = raw_json_value(&parsed_arg);
-            let call_id = target
-                .get("call_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-
-            // Attach to trailing assistant turn or start a new assistant turn
-            let attach_last = turns.last().is_some_and(|t| t.role == "assistant");
-            if !attach_last {
+                if starts_new_assistant_turn || turns.is_empty() {
+                    turns.push(RawTurn {
+                        role: "assistant".to_owned(),
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                        files_touched: BTreeSet::new(),
+                        timestamp: ts,
+                        tokens: None,
+                    });
+                }
+                let ti = turns.len() - 1;
+                let ci = turns[ti].tool_calls.len();
+                turns[ti].files_touched.extend(files);
+                turns[ti].tool_calls.push(SessionToolCall {
+                    name,
+                    input_summary,
+                    output_summary: None,
+                    is_error: false,
+                });
+                if let Some(cid) = call_id {
+                    tool_index.insert(cid, (ti, ci));
+                }
+            }
+            CodexTurnEvent::ToolOutput => {
+                if let Some(cid) = target.get("call_id").and_then(Value::as_str) {
+                    if let Some(&(ti, ci)) = tool_index.get(cid) {
+                        let out_str = target.get("output").and_then(raw_json_value);
+                        let is_err = out_str.as_deref().is_some_and(|s| {
+                            let l = s.to_ascii_lowercase();
+                            l.contains("exit code: 1")
+                                || l.contains("exited with code 1")
+                                || l.starts_with("error:")
+                        });
+                        if let Some(tc) = turns.get_mut(ti).and_then(|t| t.tool_calls.get_mut(ci)) {
+                            tc.output_summary = out_str;
+                            tc.is_error = is_err;
+                        }
+                    }
+                }
+            }
+            CodexTurnEvent::Message {
+                role,
+                clean_multiline,
+            } => {
                 turns.push(RawTurn {
-                    role: "assistant".to_owned(),
-                    text: String::new(),
+                    role: role.to_owned(),
+                    text: clean_multiline,
                     tool_calls: Vec::new(),
                     files_touched: BTreeSet::new(),
                     timestamp: ts,
                     tokens: None,
                 });
             }
-            let ti = turns.len() - 1;
-            let ci = turns[ti].tool_calls.len();
-            turns[ti].files_touched.extend(files);
-            turns[ti].tool_calls.push(SessionToolCall {
-                name,
-                input_summary,
-                output_summary: None,
-                is_error: false,
-            });
-            if let Some(cid) = call_id {
-                tool_index.insert(cid, (ti, ci));
-            }
-            continue;
+            CodexTurnEvent::Ignore => {}
         }
-
-        // Tool outputs (function_call_output / custom_tool_call_output)
-        if matches!(
-            target_type,
-            "function_call_output" | "custom_tool_call_output"
-        ) {
-            if let Some(cid) = target.get("call_id").and_then(Value::as_str) {
-                if let Some(&(ti, ci)) = tool_index.get(cid) {
-                    let out_str = target.get("output").and_then(raw_json_value);
-                    let is_err = out_str.as_deref().is_some_and(|s| {
-                        let l = s.to_ascii_lowercase();
-                        l.contains("exit code: 1")
-                            || l.contains("exited with code 1")
-                            || l.starts_with("error:")
-                    });
-                    if let Some(tc) = turns.get_mut(ti).and_then(|t| t.tool_calls.get_mut(ci)) {
-                        tc.output_summary = out_str;
-                        tc.is_error = is_err;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // User / assistant messages
-        let role = target
-            .get("role")
-            .and_then(Value::as_str)
-            .or(match target_type {
-                "user_message" => Some("user"),
-                "agent_message" => Some("assistant"),
-                _ => None,
-            });
-        let Some(role) = role else { continue };
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-        let mut text = String::new();
-        if let Some(msg) = target.get("message").and_then(Value::as_str) {
-            text.push_str(msg);
-        } else if let Some(arr) = target.get("content").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = item.get("text").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        text.push(' ');
-                    }
-                    text.push_str(t);
-                }
-            }
-        } else if let Some(s) = target.get("content").and_then(Value::as_str) {
-            text.push_str(s);
-        }
-        if text.trim_start().starts_with("<user_instructions>")
-            || text.trim_start().starts_with("<environment_context>")
-        {
-            continue;
-        }
-        let clean = clean_turn_text_unredacted_pub(&text);
-        if clean.is_empty() {
-            continue;
-        }
-        // Avoid duplicating adjacent identical user/assistant message emitted by both event_msg and response_item
-        if turns
-            .last()
-            .is_some_and(|prev| prev.role == role && prev.text == clean)
-        {
-            continue;
-        }
-        turns.push(RawTurn {
-            role: role.to_owned(),
-            text: clean,
-            tool_calls: Vec::new(),
-            files_touched: BTreeSet::new(),
-            timestamp: ts,
-            tokens: None,
-        });
     }
     turns
 }
@@ -937,30 +944,77 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
+fn compute_t3_thread_stamp(db_path: &Path, thread_id: &str, has_items_table: bool) -> String {
     let tid_q = sql_quote(thread_id);
     let msg_sql = format!(
-        "SELECT COALESCE(run_id, '') AS run_id, role, COALESCE(created_at, '') AS created_at, \
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), MAX(created_at), '') AS max_ts \
+         FROM orchestration_v2_projection_messages WHERE thread_id = {tid_q};"
+    );
+    let (mcnt, mts) = query_sqlite_json_pub(db_path, &msg_sql)
+        .ok()
+        .flatten()
+        .and_then(|rows| rows.into_iter().next())
+        .map(|r| {
+            let c = r.get("cnt").and_then(Value::as_i64).unwrap_or(0);
+            let t = r
+                .get("max_ts")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (c, t)
+        })
+        .unwrap_or((0, String::new()));
+    let icnt = if has_items_table {
+        let item_sql = format!(
+            "SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_turn_items WHERE thread_id = {tid_q};"
+        );
+        query_sqlite_json_pub(db_path, &item_sql)
+            .ok()
+            .flatten()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|r| r.get("cnt").and_then(Value::as_i64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    format!("{mcnt}|{mts}|{icnt}")
+}
+
+fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
+    let tid_q = sql_quote(thread_id);
+    let msg_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_messages");
+    let streaming_filter = if msg_cols.iter().any(|c| c == "streaming") {
+        "AND streaming = 0"
+    } else {
+        ""
+    };
+    let run_id_expr = if msg_cols.iter().any(|c| c == "run_id") {
+        "COALESCE(run_id, '')"
+    } else {
+        "''"
+    };
+    let msg_sql = format!(
+        "SELECT {run_id_expr} AS run_id, role, COALESCE(created_at, '') AS created_at, \
          COALESCE(search_text, json_extract(payload_json, '$.text'), '') AS msg_text \
          FROM orchestration_v2_projection_messages \
-         WHERE thread_id = {tid_q} AND role IN ('user', 'assistant') \
+         WHERE thread_id = {tid_q} {streaming_filter} AND role IN ('user', 'assistant') \
          ORDER BY created_at, rowid;"
     );
     let Ok(Some(msg_rows)) = query_sqlite_json_pub(db_path, &msg_sql) else {
         return None;
     };
 
-    // Lightweight check of which run_ids have tool items (NO payload_json scanned!) so we know
-    // exact turn count even for tool-only assistant turns.
+    // Lightweight check of which run_ids have tool items (NO payload_json scanned!) using the
+    // EXACT same SQL predicate and turn-keeping helper as `parse_t3_sqlite_incremental`.
     let item_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_turn_items");
     let has_items_table = !item_cols.is_empty();
-    let mut runs_with_items: BTreeSet<String> = BTreeSet::new();
+    let mut runs_with_items: HashSet<String> = HashSet::new();
     if has_items_table {
         let distinct_sql = format!(
             "SELECT DISTINCT COALESCE(run_id, '') AS run_id \
              FROM orchestration_v2_projection_turn_items \
              WHERE thread_id = {tid_q} \
-               AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error');"
+               AND type IN ({T3_TOOL_ITEM_TYPES_SQL});"
         );
         if let Ok(Some(rows)) = query_sqlite_json_pub(db_path, &distinct_sql) {
             for r in rows {
@@ -974,259 +1028,306 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
     }
 
     let mut stubs: Vec<T3MsgStub> = Vec::with_capacity(msg_rows.len());
-    let mut seen_tool_runs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_tool_runs: HashSet<String> = HashSet::new();
     for row in msg_rows {
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let run_id = row.get("run_id").and_then(Value::as_str).unwrap_or("");
         let msg_text = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
         let ts = parse_rfc3339_secs(row.get("created_at").and_then(Value::as_str));
-        let clean = clean_turn_text_unredacted_pub(msg_text);
-        let has_tools = role == "assistant"
-            && !run_id.is_empty()
-            && runs_with_items.contains(run_id)
-            && !seen_tool_runs.contains(run_id);
-        if clean.is_empty() && !has_tools {
+        let Some((clean, owns_run_tools)) = t3_keep_message_turn(
+            role,
+            run_id,
+            msg_text,
+            &runs_with_items,
+            &mut seen_tool_runs,
+        ) else {
             continue;
-        }
-        if has_tools {
-            seen_tool_runs.insert(run_id.to_owned());
-        }
+        };
         stubs.push(T3MsgStub {
             role: role.to_owned(),
             run_id: run_id.to_owned(),
             clean,
             ts,
+            owns_run_tools,
         });
     }
     if stubs.is_empty() {
         return None;
     }
+    let thread_stamp = compute_t3_thread_stamp(db_path, thread_id, has_items_table);
     Some(T3CachedSession {
         db_path: db_path.to_path_buf(),
         thread_id: thread_id.to_owned(),
+        thread_stamp,
         has_items_table,
         stubs,
         run_cache: Mutex::new(HashMap::new()),
+        turn_cache: Mutex::new(HashMap::new()),
     })
 }
 
-fn materialize_t3_page(
+fn fetch_and_sanitize_t3_run(t3: &T3CachedSession, run_id: &str) -> T3SanitizedRunValue {
+    let tid_q = sql_quote(&t3.thread_id);
+    let rid_q = sql_quote(run_id);
+    let mut raw_tcs: Vec<SessionToolCall> = Vec::new();
+    let mut raw_files: BTreeSet<String> = BTreeSet::new();
+    let mut tokens: Option<SessionTokens> = None;
+
+    if t3.has_items_table {
+        let item_sql = format!(
+            "SELECT type, status, payload_json \
+             FROM orchestration_v2_projection_turn_items \
+             WHERE thread_id = {tid_q} \
+               AND run_id = {rid_q} \
+               AND type IN ({T3_TOOL_ITEM_TYPES_SQL}) \
+             ORDER BY ordinal \
+             LIMIT {MAX_T3_TOOLS_PER_RUN};"
+        );
+        if let Ok(Some(items)) = query_sqlite_json_pub(&t3.db_path, &item_sql) {
+            for item in items {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                let payload_str = item
+                    .get("payload_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
+                let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
+                match item_type {
+                    "command_execution" => {
+                        if payload
+                            .get("exitCode")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|c| c != 0)
+                        {
+                            is_error = true;
+                        }
+                        if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
+                            collect_path_mentions_pub(cmd, &mut raw_files);
+                        }
+                        raw_tcs.push(SessionToolCall {
+                            name: "command_execution".to_owned(),
+                            input_summary: payload.get("input").and_then(raw_json_value),
+                            output_summary: payload.get("output").and_then(raw_json_value),
+                            is_error,
+                        });
+                    }
+                    "dynamic_tool" => {
+                        let name = payload
+                            .get("toolName")
+                            .or_else(|| payload.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_owned();
+                        if let Some(inp) = payload.get("input") {
+                            extract_paths_from_tool_input_raw(inp, &mut raw_files);
+                        }
+                        raw_tcs.push(SessionToolCall {
+                            name,
+                            input_summary: payload.get("input").and_then(raw_json_value),
+                            output_summary: payload.get("output").and_then(raw_json_value),
+                            is_error,
+                        });
+                    }
+                    "file_change" => {
+                        if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
+                            let trimmed = fname.trim();
+                            if !trimmed.is_empty()
+                                && !trimmed.contains("://")
+                                && !trimmed.contains('@')
+                            {
+                                raw_files.insert(trimmed.to_owned());
+                            }
+                        }
+                        raw_tcs.push(SessionToolCall {
+                            name: "file_change".to_owned(),
+                            input_summary: payload.get("fileName").and_then(raw_json_value),
+                            output_summary: None,
+                            is_error,
+                        });
+                    }
+                    "file_search" => {
+                        raw_tcs.push(SessionToolCall {
+                            name: "file_search".to_owned(),
+                            input_summary: payload
+                                .get("title")
+                                .or_else(|| payload.get("input"))
+                                .and_then(raw_json_value),
+                            output_summary: None,
+                            is_error,
+                        });
+                    }
+                    "error" => {
+                        raw_tcs.push(SessionToolCall {
+                            name: "error".to_owned(),
+                            input_summary: None,
+                            output_summary: payload
+                                .get("text")
+                                .or_else(|| payload.get("title"))
+                                .and_then(raw_json_value),
+                            is_error: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let pt_cols =
+        sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_provider_turns");
+    let ra_cols = sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_run_attempts");
+    if !pt_cols.is_empty() && !ra_cols.is_empty() {
+        let tok_sql = format!(
+            "SELECT COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
+             FROM orchestration_v2_projection_provider_turns pt \
+             INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
+             WHERE pt.thread_id = {tid_q} AND ra.run_id = {rid_q};"
+        );
+        if let Ok(Some(trows)) = query_sqlite_json_pub(&t3.db_path, &tok_sql) {
+            let mut acc = SessionTokens::default();
+            for r in trows {
+                let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
+                if !tj.is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(tj) {
+                        if let Some(tok) = extract_usage_tokens(&v) {
+                            acc.add_assign(&tok);
+                        }
+                    }
+                }
+            }
+            if !acc.is_empty() {
+                tokens = Some(acc);
+            }
+        }
+    }
+
+    // Sanitize (redact & clip) ONCE before caching so repeat pages pay ZERO regex overhead!
+    let mut sanitized_files = BTreeSet::new();
+    for rf in raw_files {
+        let (masked, _) = redact_secrets(&rf);
+        if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
+            sanitized_files.insert(masked);
+        }
+    }
+    let sanitized_tcs: Vec<SessionToolCall> = raw_tcs
+        .into_iter()
+        .map(|tc| {
+            let input_summary = tc
+                .input_summary
+                .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
+                .filter(|s| !s.is_empty());
+            if let Some(ref inp) = input_summary {
+                collect_path_mentions_pub(inp, &mut sanitized_files);
+            }
+            SessionToolCall {
+                name: redact_and_clip(&tc.name, 120),
+                input_summary,
+                output_summary: tc
+                    .output_summary
+                    .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
+                    .filter(|s| !s.is_empty()),
+                is_error: tc.is_error,
+            }
+        })
+        .collect();
+    let files_vec: Vec<String> = sanitized_files
+        .into_iter()
+        .filter(|p| !p.contains("://") && !p.contains('@'))
+        .map(|p| redact_secrets(&p).0)
+        .filter(|p| !p.is_empty())
+        .take(30)
+        .collect();
+    (Arc::new(sanitized_tcs), Arc::new(files_vec), tokens)
+}
+
+fn materialize_t3_page_sanitized(
     t3: &T3CachedSession,
     cursor: usize,
     eff_limit: usize,
-) -> Vec<(usize, RawTurn)> {
-    let page_slice: Vec<(usize, &T3MsgStub)> = t3
-        .stubs
-        .iter()
-        .enumerate()
-        .skip(cursor)
-        .take(eff_limit)
-        .collect();
-    if page_slice.is_empty() {
-        return Vec::new();
-    }
+    eff_max_chars: usize,
+) -> (Vec<SessionTurn>, usize, bool, Option<usize>, bool) {
+    let total_turns = t3.stubs.len();
+    let mut selected: Vec<SessionTurn> = Vec::with_capacity(eff_limit.min(32));
+    let mut used_chars = 0usize;
+    let mut truncated = false;
 
-    let missing_runs: BTreeSet<String> = {
-        let guard = t3.run_cache.lock().ok();
-        page_slice
-            .iter()
-            .filter(|(_, s)| s.role == "assistant" && !s.run_id.is_empty())
-            .filter(|(_, s)| {
-                guard
-                    .as_ref()
-                    .is_none_or(|cache| !cache.contains_key(&s.run_id))
-            })
-            .map(|(_, s)| s.run_id.clone())
-            .collect()
-    };
-
-    if !missing_runs.is_empty() {
-        let tid_q = sql_quote(&t3.thread_id);
-        let in_clause = missing_runs
-            .iter()
-            .map(|rid| sql_quote(rid))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut tools_by_run: HashMap<String, (Vec<SessionToolCall>, BTreeSet<String>)> =
-            HashMap::new();
-        let mut tokens_by_run: HashMap<String, SessionTokens> = HashMap::new();
-
-        if t3.has_items_table {
-            let item_sql = format!(
-                "SELECT COALESCE(run_id, '') AS run_id, type, status, payload_json \
-                 FROM orchestration_v2_projection_turn_items \
-                 WHERE thread_id = {tid_q} \
-                   AND run_id IN ({in_clause}) \
-                   AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error') \
-                 ORDER BY ordinal;"
-            );
-            if let Ok(Some(items)) = query_sqlite_json_pub(&t3.db_path, &item_sql) {
-                for item in items {
-                    let run_id = item
-                        .get("run_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                    let payload_str = item
-                        .get("payload_json")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
-                    let entry = tools_by_run.entry(run_id).or_default();
-                    let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
-                    match item_type {
-                        "command_execution" => {
-                            if payload
-                                .get("exitCode")
-                                .and_then(Value::as_i64)
-                                .is_some_and(|c| c != 0)
-                            {
-                                is_error = true;
-                            }
-                            if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
-                                collect_path_mentions_pub(cmd, &mut entry.1);
-                            }
-                            entry.0.push(SessionToolCall {
-                                name: "command_execution".to_owned(),
-                                input_summary: payload.get("input").and_then(raw_json_value),
-                                output_summary: payload.get("output").and_then(raw_json_value),
-                                is_error,
-                            });
-                        }
-                        "dynamic_tool" => {
-                            let name = payload
-                                .get("toolName")
-                                .or_else(|| payload.get("title"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool")
-                                .to_owned();
-                            if let Some(inp) = payload.get("input") {
-                                extract_paths_from_tool_input_raw(inp, &mut entry.1);
-                            }
-                            entry.0.push(SessionToolCall {
-                                name,
-                                input_summary: payload.get("input").and_then(raw_json_value),
-                                output_summary: payload.get("output").and_then(raw_json_value),
-                                is_error,
-                            });
-                        }
-                        "file_change" => {
-                            if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
-                                let trimmed = fname.trim();
-                                if !trimmed.is_empty()
-                                    && !trimmed.contains("://")
-                                    && !trimmed.contains('@')
-                                {
-                                    entry.1.insert(trimmed.to_owned());
-                                }
-                            }
-                            entry.0.push(SessionToolCall {
-                                name: "file_change".to_owned(),
-                                input_summary: payload.get("fileName").and_then(raw_json_value),
-                                output_summary: None,
-                                is_error,
-                            });
-                        }
-                        "file_search" => {
-                            entry.0.push(SessionToolCall {
-                                name: "file_search".to_owned(),
-                                input_summary: payload
-                                    .get("title")
-                                    .or_else(|| payload.get("input"))
-                                    .and_then(raw_json_value),
-                                output_summary: None,
-                                is_error,
-                            });
-                        }
-                        "error" => {
-                            entry.0.push(SessionToolCall {
-                                name: "error".to_owned(),
-                                input_summary: None,
-                                output_summary: payload
-                                    .get("text")
-                                    .or_else(|| payload.get("title"))
-                                    .and_then(raw_json_value),
-                                is_error: true,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let pt_cols =
-            sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_provider_turns");
-        let ra_cols =
-            sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_run_attempts");
-        if !pt_cols.is_empty() && !ra_cols.is_empty() {
-            let tok_sql = format!(
-                "SELECT COALESCE(ra.run_id, '') AS run_id, \
-                 COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
-                 FROM orchestration_v2_projection_provider_turns pt \
-                 INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
-                 WHERE pt.thread_id = {tid_q} AND ra.run_id IN ({in_clause});"
-            );
-            if let Ok(Some(trows)) = query_sqlite_json_pub(&t3.db_path, &tok_sql) {
-                for r in trows {
-                    let rid = r
-                        .get("run_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
-                    if !rid.is_empty() && !tj.is_empty() {
-                        if let Ok(v) = serde_json::from_str::<Value>(tj) {
-                            if let Some(tok) = extract_usage_tokens(&v) {
-                                tokens_by_run.entry(rid).or_default().add_assign(&tok);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Ok(mut cache) = t3.run_cache.lock() {
-            for rid in missing_runs {
-                let (tcs, files) = tools_by_run.remove(&rid).unwrap_or_default();
-                let tok = tokens_by_run.remove(&rid);
-                cache.insert(rid, (tcs, files, tok));
-            }
-        }
-    }
-
-    let mut attached_runs: BTreeSet<&str> = BTreeSet::new();
-    let cache_guard = t3.run_cache.lock().ok();
-    page_slice
-        .into_iter()
-        .map(|(idx, s)| {
-            let (tool_calls, files, tokens) = if s.role == "assistant"
-                && !s.run_id.is_empty()
-                && attached_runs.insert(s.run_id.as_str())
+    for (idx, stub) in t3.stubs.iter().enumerate().skip(cursor).take(eff_limit) {
+        let turn_index = idx + 1;
+        let cached_turn = t3
+            .turn_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&turn_index).cloned());
+        let mut turn = if let Some(hit) = cached_turn {
+            hit
+        } else {
+            let text = redact_collapse_and_clip(&stub.clean, MAX_TURN_TEXT_CHARS);
+            let mut files = BTreeSet::new();
+            collect_path_mentions_pub(&text, &mut files);
+            let (tool_calls, run_files, tokens) = if stub.owns_run_tools && !stub.run_id.is_empty()
             {
-                cache_guard
-                    .as_ref()
-                    .and_then(|c| c.get(&s.run_id))
-                    .cloned()
-                    .unwrap_or_else(|| (Vec::new(), BTreeSet::new(), None))
+                let cached_run = t3
+                    .run_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(&stub.run_id).cloned());
+                let (tcs, rfiles, rtok) = match cached_run {
+                    Some(hit) => hit,
+                    None => {
+                        let built = fetch_and_sanitize_t3_run(t3, &stub.run_id);
+                        if let Ok(mut guard) = t3.run_cache.lock() {
+                            guard.insert(stub.run_id.clone(), built.clone());
+                        }
+                        built
+                    }
+                };
+                ((*tcs).clone(), Some(rfiles), rtok)
             } else {
-                (Vec::new(), BTreeSet::new(), None)
+                (Vec::new(), None, None)
             };
-            (
-                idx + 1,
-                RawTurn {
-                    role: s.role.clone(),
-                    text: s.clean.clone(),
-                    tool_calls,
-                    files_touched: files,
-                    timestamp: s.ts,
-                    tokens,
-                },
-            )
-        })
-        .collect()
+            if let Some(rfiles) = run_files {
+                for f in rfiles.iter() {
+                    files.insert(f.clone());
+                }
+            }
+            let built_turn = SessionTurn {
+                turn_index,
+                role: stub.role.clone(),
+                text,
+                tool_calls,
+                files_touched: files.into_iter().take(30).collect(),
+                timestamp: stub.ts,
+                timestamp_iso: format_iso(stub.ts),
+                tokens: tokens.filter(|t| !t.is_empty()),
+            };
+            if let Ok(mut guard) = t3.turn_cache.lock() {
+                // Keep per-thread sanitized turn cache bounded to avoid unbounded memory on huge threads
+                if guard.len() >= 400 {
+                    guard.clear();
+                }
+                guard.insert(turn_index, built_turn.clone());
+            }
+            built_turn
+        };
+
+        let cost = estimate_turn_chars(&turn);
+        if !selected.is_empty() && used_chars + cost > eff_max_chars {
+            truncated = true;
+            break;
+        }
+        if selected.is_empty() && cost > eff_max_chars {
+            turn.text = clip_chars(&turn.text, eff_max_chars.saturating_sub(256).max(256));
+            truncated = true;
+        }
+        used_chars += estimate_turn_chars(&turn);
+        selected.push(turn);
+    }
+
+    let last_returned = selected.last().map(|t| t.turn_index);
+    let has_more = last_returned.is_some_and(|last| last < total_turns);
+    let next_after_turn = if has_more { last_returned } else { None };
+    (selected, total_turns, has_more, next_after_turn, truncated)
 }
 
 fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {

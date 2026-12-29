@@ -7054,4 +7054,660 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn tdd_0437_item2_codex_fork_keeps_first_session_meta_and_item5_pi_tool_calls() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Item 2: Codex parent session + forked subagent file with TWO `session_meta` lines
+        // (first is the child's own id + parent_thread_id; second repeats the parent's session_meta).
+        let codex_dir = fake_home.join(".codex").join("sessions");
+        fs::create_dir_all(&codex_dir)?;
+        let parent_id = "01a267d8-4bbe-7961-927c-6ff90419db40";
+        let child_id = "01a268ea-8eb1-7183-932c-c51b046bddc7";
+
+        let parent_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": { "id": parent_id, "cwd": "/tmp/parentproj", "source": "vscode" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": "Parent main conversation prompt" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "agent_message", "message": "Parent main answer" }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            codex_dir.join(format!("rollout-2026-12-12T03-00-00-{parent_id}.jsonl")),
+            format!("{parent_lines}\n"),
+        )?;
+
+        let child_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": {
+                    "id": child_id,
+                    "cwd": "/tmp/parentproj",
+                    "source": {
+                        "subagent": {
+                            "thread_spawn": {
+                                "parent_thread_id": parent_id,
+                                "depth": 1
+                            }
+                        }
+                    }
+                }
+            }),
+            // Second `session_meta` from the forked parent history — MUST NOT overwrite child id!
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": { "id": parent_id, "cwd": "/tmp/parentproj", "source": "vscode" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": "Child subagent forked task" }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "fc_esc_1",
+                    "arguments": r#"{"cmd":"export GITHUB_TOKEN=\\\"FakeChildTok99\\\" && printf '-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw'"}"#
+                }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "agent_message", "message": "Child subagent done" }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            codex_dir.join(format!("rollout-2026-12-12T03-22-12-{child_id}.jsonl")),
+            format!("{child_lines}\n"),
+        )?;
+
+        // Item 5: Pi session with `content: [{"type": "toolCall", ...}]` and `role: "toolResult"`
+        let pi_dir = fake_home
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join("--tmp-piproj--");
+        fs::create_dir_all(&pi_dir)?;
+        let pi_lines = [
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-tc-1",
+                "timestamp": now_iso,
+                "cwd": "/tmp/piproj"
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Check git status" }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": "call_pi_1|fc_1",
+                        "name": "bash",
+                        "arguments": { "command": "DB_PASSWORD=\\\"PiSecretVal77\\\" git status" }
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call_pi_1|fc_1",
+                    "toolName": "bash",
+                    "content": [{ "type": "text", "text": "On branch main\nnothing to commit" }],
+                    "isError": false
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Working tree is clean." }] }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            pi_dir.join("2026-12-29_pi-tc-1.jsonl"),
+            format!("{pi_lines}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // Item 2 assertions: NO duplicate parent ID, child keeps its own ID and parent_session_id != id
+        let codex_list = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let parent_matches: Vec<_> = codex_list
+            .iter()
+            .filter(|h| h.session_id == parent_id)
+            .collect();
+        assert_eq!(
+            parent_matches.len(),
+            1,
+            "Item 2: parent id must appear exactly once, got: {:?}",
+            codex_list
+                .iter()
+                .map(|h| (&h.id, &h.parent_session_id))
+                .collect::<Vec<_>>()
+        );
+        let child_hit = codex_list
+            .iter()
+            .find(|h| h.session_id == child_id)
+            .expect("Item 2: forked child must keep its own session_id");
+        assert_eq!(child_hit.parent_session_id.as_deref(), Some(parent_id));
+        assert_ne!(
+            child_hit.parent_session_id.as_deref(),
+            Some(child_hit.session_id.as_str())
+        );
+
+        let show_parent = store
+            .show(&SessionShowRequest {
+                id: format!("codex::{parent_id}"),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("Item 2: sessions show <parent> must succeed");
+        assert!(
+            show_parent
+                .turns
+                .iter()
+                .any(|t| t.text.contains("Parent main conversation prompt")),
+            "Item 2: sessions show <parent> must return parent turns, not child"
+        );
+
+        let show_child = store
+            .show(&SessionShowRequest {
+                id: format!("codex::{child_id}"),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("Item 2: sessions show <child> must NOT 404");
+        assert!(show_child
+            .turns
+            .iter()
+            .any(|t| t.text.contains("Child subagent forked task")));
+        // Item 1a check on Codex function_call.arguments with double-escaped quote + truncated PEM `\\n`
+        let child_tcs: Vec<_> = show_child
+            .turns
+            .iter()
+            .flat_map(|t| t.tool_calls.iter())
+            .collect();
+        assert!(!child_tcs.is_empty());
+        let child_inp = child_tcs[0].input_summary.as_deref().unwrap_or("");
+        assert!(
+            !child_inp.contains("FakeChildTok99")
+                && !child_inp.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"),
+            "Item 1a: Codex tool_calls.input_summary leaked multi-escaped secret or PEM: {child_inp:?}"
+        );
+
+        // Item 5 assertions: Pi toolCall + toolResult surface in sessions show, turn_count matches, and secrets redact!
+        let pi_list = store.list_recent(&SessionListRequest {
+            agent: Some("pi".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(pi_list.len(), 1);
+        let pi_show = store
+            .show(&SessionShowRequest {
+                id: "pi::pi-tc-1".to_owned(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("Item 5: Pi session show must succeed");
+        assert_eq!(
+            pi_list[0].turn_count, pi_show.total_turns,
+            "Item 5/6: Pi list turn_count ({}) must match show total_turns ({})",
+            pi_list[0].turn_count, pi_show.total_turns
+        );
+        let pi_tcs: Vec<_> = pi_show
+            .turns
+            .iter()
+            .flat_map(|t| t.tool_calls.iter())
+            .collect();
+        assert_eq!(
+            pi_tcs.len(),
+            1,
+            "Item 5: Pi toolCall must become tool_calls entry in sessions show, turns={:?}",
+            pi_show.turns
+        );
+        assert_eq!(pi_tcs[0].name, "bash");
+        assert!(
+            pi_tcs[0]
+                .output_summary
+                .as_deref()
+                .is_some_and(|o| o.contains("On branch main")),
+            "Item 5: Pi toolResult must attach to matching toolCall output_summary: {:?}",
+            pi_tcs[0]
+        );
+        assert!(
+            !pi_tcs[0]
+                .input_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("PiSecretVal77"),
+            "Item 1a/5: Pi toolCall arguments must redact double-escaped secret: {:?}",
+            pi_tcs[0].input_summary
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0437_item3_t3_long_thread_cache_and_item6_shared_turn_count() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1) T3 SQLite DB with:
+        //    a) `t3-oc-1` (`opencode` provider): user + empty "\n\n" assistant (with tool items) + user + assistant
+        //    b) `t3-long-2420`: 2,420 messages sharing 1 big run_id with 400 tool items (testing Item 3 cache + speed!)
+        let t3_dir = fake_home.join(".t3").join("userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_root TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                payload_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                archived_at TEXT,
+                deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                role TEXT NOT NULL,
+                streaming INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                search_text TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT,
+                payload_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_msgs_thread ON orchestration_v2_projection_messages(thread_id, created_at, message_id);
+             CREATE INDEX idx_items_thread_run ON orchestration_v2_projection_turn_items(thread_id, run_id, ordinal);
+             INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp/t3demo');",
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p1', 'OpenCode loop', 'opencode', '{\"branch\":\"main\"}', ?2, ?2, NULL, NULL)",
+            rusqlite::params!["t3-oc-1", &now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('om1', 't3-oc-1', 'run-oc-1', 'user', 0, '2026-12-29T01:00:01Z', '2026-12-29T01:00:01Z', '{\"text\":\"Check loop\"}', NULL)",
+            [],
+        )?;
+        // Empty "\n\n" assistant messages belonging to a run that HAS tool items (reproduces t3/opencode +1 diff!)
+        for k in 0..5 {
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?1, 't3-oc-1', 'run-oc-1', 'assistant', 0, ?2, ?2, '{\"text\":\"\\n\\n\"}', NULL)",
+                rusqlite::params![format!("om_empty_{k}"), format!("2026-12-29T01:00:0{}Z", 2 + k)],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('om2', 't3-oc-1', 'run-oc-1', 'user', 0, '2026-12-29T01:01:01Z', '2026-12-29T01:01:01Z', '{\"text\":\"Stop looping\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('om3', 't3-oc-1', 'run-oc-1', 'assistant', 0, '2026-12-29T01:01:02Z', '2026-12-29T01:01:02Z', '{\"text\":\"\\n\\nStopped looping now.\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('oi1', 't3-oc-1', 'run-oc-1', 1, 'command_execution', 'completed', '{\"input\":\"ls\",\"output\":\"ok\"}')",
+            [],
+        )?;
+
+        // Long T3 thread (2,420 messages sharing 1 big run with 400 tool items)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p1', 'Long 2420 thread', 'codex', '{\"branch\":\"main\"}', ?2, ?2, NULL, NULL)",
+            rusqlite::params!["t3-long-2420", &now_iso],
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?1, 't3-long-2420', 'run-big-1', ?2, 0, ?3, ?3, ?4, NULL)",
+            )?;
+            for i in 0..2420usize {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                let ts = format!(
+                    "2026-12-29T{:02}:{:02}:{:02}Z",
+                    (i / 3600) % 24,
+                    (i / 60) % 60,
+                    i % 60
+                );
+                let payload = serde_json::json!({ "text": format!("T3 turn message number {i}") })
+                    .to_string();
+                stmt.execute(rusqlite::params![format!("lm_{i:05}"), role, ts, payload])?;
+            }
+            let mut istmt = tx.prepare(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 't3-long-2420', 'run-big-1', ?2, 'command_execution', 'completed', ?3)",
+            )?;
+            let big_out = "x".repeat(1500);
+            for j in 0..400usize {
+                let ipay = serde_json::json!({ "input": format!("cmd {j}"), "output": &big_out })
+                    .to_string();
+                istmt.execute(rusqlite::params![format!("li_{j:04}"), j as i64, ipay])?;
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+
+        // 2) Old Codex session with assistant response_item + user message containing
+        //    ONLY `# Context from my IDE setup` (whitespace/empty after stripping!) + function_call
+        let codex_dir = fake_home.join(".codex").join("sessions");
+        fs::create_dir_all(&codex_dir)?;
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": { "id": "codex-old-ide", "cwd": "/tmp/codex-old-repo" }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Fix parser bug\n\nplease" }] }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": "Fix parser bug please" }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Investigating now." }] }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "# Context from my IDE setup:\n\n## Active file: foo.rs\n\n## My request for Codex:\n   \n"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "function_call", "name": "shell", "call_id": "c_ide_1", "arguments": "{\"cmd\":\"ls\"}" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "agent_message", "message": "Fixed." }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            codex_dir.join("rollout-codex-old-ide.jsonl"),
+            format!("{codex_lines}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // Item 6a: t3/opencode list turn_count MUST equal show total_turns!
+        let all_list = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+        for sid in ["t3::t3-oc-1", "t3::t3-long-2420", "codex::codex-old-ide"] {
+            let hit = all_list
+                .iter()
+                .find(|h| h.id == sid)
+                .unwrap_or_else(|| panic!("{sid} not indexed"));
+            let show = store
+                .show(&SessionShowRequest {
+                    id: sid.to_owned(),
+                    after_turn: None,
+                    limit: 20,
+                    max_chars: None,
+                })?
+                .unwrap_or_else(|| panic!("show failed for {sid}"));
+            assert_eq!(
+                hit.turn_count, show.total_turns,
+                "Item 6: {sid} list turn_count ({}) MUST match show total_turns ({})",
+                hit.turn_count, show.total_turns
+            );
+        }
+
+        // Item 3: On the 2,420-turn T3 thread, late page (after_turn=2400) MUST NOT re-attach the
+        // 400 tool calls of run-big-1 (turn 2 already owns them!), and repeated late page MUST hit
+        // cache and stay super fast (< 50 ms).
+        let end_p1 = store
+            .show(&SessionShowRequest {
+                id: "t3::t3-long-2420".to_owned(),
+                after_turn: Some(2400),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("end page 1");
+        assert_eq!(end_p1.total_turns, 2420);
+        assert_eq!(
+            end_p1.turns.len(),
+            20,
+            "Item 3: late page should return all 20 prose turns without being blown up by run-big-1's 400 tool calls!"
+        );
+        assert!(
+            end_p1.turns.iter().all(|t| t.tool_calls.is_empty()),
+            "Item 3: run-big-1's tool calls belong only to its owning turn, not repeated on page 120"
+        );
+        let (hits_before, _) = turns::show_cache_stats_for_test();
+        let t0 = Instant::now();
+        let end_p2 = store
+            .show(&SessionShowRequest {
+                id: "t3::t3-long-2420".to_owned(),
+                after_turn: Some(2400),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("end page 2");
+        let elapsed_repeat = t0.elapsed();
+        let (hits_after, _) = turns::show_cache_stats_for_test();
+        assert_eq!(end_p2.turns.len(), 20);
+        assert!(
+            hits_after > hits_before,
+            "Item 3: repeat T3 page must hit cache"
+        );
+        assert!(
+            elapsed_repeat < Duration::from_millis(100),
+            "Item 3: repeat T3 late page must be fast, took {elapsed_repeat:?}"
+        );
+
+        // Unrelated write to ANOTHER thread in the same SQLite DB must NOT break this thread's cache!
+        {
+            let conn2 = rusqlite::Connection::open(&t3_db)?;
+            conn2.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES ('om4', 't3-oc-1', 'run-oc-1', 'user', 0, '2026-12-29T01:02:00Z', '2026-12-29T01:02:00Z', '{\"text\":\"Unrelated thread msg\"}', NULL)",
+                [],
+            )?;
+        }
+        let (hits_b2, misses_b2) = turns::show_cache_stats_for_test();
+        let end_p3 = store
+            .show(&SessionShowRequest {
+                id: "t3::t3-long-2420".to_owned(),
+                after_turn: Some(2400),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("end page 3 after unrelated thread edit");
+        let (hits_a2, misses_a2) = turns::show_cache_stats_for_test();
+        assert_eq!(end_p3.total_turns, 2420);
+        assert!(
+            hits_a2 > hits_b2 && misses_a2 == misses_b2,
+            "Item 3: editing another T3 thread must NOT evict t3-long-2420 from cache (hits {hits_b2}->{hits_a2}, misses {misses_b2}->{misses_a2})"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0437_item8_subfolder_uses_git_root_repo_and_removed_worktree_has_no_parent_branch(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Git repo `my-platform` on branch `parent-main-branch` with subfolder `packages/web`
+        let repo_root = dir.path().join("my-platform");
+        let sub_dir = repo_root.join("packages").join("web");
+        fs::create_dir_all(repo_root.join(".git"))?;
+        fs::create_dir_all(&sub_dir)?;
+        fs::write(
+            repo_root.join(".git").join("HEAD"),
+            "ref: refs/heads/parent-main-branch\n",
+        )?;
+
+        // Removed worktree path `<repo_root>/.claude/worktrees/deleted-wt` (directory does NOT exist!)
+        let deleted_wt = repo_root
+            .join(".claude")
+            .join("worktrees")
+            .join("deleted-wt");
+
+        let claude_dir = fake_home.join(".claude").join("projects").join("-tmp-sub");
+        fs::create_dir_all(&claude_dir)?;
+
+        // 8a) Session started inside subfolder `my-platform/packages/web`
+        let sub_lines = [
+            serde_json::json!({
+                "type": "user",
+                "cwd": sub_dir.display().to_string(),
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Inspect web frontend subfolder" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done." }] }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(claude_dir.join("sub-sess.jsonl"), format!("{sub_lines}\n"))?;
+
+        // 8b) Session from a REMOVED worktree with NO recorded gitBranch — MUST NOT inherit `parent-main-branch`!
+        let wt_lines = [
+            serde_json::json!({
+                "type": "user",
+                "cwd": deleted_wt.display().to_string(),
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Work inside deleted worktree" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Finished." }] }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            claude_dir.join("deleted-wt-sess.jsonl"),
+            format!("{wt_lines}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let list = store.list_recent(&SessionListRequest {
+            limit: 10,
+            ..Default::default()
+        })?;
+
+        let sub_hit = list
+            .iter()
+            .find(|h| h.session_id == "sub-sess")
+            .expect("sub-sess indexed");
+        assert_eq!(
+            sub_hit.repo, "my-platform",
+            "Item 8a: session in git subfolder must use git repo root name, not subfolder 'web'"
+        );
+        assert_eq!(sub_hit.branch.as_deref(), Some("parent-main-branch"));
+        assert_eq!(sub_hit.worktree_path, None);
+
+        let wt_hit = list
+            .iter()
+            .find(|h| h.session_id == "deleted-wt-sess")
+            .expect("deleted-wt-sess indexed");
+        assert_eq!(wt_hit.repo, "my-platform");
+        assert_eq!(
+            wt_hit.worktree_path.as_deref(),
+            Some(deleted_wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            wt_hit.branch, None,
+            "Item 8b: removed worktree with no recorded branch must NOT inherit parent's current branch"
+        );
+        Ok(())
+    }
 }

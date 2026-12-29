@@ -60,7 +60,7 @@ impl ToolCache {
 
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(CACHE_FILENAME);
-        let disk = if path.is_file() {
+        let disk = if fs::symlink_metadata(&path).is_ok() {
             match fs::read(&path)
                 .map_err(anyhow::Error::from)
                 .and_then(|raw| {

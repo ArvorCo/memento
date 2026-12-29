@@ -5,6 +5,52 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.37] - 2026-12-29
+
+### Fixed
+
+- **Multi-level escaped redaction & truncated PEM (`REDACTION_RULE_VERSION = 17`)**:
+  - added span-mapped JSON escape decoding (up to 6 nested escape layers) so secrets inside
+    single-, double-, and triple-escaped strings (`\"...\"`, `\\\"...\\\"`, `\\\\\\\"...\\\\\\\"`),
+    values containing spaces, and nested JSON-in-JSON tool arguments (`tool_calls[].input_summary`,
+    sessions, notes, code search, preflight, and ops) are matched after unescaping while preserving
+    surrounding escape structure
+  - extended unclosed/truncated PEM redaction to match multi-backslash `\\n` / `\\\\n` / `\\r\\n`
+    line breaks and trailing escaped quotes so truncated PEM bodies inside JSON tool inputs never leak
+- **Codex forked subagents**: kept the first `session_meta` record and ignored subsequent repeated
+  parent `session_meta` lines so forked subagent rollouts keep their own `session_id`, avoid
+  duplicate parent entries, never set `parent_session_id == session_id`, and resolve cleanly in
+  `sessions show`
+- **T3 long-thread `sessions show` performance & caching**:
+  - attached each `run_id`'s tool calls only once to its single owning turn across the thread
+    (instead of repeating them on every page) and bounded SQL item fetch per run
+  - cached sanitized runs and sanitized turns per thread and added lightweight indexed thread-local
+    stamp validation so unrelated writes to the shared T3 SQLite WAL do not evict cached threads
+- **Zero-model Portuguese glossary under `--bm25-only` / `MEMENTO_NO_DOWNLOAD=1`**:
+  - kept the deterministic technical glossary active under `--bm25-only` and `MEMENTO_NO_DOWNLOAD=1`
+    (still respecting `--no-translate` and skipping ONNX models)
+  - added partial word-by-word glossary fallback (plus common verbs like `redefinir` -> `reset`)
+    so unknown words never drop the translation of known technical terms
+  - added stopword-only fallback in `analyze_code_query` so single-word domain queries such as
+    `arquivo` -> `file` match symbols like `read_file`
+- **Pi `toolCall` and `toolResult` support**: `sessions show` and session indexing now parse Pi
+  `content: [{"type": "toolCall", "arguments": ...}]` blocks and pair standalone
+  `role: "toolResult"` messages into `tool_calls`
+- **Unified `turn_count` / `total_turns` counting**: shared `CodexTurnReducer` and
+  `t3_keep_message_turn` between `parsers.rs` and `turns.rs` (including T3 `streaming = 0` parity
+  and Codex `# Context from my IDE setup` whitespace normalization) so `sessions list` `turn_count`
+  matches `sessions show` `total_turns` by construction
+- **`scripts/install.sh` isolated home**: passed `MEMENTO_DATA_DIR=$MEMENTO_INSTALL_HOME/.memento`
+  to every `run_memento` invocation when `MEMENTO_INSTALL_HOME != HOME` and skipped host user
+  service registration (`launchctl` / `systemctl`) in isolated mode
+- **Session & ops edge cases**:
+  - sessions started in a subfolder of a git repository now resolve `repo` to the git repository
+    root name rather than the subfolder name
+  - removed worktrees without a recorded branch no longer inherit the parent repository's current
+    `HEAD` branch
+  - `ops_records.json` or `tool_cache.json` replaced by a directory is now quarantined to
+    `.corrupt-<timestamp>` just like an unreadable file
+
 ## [0.4.36] - 2026-12-29
 
 ### Fixed
@@ -842,6 +888,7 @@ All notable changes to Memento are documented here. The project follows
 Releases `0.1.0` through `0.3.0` have been archived in
 [docs/changelog-archive-0.1-0.3.md](docs/changelog-archive-0.1-0.3.md).
 
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.36...HEAD
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.37...HEAD
+[0.4.37]: https://github.com/ArvorCo/memento/compare/v0.4.36...v0.4.37
 [0.4.36]: https://github.com/ArvorCo/memento/compare/v0.4.35...v0.4.36
 [0.4.35]: https://github.com/ArvorCo/memento/compare/v0.4.34...v0.4.35

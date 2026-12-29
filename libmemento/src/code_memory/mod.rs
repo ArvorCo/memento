@@ -2454,7 +2454,12 @@ impl CodeStore {
     /// Runs the zero-dependency deterministic glossary FIRST (so short PT/ES/FR terms like
     /// `"senha"` -> `"password"` work even with zero ONNX models downloaded), then falls back
     /// to the local ONNX translator when enabled.
-    fn translate_query_for_search(&self, query: &str) -> Option<String> {
+    /// Translate non-English code queries via the zero-model deterministic technical glossary
+    /// FIRST (runs even without ONNX models AND under `--bm25-only` / `MEMENTO_NO_DOWNLOAD=1`),
+    /// then falls back to the local ONNX translator when `allow_onnx` and `is_enabled()`, and
+    /// finally falls back to partial word-by-word glossary replacement so an unknown word never
+    /// drops the translation of known technical terms (Item 4).
+    fn translate_query_for_search(&self, query: &str, allow_onnx: bool) -> Option<String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return None;
@@ -2467,14 +2472,18 @@ impl CodeStore {
                 }
             }
         }
-        if !self.translator.is_enabled() {
-            return None;
+        if allow_onnx && self.translator.is_enabled() {
+            if let Some(mt) = self
+                .translator
+                .translate_to_english(trimmed)
+                .ok()
+                .flatten()
+                .filter(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(trimmed))
+            {
+                return Some(mt);
+            }
         }
-        self.translator
-            .translate_to_english(trimmed)
-            .ok()
-            .flatten()
-            .filter(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(trimmed))
+        translator::translate_partial_technical_query(trimmed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2492,9 +2501,8 @@ impl CodeStore {
         let texts_only = kind.is_some_and(|k| k.eq_ignore_ascii_case(TEXT_KIND));
         let _active_query = ActiveQueryGuard::enter(&self.active_queries);
         let mut outcome = if texts_only {
-            let translate = !opts.bm25_only && !opts.no_translate;
-            let translated_query = if translate {
-                self.translate_query_for_search(query)
+            let translated_query = if !opts.no_translate {
+                self.translate_query_for_search(query, !opts.bm25_only)
             } else {
                 None
             };
@@ -2597,7 +2605,8 @@ impl CodeStore {
         // and Metal GPU embedding of the original query.
         // All three finish before `self.inner.lock()` reads the index, so freshly updated/deleted
         // files are always reflected on the same query while keeping p95 well under 500 ms.
-        let want_translate = !opts.bm25_only && !opts.no_translate;
+        let want_translate = !opts.no_translate;
+        let allow_onnx_translate = !opts.bm25_only;
         let want_embed = !opts.bm25_only && self.embedder.is_enabled();
         // Item 6b (0.4.12): Skip cold query embedding while target repo(s) still have 0 dense
         // vectors (e.g. right after `models download` while background backfill is starting),
@@ -2629,7 +2638,7 @@ impl CodeStore {
             let h_tr = if want_translate {
                 Some(s.spawn(|| {
                     let t0 = Instant::now();
-                    let out = self.translate_query_for_search(query);
+                    let out = self.translate_query_for_search(query, allow_onnx_translate);
                     (out, t0.elapsed().as_secs_f64() * 1000.0)
                 }))
             } else {
@@ -3541,8 +3550,9 @@ impl CodeStore {
         };
         // Give deterministic technical-glossary translations full English lexical parity while
         // keeping the anti-hallucination discount for free-form neural MT on large (>10k) repos.
-        let deterministic_tr =
-            has_translation && translator::translate_short_technical_query(query).is_some();
+        let deterministic_tr = has_translation
+            && (translator::translate_short_technical_query(query).is_some()
+                || translator::translate_partial_technical_query(query).is_some());
         let bm25_trust_en: f64 = if query_has_ident || any_exact_ident_match {
             1.0
         } else if deterministic_tr {
@@ -7408,6 +7418,36 @@ fn analyze_code_query(raw_query: &str, kind: Option<&str>) -> AnalyzedQuery {
         }
         if groups.len() >= 20 {
             break;
+        }
+    }
+
+    // Fallback when every query word was filtered by `is_stopword` (e.g. single-word domain
+    // queries like `"arquivo"` -> `"file"`, `"code"`, `"function"`): retain non-grammar tokens
+    // so `arquivo` -> `file` matches symbols like `read_file` instead of returning 0 hits.
+    if groups.is_empty() {
+        const PURE_GRAMMAR: &[&str] = &[
+            "a", "an", "and", "are", "as", "at", "be", "by", "com", "da", "das", "de", "do", "dos",
+            "em", "for", "from", "in", "is", "it", "na", "no", "of", "on", "or", "os", "para",
+            "por", "que", "se", "the", "to", "um", "uma", "with",
+        ];
+        for raw in &raw_words {
+            let f = fold_text(raw);
+            if f.len() < 2 || PURE_GRAMMAR.contains(&f.as_str()) {
+                continue;
+            }
+            if seen.insert(f.clone()) {
+                let mut variants = stem_variants(&f);
+                if f == "file" && !variants.contains(&"files".to_owned()) {
+                    variants.push("files".to_owned());
+                } else if f == "files" && !variants.contains(&"file".to_owned()) {
+                    variants.push("file".to_owned());
+                }
+                groups.push(QueryTermGroup {
+                    primary: f,
+                    variants,
+                    is_identifier: true,
+                });
+            }
         }
     }
 
@@ -13244,6 +13284,156 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
             5,
             3,
             CodeSearchOptions {
+                no_translate: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        assert_eq!(no_tr.translated_query, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0437_item4_glossary_runs_under_bm25_only_partial_unknown_word_and_arquivo_finds_read_file(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("code_data");
+        let repo_dir = dir.path().join("iorepo");
+        fs::create_dir_all(repo_dir.join("src"))?;
+        fs::write(
+            repo_dir.join("src/auth.rs"),
+            r#"
+pub fn verify_password(input: &str, expected_hash: &str) -> bool {
+    !input.is_empty() && !expected_hash.is_empty()
+}
+
+pub fn reset_password(user_id: &str, new_secret: &str) -> bool {
+    !user_id.is_empty() && !new_secret.is_empty()
+}
+
+pub fn read_file(path: &str) -> String {
+    format!("contents of {path}")
+}
+"#,
+        )?;
+        let store = CodeStore::open_or_create_with_components(
+            &data_dir,
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("iorepo"), &repo_dir)?;
+
+        // 1) `bm25_only: true` (set by CLI under MEMENTO_NO_DOWNLOAD=1 or --bm25-only) MUST still run glossary!
+        let bm25_opts = CodeSearchOptions {
+            bm25_only: true,
+            ..CodeSearchOptions::default()
+        };
+        let out_senha = store.search_rich_with_options(
+            "senha",
+            Some("iorepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            bm25_opts,
+        )?;
+        assert_eq!(
+            out_senha.translated_query.as_deref(),
+            Some("password"),
+            "Item 4: --bm25-only / MEMENTO_NO_DOWNLOAD=1 must still run zero-model glossary"
+        );
+        assert!(
+            out_senha
+                .hits
+                .iter()
+                .any(|h| h.symbol == "verify_password" || h.symbol == "reset_password"),
+            "Item 4: 'senha' under bm25_only must find password functions, got: {:?}",
+            out_senha.hits.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+
+        // 2a) `redefinir senha` must translate and find `reset_password`
+        let out_redef = store.search_rich_with_options(
+            "redefinir senha",
+            Some("iorepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            bm25_opts,
+        )?;
+        assert!(
+            out_redef
+                .translated_query
+                .as_deref()
+                .is_some_and(|t| t.contains("password")),
+            "Item 4: 'redefinir senha' must translate instead of dropping phrase, got: {:?}",
+            out_redef.translated_query
+        );
+        assert!(
+            out_redef.hits.iter().any(|h| h.symbol == "reset_password"),
+            "Item 4: 'redefinir senha' must find reset_password, got: {:?}",
+            out_redef.hits.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+
+        // 2b) Arbitrary unknown word (`descalibrar senha`) must NOT drop the translation of `senha`!
+        let out_unk = store.search_rich_with_options(
+            "descalibrar senha",
+            Some("iorepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            bm25_opts,
+        )?;
+        assert!(
+            out_unk
+                .translated_query
+                .as_deref()
+                .is_some_and(|t| t.contains("password")),
+            "Item 4: unknown word must not drop glossary translation of 'senha', got: {:?}",
+            out_unk.translated_query
+        );
+        assert!(
+            out_unk
+                .hits
+                .iter()
+                .any(|h| h.symbol == "verify_password" || h.symbol == "reset_password"),
+            "Item 4: 'descalibrar senha' must still match password functions, got: {:?}",
+            out_unk.hits.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+
+        // 3) `arquivo` -> `file` MUST find `read_file`!
+        let out_arq = store.search_rich_with_options(
+            "arquivo",
+            Some("iorepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            bm25_opts,
+        )?;
+        assert_eq!(out_arq.translated_query.as_deref(), Some("file"));
+        assert!(
+            out_arq.hits.iter().any(|h| h.symbol == "read_file"),
+            "Item 4: 'arquivo' -> 'file' must find read_file, got: {:?}",
+            out_arq.hits.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+
+        // 4) `--no-translate` still disables glossary
+        let no_tr = store.search_rich_with_options(
+            "senha",
+            Some("iorepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions {
+                bm25_only: true,
                 no_translate: true,
                 ..CodeSearchOptions::default()
             },

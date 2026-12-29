@@ -12,7 +12,7 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 16;
+pub const REDACTION_RULE_VERSION: u32 = 17;
 
 /// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
 /// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
@@ -113,6 +113,62 @@ fn is_pem_header_or_base64_segment(raw_seg: &str) -> bool {
             .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/'))
 }
 
+/// Returns the byte length of a leading escaped newline (`\n`, `\\n`, `\\\\n`, `\r\n`, `\\r\\n`,
+/// etc.) at the start of `s`, or `0` if none.
+fn escaped_nl_prefix_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut bs = 0usize;
+    while bs < bytes.len() && bytes[bs] == b'\\' {
+        bs += 1;
+    }
+    if bs == 0 || bs >= bytes.len() {
+        return 0;
+    }
+    match bytes[bs] {
+        b'n' => bs + 1,
+        b'r' => {
+            let mut rest = bs + 1;
+            let mut bs2 = 0usize;
+            while rest + bs2 < bytes.len() && bytes[rest + bs2] == b'\\' {
+                bs2 += 1;
+            }
+            if bs2 > 0 && bytes.get(rest + bs2) == Some(&b'n') {
+                rest += bs2 + 1;
+            }
+            rest
+        }
+        _ => 0,
+    }
+}
+
+/// Returns the byte length of a leading escaped whitespace/newline (`\n`, `\r`, `\t`, `\\n`, etc.).
+fn escaped_ws_prefix_len(s: &str) -> usize {
+    let nl = escaped_nl_prefix_len(s);
+    if nl > 0 {
+        return nl;
+    }
+    let bytes = s.as_bytes();
+    let mut bs = 0usize;
+    while bs < bytes.len() && bytes[bs] == b'\\' {
+        bs += 1;
+    }
+    if bs > 0 && bytes.get(bs) == Some(&b't') {
+        bs + 1
+    } else {
+        0
+    }
+}
+
+/// True when `s` begins with `min_backslashes` or more `\` immediately followed by `"` or `'`.
+fn has_escaped_quote_prefix(s: &str, min_backslashes: usize) -> bool {
+    let bytes = s.as_bytes();
+    let mut bs = 0usize;
+    while bs < bytes.len() && bytes[bs] == b'\\' {
+        bs += 1;
+    }
+    bs >= min_backslashes && bytes.get(bs).is_some_and(|&b| b == b'"' || b == b'\'')
+}
+
 /// Mask complete AND unclosed/truncated PEM private key blocks BEFORE named-variable rules run
 /// (Audit Item 7), so `PRIVATE_KEY="-----BEGIN ..."` never loses its `BEGIN` line and leaves the
 /// PEM body exposed. When `preserve_lines` is true (Audit Item 8), every redacted line keeps its
@@ -154,22 +210,16 @@ fn redact_pem_private_keys(input: &str, preserve_lines: bool) -> Option<String> 
             out.push_str(&src[cursor..m.start()]);
             let mut end = m.end();
 
-            // Case A: escaped literal `\n` / `\r\n` segments on the same line (e.g. `.env` / JSON)
+            // Case A: escaped literal `\n`, `\\n`, `\\\\n`, `\r\n`, `\\r\\n` segments on the same line
             while end < src.len() {
                 let rem = &src[end..];
-                let esc_len = if rem.starts_with(r"\r\n") {
-                    4
-                } else if rem.starts_with(r"\n") {
-                    2
-                } else {
-                    0
-                };
+                let esc_len = escaped_nl_prefix_len(rem);
                 if esc_len == 0 {
                     break;
                 }
                 let seg_start = end + esc_len;
                 let after_esc = &src[seg_start..];
-                // Segment ends at next `\n`, `\r\n`, quote, newline, or EOF
+                // Segment ends at next escaped newline, escaped quote, raw quote, newline, or EOF
                 let mut seg_len = after_esc.len();
                 for (i, ch) in after_esc.char_indices() {
                     if ch == '"' || ch == '\'' || ch == '\n' || ch == '\r' {
@@ -177,8 +227,8 @@ fn redact_pem_private_keys(input: &str, preserve_lines: bool) -> Option<String> 
                         break;
                     }
                     if ch == '\\'
-                        && (after_esc[i..].starts_with(r"\n")
-                            || after_esc[i..].starts_with(r"\r\n"))
+                        && (escaped_nl_prefix_len(&after_esc[i..]) > 0
+                            || has_escaped_quote_prefix(&after_esc[i..], 1))
                     {
                         seg_len = i;
                         break;
@@ -2180,15 +2230,30 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                 let raw_val_full = &found["value"];
                 let escaped_dq = raw_val_full.starts_with(r#"\""#);
                 let escaped_sq = raw_val_full.starts_with(r#"\'"#);
+                // Defer multi-level escaped quotes (`\\\"...\\\"`, `\\\\\\\"...\\\\\\\"`) to the
+                // escape-decoding pass so the unquoted branch (which stops at `"`) never masks the
+                // backslash run itself or partially eats up to a space.
+                if !escaped_dq && !escaped_sq && has_escaped_quote_prefix(&line[sep_m.end()..], 2) {
+                    let advance_to = sep_m.end();
+                    if redacted {
+                        out.push_str(&line[pos..advance_to]);
+                    }
+                    pos = advance_to;
+                    continue;
+                }
                 let raw_val =
                     if !(raw_val_full.starts_with(['"', '\'', '`']) || escaped_dq || escaped_sq) {
-                        // Stop unquoted values before JSON-escaped `\n` / `\r` / `\t` delimiters so
-                        // `api_key=secret\n-----BEGIN ...` preserves `\n` and never confuses the
-                        // following `[REDACTED_SECRET]` for an array index.
-                        let cut = [r"\r\n", r"\n", r"\r", r"\t"]
-                            .iter()
-                            .filter_map(|esc| raw_val_full.find(esc))
-                            .min();
+                        // Stop unquoted values before JSON-escaped `\n` / `\\n` / `\r` / `\t` or
+                        // trailing escaped quotes (`\"` / `\\\"`) so `api_key=secret\\n-----BEGIN ...`
+                        // preserves the escape and never confuses `[REDACTED_SECRET]` for an index.
+                        let cut = raw_val_full
+                            .char_indices()
+                            .find(|&(i, ch)| {
+                                ch == '\\'
+                                    && (escaped_ws_prefix_len(&raw_val_full[i..]) > 0
+                                        || has_escaped_quote_prefix(&raw_val_full[i..], 1))
+                            })
+                            .map(|(i, _)| i);
                         if let Some(idx) = cut {
                             whole.end = sep_m.end() + idx;
                             &raw_val_full[..idx]
@@ -2293,11 +2358,18 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                                 || is_unclosed_quote
                                 || looks_like_secret_token(value)
                                 || value.contains(';')
+                                || ((escaped_dq || escaped_sq)
+                                    && (password || key.contains('_'))
+                                    && !value.contains(". "))
                                 || (value.len() >= 6
                                     && !value.contains(". ")
                                     && (key.contains('_')
                                         || key.chars().any(char::is_uppercase)
                                         || password)));
+                        let trailing_has_escaped_nl_redacted = {
+                            let nl_len = escaped_nl_prefix_len(trailing);
+                            nl_len > 0 && trailing[nl_len..].starts_with(REDACTED)
+                        };
                         let env_secret_assign = sep.contains('=')
                             && !was_quoted_or_unclosed
                             && !value.contains(char::is_whitespace)
@@ -2310,8 +2382,7 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                                 || key
                                     .chars()
                                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                                || trailing.starts_with(r"\n[REDACTED_SECRET]")
-                                || trailing.starts_with(r"\r\n[REDACTED_SECRET]"));
+                                || trailing_has_escaped_nl_redacted);
                         let should_mask = if bare_pin {
                             numeric_pin || is_credential(value, false)
                         } else if bare_pass || is_arrow {
@@ -6282,7 +6353,247 @@ fn redact_secrets_cow<'a>(input: &'a str) -> (Cow<'a, str>, bool) {
     redact_secrets_cow_with_mode(input, false)
 }
 
+type EscapeSpan = (usize, usize, usize);
+
+/// Unescape one JSON-style backslash layer (`\\`, `\"`, `\'`, `\n`, `\r`, `\t`) while tracking
+/// each emitted character's `(u_byte_start, orig_byte_start, orig_byte_end)` span in the source.
+fn unescape_one_layer_with_spans(
+    s: &str,
+    prev_spans: &[EscapeSpan],
+) -> Option<(String, Vec<EscapeSpan>)> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() != prev_spans.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut spans = Vec::with_capacity(chars.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let decoded = match chars[i + 1] {
+                '\\' => Some('\\'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                'n' => Some('\n'),
+                'r' => Some('\r'),
+                't' => Some('\t'),
+                _ => None,
+            };
+            if let Some(d) = decoded {
+                let u_start = out.len();
+                out.push(d);
+                spans.push((u_start, prev_spans[i].1, prev_spans[i + 1].2));
+                changed = true;
+                i += 2;
+                continue;
+            }
+        }
+        let u_start = out.len();
+        out.push(ch);
+        spans.push((u_start, prev_spans[i].1, prev_spans[i].2));
+        i += 1;
+    }
+    changed.then_some((out, spans))
+}
+
+/// Given `u` and `redacted_u` produced by replacing zero or more spans of `u` with `REDACTED`,
+/// return the exact `(u_byte_start, u_byte_end)` spans in `u` that were replaced.
+fn diff_redacted_spans(u: &str, redacted_u: &str) -> Option<Vec<(usize, usize)>> {
+    if u == redacted_u {
+        return Some(Vec::new());
+    }
+    let pieces: Vec<&str> = redacted_u.split(REDACTED).collect();
+    if pieces.len() < 2 {
+        return None;
+    }
+    let first = pieces[0];
+    if !u.starts_with(first) {
+        return None;
+    }
+    let mut cursor = first.len();
+    let mut replaced: Vec<(usize, usize)> = Vec::new();
+    let last_idx = pieces.len() - 1;
+
+    for (idx, piece) in pieces.iter().enumerate().skip(1) {
+        if idx == last_idx {
+            if piece.is_empty() {
+                if u[cursor..] != *REDACTED {
+                    replaced.push((cursor, u.len()));
+                }
+                cursor = u.len();
+            } else {
+                if u.len() < piece.len() || !u.ends_with(piece) {
+                    return None;
+                }
+                let end_pos = u.len() - piece.len();
+                if end_pos < cursor {
+                    return None;
+                }
+                if &u[cursor..end_pos] != REDACTED {
+                    replaced.push((cursor, end_pos));
+                }
+                cursor = u.len();
+            }
+            break;
+        }
+        if piece.is_empty() {
+            // Adjacent `[REDACTED_SECRET][REDACTED_SECRET]`
+            if u[cursor..].starts_with(REDACTED) {
+                cursor += REDACTED.len();
+            }
+            continue;
+        }
+        // If `u` already had a literal `[REDACTED_SECRET]` followed by `piece`, keep it untouched.
+        if u[cursor..].starts_with(REDACTED) && u[cursor + REDACTED.len()..].starts_with(piece) {
+            cursor += REDACTED.len() + piece.len();
+            continue;
+        }
+        // Search for `piece` strictly after at least 1 byte of secret material.
+        let search_from = u[cursor..]
+            .chars()
+            .next()
+            .map(|c| cursor + c.len_utf8())
+            .unwrap_or(u.len());
+        let rel = u.get(search_from..)?.find(piece)?;
+        let match_pos = search_from + rel;
+        replaced.push((cursor, match_pos));
+        cursor = match_pos + piece.len();
+    }
+
+    if cursor != u.len() || replaced.is_empty() {
+        return None;
+    }
+    Some(replaced)
+}
+
+/// Map a byte range `(u_start, u_end)` in an unescaped string back to `(orig_start, orig_end)` in
+/// the original string using the character-level span table.
+fn map_u_span_to_orig(
+    u_start: usize,
+    u_end: usize,
+    spans: &[(usize, usize, usize)],
+    u_len: usize,
+    orig_len: usize,
+) -> Option<(usize, usize)> {
+    if u_start >= u_end || u_end > u_len {
+        return None;
+    }
+    let first_idx = spans.binary_search_by_key(&u_start, |s| s.0).ok()?;
+    let last_idx = if u_end == u_len {
+        spans.len().checked_sub(1)?
+    } else {
+        let next_idx = spans.binary_search_by_key(&u_end, |s| s.0).ok()?;
+        next_idx.checked_sub(1)?
+    };
+    let orig_start = spans[first_idx].1;
+    let orig_end = spans[last_idx].2;
+    if orig_start < orig_end && orig_end <= orig_len {
+        Some((orig_start, orig_end))
+    } else {
+        None
+    }
+}
+
+/// Apply single-pass redaction across up to 4 JSON-style backslash-escape layers so secrets
+/// embedded inside multi-level JSON-in-JSON strings (`\\\"v\\\"`, `\\\\\\\"v\\\\\\\"`, `\\n` PEM)
+/// are matched after unescaping while preserving all surrounding escape sequences intact.
+fn redact_escaped_layers(input: &str, preserve_lines: bool) -> Option<String> {
+    if !input.as_bytes().contains(&b'\\') {
+        return None;
+    }
+    // Fast gate: skip strings that contain no secret keyword, known token prefix, or URL creds.
+    if !secret_keyword_prefilter().is_match(input.as_bytes())
+        && !secret_patterns_prefilter().is_match(input.as_bytes())
+        && !(input.contains("://") && input.contains('@'))
+    {
+        return None;
+    }
+
+    let mut cur = input.to_owned();
+    let mut any_changed = false;
+
+    for _round in 0..4 {
+        let mut layer_str = cur.clone();
+        let mut layer_spans: Vec<(usize, usize, usize)> = cur
+            .char_indices()
+            .map(|(i, ch)| (i, i, i + ch.len_utf8()))
+            .collect();
+        let mut round_changed = false;
+
+        for _depth in 0..6 {
+            let Some((next_str, next_spans)) =
+                unescape_one_layer_with_spans(&layer_str, &layer_spans)
+            else {
+                break;
+            };
+            layer_str = next_str;
+            layer_spans = next_spans;
+
+            let (redacted_u, did) = redact_secrets_single_pass(&layer_str, false);
+            if !did {
+                continue;
+            }
+            let Some(u_ranges) = diff_redacted_spans(&layer_str, redacted_u.as_ref()) else {
+                continue;
+            };
+            let mut orig_ranges: Vec<(usize, usize)> = Vec::with_capacity(u_ranges.len());
+            for (us, ue) in u_ranges {
+                if let Some((os, oe)) =
+                    map_u_span_to_orig(us, ue, &layer_spans, layer_str.len(), cur.len())
+                {
+                    if let Some(last) = orig_ranges.last_mut() {
+                        if os <= last.1 {
+                            last.1 = last.1.max(oe);
+                            continue;
+                        }
+                    }
+                    orig_ranges.push((os, oe));
+                }
+            }
+            if orig_ranges.is_empty() {
+                continue;
+            }
+            let mut rebuilt = String::with_capacity(cur.len());
+            let mut cursor = 0usize;
+            for (os, oe) in orig_ranges {
+                rebuilt.push_str(&cur[cursor..os]);
+                if preserve_lines {
+                    rebuilt.push_str(&preserve_newlines_redacted(&cur[os..oe]));
+                } else {
+                    rebuilt.push_str(REDACTED);
+                }
+                cursor = oe;
+            }
+            rebuilt.push_str(&cur[cursor..]);
+            if rebuilt != cur {
+                cur = rebuilt;
+                any_changed = true;
+                round_changed = true;
+                break;
+            }
+        }
+        if !round_changed {
+            break;
+        }
+    }
+
+    any_changed.then_some(cur)
+}
+
 fn redact_secrets_cow_with_mode<'a>(input: &'a str, preserve_lines: bool) -> (Cow<'a, str>, bool) {
+    let (mut current, mut redacted) = redact_secrets_single_pass(input, preserve_lines);
+    if current.as_bytes().contains(&b'\\') {
+        if let Some(clean) = redact_escaped_layers(current.as_ref(), preserve_lines) {
+            current = Cow::Owned(clean);
+            redacted = true;
+        }
+    }
+    (current, redacted)
+}
+
+fn redact_secrets_single_pass<'a>(input: &'a str, preserve_lines: bool) -> (Cow<'a, str>, bool) {
     // 1. Multi-line PEM private keys MUST run BEFORE named-secret / table rules so an assignment
     // like `PRIVATE_KEY="-----BEGIN ..."` never strips the BEGIN line and leaks the PEM body.
     let mut redacted = false;
@@ -9576,6 +9887,103 @@ create a report and alter layout without secrets.\n";
                 clean,
                 "Item 2: redaction must be idempotent for {clean:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tdd_0437_item1_multilevel_escaped_secrets_and_truncated_pem_double_newline() {
+        const {
+            assert!(
+                REDACTION_RULE_VERSION >= 17,
+                "Item 1 (0.4.37): REDACTION_RULE_VERSION must be bumped to >= 17"
+            );
+        }
+        let forms = [
+            "DB_PASSWORD=",
+            "export GITHUB_TOKEN=",
+            "password: ",
+            "api_key=",
+        ];
+        let values = [
+            ("v", "v"),
+            ("FakeSec99", "FakeSec99"),
+            ("my secret value 42", "secret value"),
+        ];
+        // Escape levels 1 (`\"`), 2 (`\\\"`), and 3 (`\\\\\\\"`)
+        let quote_levels = [r#"\""#, r#"\\\""#, r#"\\\\\\\""#];
+
+        for form in forms {
+            for (val, needle) in values {
+                for (lvl_idx, q) in quote_levels.iter().enumerate() {
+                    let level = lvl_idx + 1;
+                    let sample = format!("{form}{q}{val}{q}");
+                    let (clean, did) = redact_secrets(&sample);
+                    assert!(
+                        did,
+                        "Item 1: expected redaction at escape level {level} for {sample:?}"
+                    );
+                    assert!(
+                        !clean.contains(needle),
+                        "Item 1: secret {needle:?} leaked at escape level {level}: {clean:?} (input: {sample:?})"
+                    );
+                    assert!(
+                        clean.contains(REDACTED),
+                        "Item 1: missing REDACTED marker at level {level}: {clean:?}"
+                    );
+                    assert_eq!(
+                        redact_secrets(&clean).0,
+                        clean,
+                        "Item 1: not idempotent at level {level}: {clean:?}"
+                    );
+
+                    // Also test wrapped inside JSON-in-JSON (like tool_calls[].input_summary)
+                    let raw_inner = format!(r#"{form}"{val}""#);
+                    let json1 = serde_json::to_string(&serde_json::json!({ "command": raw_inner }))
+                        .unwrap();
+                    let json2 =
+                        serde_json::to_string(&serde_json::json!({ "arguments": json1 })).unwrap();
+                    let json3 =
+                        serde_json::to_string(&serde_json::json!({ "payload": json2 })).unwrap();
+                    for (j_lvl, j_str) in [(1, json1), (2, json2), (3, json3)] {
+                        let (j_clean, j_did) = redact_secrets(&j_str);
+                        assert!(
+                            j_did,
+                            "Item 1 JSON-in-JSON level {j_lvl} not redacted: {j_str:?}"
+                        );
+                        assert!(
+                            !j_clean.contains(needle),
+                            "Item 1 JSON-in-JSON level {j_lvl} leaked {needle:?}: {j_clean:?}"
+                        );
+                        assert_eq!(
+                            redact_secrets(&j_clean).0,
+                            j_clean,
+                            "Item 1 JSON-in-JSON level {j_lvl} not idempotent: {j_clean:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Truncated PEM (no END) with `\\n` (double backslash) and `\\\\n` inside tool input JSON
+        for raw_pem in [
+            r#"{"command":"printf '-----BEGIN RSA PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA7fakeTruncBody11\\nMIIEpAIBAAKCAQEA7fakeTruncBody22'"}"#,
+            r#"{"arguments":"{\"cmd\":\"echo \\\"-----BEGIN PRIVATE KEY-----\\\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\\\\nABCD1234567890+/=\\\"\"}"}"#,
+            r#"{"command":"api_key=FakeBeforePem99\\n-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"}"#,
+        ] {
+            let (clean, did) = redact_secrets(raw_pem);
+            assert!(
+                did,
+                "Item 1: truncated PEM with \\\\n must redact: {raw_pem:?}"
+            );
+            assert!(
+                !clean.contains("fakeTruncBody11")
+                    && !clean.contains("fakeTruncBody22")
+                    && !clean.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw")
+                    && !clean.contains("ABCD1234567890+/=")
+                    && !clean.contains("FakeBeforePem99"),
+                "Item 1: truncated PEM body or preceding secret leaked: {clean:?}"
+            );
+            assert_eq!(redact_secrets(&clean).0, clean);
         }
     }
 }

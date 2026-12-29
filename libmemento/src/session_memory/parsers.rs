@@ -339,6 +339,15 @@ fn detect_worktree_and_git_from_cwd(cwd: &str) -> (Option<String>, Option<String
         None => (None, None),
     };
 
+    // Item 8b: If `cwd` matches a worktree path whose directory was already removed, do NOT walk
+    // up into the parent repository's `.git/HEAD` (the parent's current branch is not this
+    // removed worktree's branch).
+    if let Some(ref wt) = pattern_wt {
+        if !Path::new(wt).exists() {
+            return (pattern_main, pattern_wt, None);
+        }
+    }
+
     let mut fs_main: Option<String> = None;
     let mut fs_wt: Option<String> = None;
     let mut git_branch: Option<String> = None;
@@ -384,11 +393,16 @@ fn detect_worktree_and_git_from_cwd(cwd: &str) -> (Option<String>, Option<String
                                 fs_main = Some(before_git.to_owned());
                             }
                         }
+                    } else {
+                        fs_main = Some(dir.to_string_lossy().into_owned());
                     }
                 }
             }
             break;
         } else if meta.is_dir() {
+            // Item 8a: Record the git repository root so sessions started inside a subfolder
+            // (e.g. `<repo>/packages/web`) resolve `repo` to `<repo>`, not `web`.
+            fs_main = Some(dir.to_string_lossy().into_owned());
             git_branch = parse_git_head_branch(&dot_git.join("HEAD"));
             break;
         }
@@ -793,13 +807,12 @@ pub fn parse_codex_jsonl_with_archived(
     let mut effort: Option<String> = None;
     let mut total_tokens: Option<SessionTokens> = None;
     let mut summed_tokens = SessionTokens::default();
+    let mut seen_session_meta = false;
     let mut is_subagent = false;
     let mut parent_session_id: Option<String> = None;
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
-    let mut actual_turn_count: usize = 0;
-    let mut last_codex_role: Option<String> = None;
-    let mut last_codex_role_text: Option<(String, String)> = None;
+    let mut codex_reducer = CodexTurnReducer::default();
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
@@ -815,11 +828,11 @@ pub fn parse_codex_jsonl_with_archived(
             || line.contains("\"token_usage_record\"")
             || line.contains("\"token_count\"")
             || line.contains("\"cwd\"");
-        let maybe_msg = line.contains("\"role\":\"user\"")
-            || line.contains("\"role\":\"assistant\"")
+        let maybe_msg = line.contains("\"role\"")
             || line.contains("\"user_message\"")
             || line.contains("\"agent_message\"")
             || line.contains("\"type\":\"message\"")
+            || line.contains("\"type\": \"message\"")
             || line.contains("\"function_call\"")
             || line.contains("\"custom_tool_call\"");
         if !is_meta && !maybe_msg {
@@ -868,6 +881,12 @@ pub fn parse_codex_jsonl_with_archived(
         // Codex v2 `session_meta` / `turn_context` / `event_msg(token_count)`
         if let Some(payload) = val.get("payload") {
             if top_type == "session_meta" {
+                // Forked subagent rollouts include a second `session_meta` repeating the parent's
+                // metadata; always keep the first `session_meta` as this session's identity.
+                if seen_session_meta {
+                    continue;
+                }
+                seen_session_meta = true;
                 if let Some(id) = payload.get("id").and_then(Value::as_str) {
                     if !id.is_empty() && !id.starts_with("msg_") {
                         session_id = id.to_owned();
@@ -985,64 +1004,22 @@ pub fn parse_codex_jsonl_with_archived(
             repo = infer_repo_from_path(cwd, known_repos);
         }
 
-        // Extract user/assistant text across both legacy Codex (`type=message`) and v2 (`response_item`/`event_msg`)
+        // Extract user/assistant text & tool turns via the SAME reducer used by `turns.rs`
+        // so `turn_count` matches `sessions show` `total_turns` by construction (Item 6).
         let target = val.get("payload").unwrap_or(&val);
-        let target_type = target.get("type").and_then(Value::as_str).unwrap_or("");
-        if matches!(target_type, "function_call" | "custom_tool_call") {
-            if last_codex_role.as_deref() != Some("assistant") {
-                actual_turn_count += 1;
-                last_codex_role = Some("assistant".to_owned());
-                last_codex_role_text = None;
-            }
+        let CodexTurnEvent::Message {
+            role,
+            clean_multiline,
+            ..
+        } = codex_reducer.step_target(target)
+        else {
             continue;
-        }
-        let role = target
-            .get("role")
-            .and_then(Value::as_str)
-            .or(match target_type {
-                "user_message" => Some("user"),
-                "agent_message" => Some("assistant"),
-                _ => None,
-            });
-        let Some(role) = role else { continue };
-        if role != "user" && role != "assistant" {
-            continue;
-        }
-        let mut text = String::new();
-        if let Some(msg) = target.get("message").and_then(Value::as_str) {
-            text.push_str(msg);
-        } else if let Some(arr) = target.get("content").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = item.get("text").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        text.push(' ');
-                    }
-                    text.push_str(t);
-                }
-            }
-        } else if let Some(s) = target.get("content").and_then(Value::as_str) {
-            text.push_str(s);
-        }
-
-        // Skip giant boilerplate `<user_instructions>` / `AGENTS.md` injections
-        if text.trim_start().starts_with("<user_instructions>")
-            || text.trim_start().starts_with("<environment_context>")
-        {
-            continue;
-        }
-        let clean = clean_turn_text(&text);
+        };
+        let (masked, _) = redact_secrets(&clean_multiline);
+        let clean = masked.split_whitespace().collect::<Vec<_>>().join(" ");
         if clean.is_empty() {
             continue;
         }
-        if last_codex_role_text
-            .as_ref()
-            .is_some_and(|(r, t)| r == role && t == &clean)
-        {
-            continue;
-        }
-        last_codex_role = Some(role.to_owned());
-        last_codex_role_text = Some((role.to_owned(), clean.clone()));
-        actual_turn_count += 1;
         collect_path_mentions(&clean, &mut files_touched);
         if role == "user" && first_user.is_empty() {
             first_user = truncate_chars(&clean, 140);
@@ -1081,7 +1058,7 @@ pub fn parse_codex_jsonl_with_archived(
         files_touched.into_iter().take(40).collect(),
         ts,
     );
-    rec.turn_count = actual_turn_count.max(rec.turn_count);
+    rec.turn_count = codex_reducer.turn_count().max(rec.turn_count);
     rec.archived = archived;
     rec.status = Some("completed".to_owned());
     rec.is_subagent = is_subagent || parent_session_id.is_some();
@@ -2155,6 +2132,46 @@ pub fn parse_t3_sqlite_incremental(
         }
     }
 
+    // Pre-fetch which `(thread_id, run_id)` pairs have tool items using the SAME SQL predicate
+    // as `turns.rs` (`T3_TOOL_ITEM_TYPES_SQL`) so tool-only assistant turns are counted identically.
+    let mut t3_runs_with_items: HashMap<String, HashSet<String>> = HashMap::new();
+    let ti_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_turn_items");
+    if ti_cols.iter().any(|c| c == "thread_id")
+        && ti_cols.iter().any(|c| c == "run_id")
+        && ti_cols.iter().any(|c| c == "type")
+    {
+        let ti_filter = match &target_thread_ids {
+            Some(ids) => format!("AND thread_id IN ({})", sql_in_list(ids)),
+            None => String::new(),
+        };
+        let ti_sql = format!(
+            "SELECT DISTINCT thread_id, COALESCE(run_id, '') AS run_id \
+             FROM orchestration_v2_projection_turn_items \
+             WHERE type IN ({T3_TOOL_ITEM_TYPES_SQL}) {ti_filter};"
+        );
+        if let Ok(Some(ti_rows)) = run_sqlite_json(db_path, &ti_sql) {
+            for r in ti_rows {
+                let Some(tid) = r.get("thread_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let rid = r.get("run_id").and_then(Value::as_str).unwrap_or("");
+                if !rid.is_empty() {
+                    t3_runs_with_items
+                        .entry(tid.to_owned())
+                        .or_default()
+                        .insert(rid.to_owned());
+                }
+            }
+        }
+    }
+
+    let msg_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_messages");
+    let msg_run_id_expr = if msg_cols.iter().any(|c| c == "run_id") {
+        "COALESCE(m.run_id, '')"
+    } else {
+        "''"
+    };
+
     let sql = format!(
         r#"
 SELECT
@@ -2173,6 +2190,7 @@ SELECT
   {ps_model_expr} AS ps_model,
   COALESCE(p.title, '') AS project_title,
   COALESCE(p.workspace_root, '') AS workspace_root,
+  {msg_run_id_expr} AS run_id,
   m.role,
   COALESCE(m.search_text, json_extract(m.payload_json, '$.text'), '') AS msg_text
 FROM orchestration_v2_projection_threads t
@@ -2182,7 +2200,7 @@ WHERE t.deleted_at IS NULL
   {thread_filter}
   AND m.streaming = 0
   AND m.role IN ('user', 'assistant')
-ORDER BY t.thread_id, m.created_at;
+ORDER BY t.thread_id, m.created_at, m.rowid;
 "#
     );
     let Some(rows) = run_sqlite_json(db_path, &sql)? else {
@@ -2211,26 +2229,28 @@ ORDER BY t.thread_id, m.created_at;
         parent_thread_id: Option<String>,
         turns: Vec<String>,
         actual_turn_count: usize,
+        seen_tool_runs: HashSet<String>,
         files: BTreeSet<String>,
         chars: usize,
     }
     let mut by_thread: HashMap<String, Acc> = HashMap::new();
+    let empty_runs: HashSet<String> = HashSet::new();
 
     for row in rows {
         let Some(tid) = row.get("thread_id").and_then(Value::as_str) else {
             continue;
         };
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+        let run_id = row.get("run_id").and_then(Value::as_str).unwrap_or("");
         let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
-        let tc_raw = row.get("tool_calls").and_then(Value::as_str).unwrap_or("");
-        let has_tool_calls = !tc_raw.is_empty()
-            && serde_json::from_str::<Value>(tc_raw)
-                .ok()
-                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                .unwrap_or(false);
-        let clean = clean_turn_text(msg);
-        if clean.is_empty() && !has_tool_calls {
-            continue;
+        let runs_set = t3_runs_with_items.get(tid).unwrap_or(&empty_runs);
+        let acc_exists = by_thread.contains_key(tid);
+        if !acc_exists {
+            // Fast pre-check before constructing `Acc` for empty rows without tool items
+            let mut probe_seen = HashSet::new();
+            if t3_keep_message_turn(role, run_id, msg, runs_set, &mut probe_seen).is_none() {
+                continue;
+            }
         }
         let acc = by_thread.entry(tid.to_owned()).or_insert_with(|| {
             let ws = row
@@ -2367,31 +2387,47 @@ ORDER BY t.thread_id, m.created_at;
                 parent_thread_id,
                 turns: Vec::new(),
                 actual_turn_count: 0,
+                seen_tool_runs: HashSet::new(),
                 files: BTreeSet::new(),
                 chars: 0,
             }
         });
+        let Some((clean_multiline, _owns_tools)) =
+            t3_keep_message_turn(role, run_id, msg, runs_set, &mut acc.seen_tool_runs)
+        else {
+            continue;
+        };
         acc.actual_turn_count += 1;
-        collect_path_mentions(&clean, &mut acc.files);
-        if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
-            let tag = if role == "user" { "U" } else { "A" };
-            let clipped = truncate_chars(&clean, 500);
-            acc.chars += clipped.len();
-            acc.turns.push(format!("{tag}: {clipped}"));
+        if !clean_multiline.is_empty() {
+            let (masked, _) = redact_secrets(&clean_multiline);
+            let clean = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() {
+                collect_path_mentions(&clean, &mut acc.files);
+                if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
+                    let tag = if role == "user" { "U" } else { "A" };
+                    let clipped = truncate_chars(&clean, 500);
+                    acc.chars += clipped.len();
+                    acc.turns.push(format!("{tag}: {clipped}"));
+                }
+            }
         }
     }
 
     let mut out = Vec::with_capacity(by_thread.len());
     for (tid, acc) in by_thread {
-        if acc.turns.is_empty() {
+        if acc.turns.is_empty() && acc.actual_turn_count == 0 {
             continue;
         }
         let title_clean = clean_turn_text(&acc.title);
         let title = if title_clean.is_empty() {
-            acc.turns[0]
-                .trim_start_matches("U: ")
-                .trim_start_matches("A: ")
-                .to_owned()
+            acc.turns
+                .first()
+                .map(|t| {
+                    t.trim_start_matches("U: ")
+                        .trim_start_matches("A: ")
+                        .to_owned()
+                })
+                .unwrap_or_else(|| format!("T3 session {tid}"))
         } else {
             title_clean
         };
@@ -4467,10 +4503,19 @@ fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>, bool)
                             text.push_str(t);
                         }
                     }
-                    "tool_use" => {
+                    "tool_use" | "toolCall" => {
                         has_tool_use = true;
-                        if let Some(inp) = b.get("input") {
-                            for key in ["file_path", "path", "Path", "target_file"] {
+                        let raw_inp = b.get("input").or_else(|| b.get("arguments"));
+                        let parsed_inp;
+                        let inp_ref = match raw_inp {
+                            Some(Value::String(s)) => {
+                                parsed_inp = serde_json::from_str::<Value>(s).ok();
+                                parsed_inp.as_ref()
+                            }
+                            other => other,
+                        };
+                        if let Some(inp) = inp_ref {
+                            for key in ["file_path", "filePath", "path", "Path", "target_file"] {
                                 if let Some(fp) = inp.get(key).and_then(Value::as_str) {
                                     if !fp.is_empty() && fp.len() <= 200 {
                                         files.push(fp.to_owned());
@@ -4722,8 +4767,139 @@ fn clean_turn_text(raw: &str) -> String {
     masked.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub(super) const T3_TOOL_ITEM_TYPES_SQL: &str =
+    "'command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error'";
+
+/// Single shared turn-keeping & run-tool-ownership predicate used by BOTH
+/// `parse_t3_sqlite_incremental` (`parsers.rs`) and `load_t3_stubs` (`turns.rs`) so
+/// `sessions list` `turn_count` and `sessions show` `total_turns` always match (Item 6),
+/// and each `run_id`'s tool calls attach to AT MOST one owning turn across the thread (Item 3).
+pub(super) fn t3_keep_message_turn(
+    role: &str,
+    run_id: &str,
+    raw_text: &str,
+    runs_with_items: &HashSet<String>,
+    seen_tool_runs: &mut HashSet<String>,
+) -> Option<(String, bool)> {
+    let clean = clean_turn_text_unredacted_multiline(raw_text)
+        .trim()
+        .to_owned();
+    let owns_run_tools = role == "assistant"
+        && !run_id.is_empty()
+        && runs_with_items.contains(run_id)
+        && !seen_tool_runs.contains(run_id);
+    if clean.is_empty() && !owns_run_tools {
+        return None;
+    }
+    if owns_run_tools {
+        seen_tool_runs.insert(run_id.to_owned());
+    }
+    Some((clean, owns_run_tools))
+}
+
+/// Shared Codex line event returned by [`CodexTurnReducer::step_target`], ensuring `parsers.rs`
+/// and `turns.rs` share ONE single counting & deduplication implementation (Item 6).
+pub(super) enum CodexTurnEvent {
+    ToolCall {
+        starts_new_assistant_turn: bool,
+    },
+    ToolOutput,
+    Message {
+        role: &'static str,
+        clean_multiline: String,
+    },
+    Ignore,
+}
+
+#[derive(Default)]
+pub(super) struct CodexTurnReducer {
+    last_role: Option<&'static str>,
+    last_norm_text: String,
+    turn_count: usize,
+}
+
+impl CodexTurnReducer {
+    pub(super) fn turn_count(&self) -> usize {
+        self.turn_count
+    }
+
+    pub(super) fn step_target(&mut self, target: &Value) -> CodexTurnEvent {
+        let target_type = target.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(target_type, "function_call" | "custom_tool_call") {
+            let starts_new = self.last_role != Some("assistant");
+            if starts_new {
+                self.turn_count += 1;
+                self.last_role = Some("assistant");
+                self.last_norm_text.clear();
+            }
+            return CodexTurnEvent::ToolCall {
+                starts_new_assistant_turn: starts_new,
+            };
+        }
+        if matches!(
+            target_type,
+            "function_call_output" | "custom_tool_call_output"
+        ) {
+            return CodexTurnEvent::ToolOutput;
+        }
+        let role: &'static str =
+            match target
+                .get("role")
+                .and_then(Value::as_str)
+                .or(match target_type {
+                    "user_message" => Some("user"),
+                    "agent_message" => Some("assistant"),
+                    _ => None,
+                }) {
+                Some("user") => "user",
+                Some("assistant") => "assistant",
+                _ => return CodexTurnEvent::Ignore,
+            };
+        let mut text = String::new();
+        if let Some(msg) = target.get("message").and_then(Value::as_str) {
+            text.push_str(msg);
+        } else if let Some(arr) = target.get("content").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(t);
+                }
+            }
+        } else if let Some(s) = target.get("content").and_then(Value::as_str) {
+            text.push_str(s);
+        }
+        if text.trim_start().starts_with("<user_instructions>")
+            || text.trim_start().starts_with("<environment_context>")
+        {
+            return CodexTurnEvent::Ignore;
+        }
+        let clean = clean_turn_text_unredacted_multiline(&text)
+            .trim()
+            .to_owned();
+        if clean.is_empty() {
+            return CodexTurnEvent::Ignore;
+        }
+        let norm = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            return CodexTurnEvent::Ignore;
+        }
+        if self.last_role == Some(role) && self.last_norm_text == norm {
+            return CodexTurnEvent::Ignore;
+        }
+        self.last_role = Some(role);
+        self.last_norm_text = norm;
+        self.turn_count += 1;
+        CodexTurnEvent::Message {
+            role,
+            clean_multiline: clean,
+        }
+    }
+}
+
 pub(super) fn clean_turn_text_unredacted_pub(raw: &str) -> String {
-    clean_turn_text_unredacted_multiline(raw)
+    clean_turn_text_unredacted_multiline(raw).trim().to_owned()
 }
 
 pub(super) fn collect_path_mentions_pub(text: &str, out: &mut BTreeSet<String>) {
