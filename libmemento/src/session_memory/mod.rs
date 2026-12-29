@@ -988,7 +988,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "v6|{}:arch={}",
+                        "v7|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
@@ -7497,6 +7497,13 @@ mod tests {
                 "type": "event_msg",
                 "timestamp": now_iso,
                 "payload": { "type": "agent_message", "message": "Fixed." }
+            }),
+            // Large 300 KiB turn line (between 256 KiB and 512 KiB) must be counted identically
+            // by BOTH `parsers.rs` and `turns.rs` via shared `MAX_LINE_BYTES`.
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": format!("Large context {}", "x".repeat(300 * 1024)) }
             }),
         ]
         .iter()

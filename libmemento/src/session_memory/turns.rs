@@ -21,7 +21,7 @@ use crate::ops_memory::redact_secrets;
 use super::parsers::{
     clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, query_sqlite_json_pub,
     sqlite_table_columns_pub, t3_keep_message_turn, CodexTurnEvent, CodexTurnReducer,
-    SessionRecord, SessionTokens, T3_TOOL_ITEM_TYPES_SQL,
+    SessionRecord, SessionTokens, MAX_LINE_BYTES, T3_TOOL_ITEM_TYPES_SQL,
 };
 use super::SessionHit;
 
@@ -32,7 +32,6 @@ const MIN_SHOW_MAX_CHARS: usize = 2_000;
 const MAX_SHOW_MAX_CHARS: usize = 128_000;
 const MAX_TURN_TEXT_CHARS: usize = 4_000;
 const MAX_TOOL_SUMMARY_CHARS: usize = 400;
-const MAX_LINE_BYTES: usize = 512 * 1024;
 /// Bound per-run T3 tool items fetched for `sessions show` (a single giant run can hold 10,000+
 /// items / 45+ MB of JSON, far above the 32–128 KB page budget).
 const MAX_T3_TOOLS_PER_RUN: usize = 64;

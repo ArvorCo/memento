@@ -5,6 +5,14 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.38] - 2026-12-29
+
+### Fixed
+
+- **Shared `MAX_LINE_BYTES` (512 KiB) between `parsers.rs` and `turns.rs`**: eliminated the last
+  off-by-1 `turn_count` vs `total_turns` discrepancy on Codex sessions containing 256–512 KiB
+  JSONL turn lines
+
 ## [0.4.37] - 2026-12-29
 
 ### Fixed
@@ -888,7 +896,8 @@ All notable changes to Memento are documented here. The project follows
 Releases `0.1.0` through `0.3.0` have been archived in
 [docs/changelog-archive-0.1-0.3.md](docs/changelog-archive-0.1-0.3.md).
 
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.37...HEAD
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.38...HEAD
+[0.4.38]: https://github.com/ArvorCo/memento/compare/v0.4.37...v0.4.38
 [0.4.37]: https://github.com/ArvorCo/memento/compare/v0.4.36...v0.4.37
 [0.4.36]: https://github.com/ArvorCo/memento/compare/v0.4.35...v0.4.36
 [0.4.35]: https://github.com/ArvorCo/memento/compare/v0.4.34...v0.4.35

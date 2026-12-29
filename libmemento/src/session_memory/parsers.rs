@@ -26,7 +26,7 @@ use serde_json::Value;
 use crate::ops_memory::redact_secrets;
 
 const MAX_DISTILLED_CHARS: usize = 12_000;
-const MAX_LINE_BYTES: usize = 256 * 1024;
+pub(super) const MAX_LINE_BYTES: usize = 512 * 1024;
 const MAX_TURNS_PER_SESSION: usize = 60;
 /// How long to wait for the program that owns a database to finish writing to it.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
