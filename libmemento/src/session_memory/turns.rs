@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::ops_memory::redact_secrets;
 
 use super::parsers::{
-    clean_turn_text_pub, collect_path_mentions_pub, query_sqlite_json_pub,
+    clean_turn_text_unredacted_pub, collect_path_mentions_pub, query_sqlite_json_pub,
     sqlite_table_columns_pub, SessionRecord, SessionTokens,
 };
 use super::SessionHit;
@@ -133,6 +133,18 @@ fn redact_and_clip(text: &str, max: usize) -> String {
     clip_chars(masked.trim(), max)
 }
 
+fn redact_collapse_and_clip(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Mask credentials BEFORE collapsing newlines so multi-line tables keep structure,
+    // and BEFORE clipping so secrets near the boundary are never left half-exposed.
+    let (masked, _) = redact_secrets(trimmed);
+    let collapsed = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&collapsed, max)
+}
+
 fn format_iso(ts: Option<i64>) -> Option<String> {
     ts.filter(|&t| t > 0).and_then(|t| {
         DateTime::<Utc>::from_timestamp(t, 0)
@@ -155,17 +167,17 @@ fn normalize_unix_secs(raw: i64) -> Option<i64> {
     }
 }
 
-fn summarize_json_value(v: &Value, max: usize) -> Option<String> {
+fn raw_json_value(v: &Value) -> Option<String> {
     let raw = match v {
         Value::Null => return None,
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
     };
-    let clean = redact_and_clip(&raw, max);
-    (!clean.is_empty()).then_some(clean)
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn extract_paths_from_tool_input(v: &Value, out: &mut BTreeSet<String>) {
+fn extract_paths_from_tool_input_raw(v: &Value, out: &mut BTreeSet<String>) {
     match v {
         Value::Object(map) => {
             for k in [
@@ -185,43 +197,53 @@ fn extract_paths_from_tool_input(v: &Value, out: &mut BTreeSet<String>) {
                         && !trimmed.contains('@')
                         && trimmed.len() <= 200
                     {
-                        out.insert(redact_secrets(trimmed).0);
+                        out.insert(trimmed.to_owned());
                     }
                 }
             }
             for k in ["command", "CommandLine", "cmd"] {
                 if let Some(cmd) = map.get(k).and_then(Value::as_str) {
-                    let (masked, _) = redact_secrets(cmd);
-                    collect_path_mentions_pub(&masked, out);
+                    collect_path_mentions_pub(cmd, out);
                 }
             }
         }
         Value::String(s) => {
-            let (masked, _) = redact_secrets(s);
-            collect_path_mentions_pub(&masked, out);
+            collect_path_mentions_pub(s, out);
         }
         _ => {}
     }
 }
 
 fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
-    let text = redact_and_clip(&raw.text, MAX_TURN_TEXT_CHARS);
-    let mut files = raw.files_touched;
+    let text = redact_collapse_and_clip(&raw.text, MAX_TURN_TEXT_CHARS);
+    let mut files = BTreeSet::new();
     collect_path_mentions_pub(&text, &mut files);
+    for raw_file in raw.files_touched {
+        let (masked, _) = redact_secrets(&raw_file);
+        if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
+            files.insert(masked);
+        }
+    }
     let tool_calls: Vec<SessionToolCall> = raw
         .tool_calls
         .into_iter()
-        .map(|tc| SessionToolCall {
-            name: redact_and_clip(&tc.name, 120),
-            input_summary: tc
+        .map(|tc| {
+            let input_summary = tc
                 .input_summary
                 .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
-                .filter(|s| !s.is_empty()),
-            output_summary: tc
-                .output_summary
-                .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
-                .filter(|s| !s.is_empty()),
-            is_error: tc.is_error,
+                .filter(|s| !s.is_empty());
+            if let Some(ref inp) = input_summary {
+                collect_path_mentions_pub(inp, &mut files);
+            }
+            SessionToolCall {
+                name: redact_and_clip(&tc.name, 120),
+                input_summary,
+                output_summary: tc
+                    .output_summary
+                    .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
+                    .filter(|s| !s.is_empty()),
+                is_error: tc.is_error,
+            }
         })
         .collect();
     let files_touched: Vec<String> = files
@@ -259,6 +281,10 @@ fn estimate_turn_chars(turn: &SessionTurn) -> usize {
 }
 
 /// Read, sanitize, paginate, and size-cap turns for an indexed session record.
+///
+/// Performance: sanitization (60+ secret-redaction regexes) and T3 tool/token SQLite payload
+/// fetches are performed lazily ONLY for the `<= limit` turns in the requested page, rather than
+/// across thousands of out-of-page turns.
 pub fn load_session_turns(
     rec: &SessionRecord,
     after_turn: Option<usize>,
@@ -269,28 +295,23 @@ pub fn load_session_turns(
     let eff_max_chars = max_chars
         .unwrap_or(DEFAULT_SHOW_MAX_CHARS)
         .clamp(MIN_SHOW_MAX_CHARS, MAX_SHOW_MAX_CHARS);
+    let cursor = after_turn.unwrap_or(0);
 
-    let mut raw_turns = read_native_turns(rec);
+    let mut raw_turns = read_native_turns(rec, cursor, eff_limit);
     if raw_turns.is_empty() {
         raw_turns = fallback_turns_from_transcript(rec);
     }
 
-    let all_turns: Vec<SessionTurn> = raw_turns
-        .into_iter()
-        .enumerate()
-        .map(|(idx, rt)| sanitize_turn(rt, idx + 1))
-        .collect();
-    let total_turns = all_turns.len();
-    let cursor = after_turn.unwrap_or(0);
-
+    let total_turns = raw_turns.len();
     let mut selected: Vec<SessionTurn> = Vec::with_capacity(eff_limit.min(total_turns));
     let mut used_chars = 0usize;
     let mut truncated = false;
 
-    for mut turn in all_turns.into_iter().filter(|t| t.turn_index > cursor) {
+    for (idx, rt) in raw_turns.into_iter().enumerate().skip(cursor) {
         if selected.len() >= eff_limit {
             break;
         }
+        let mut turn = sanitize_turn(rt, idx + 1);
         let cost = estimate_turn_chars(&turn);
         if !selected.is_empty() && used_chars + cost > eff_max_chars {
             truncated = true;
@@ -310,7 +331,7 @@ pub fn load_session_turns(
     (selected, total_turns, has_more, next_after_turn, truncated)
 }
 
-fn read_native_turns(rec: &SessionRecord) -> Vec<RawTurn> {
+fn read_native_turns(rec: &SessionRecord, cursor: usize, eff_limit: usize) -> Vec<RawTurn> {
     let agent_l = rec.agent.to_ascii_lowercase();
     if let Some((db_str, frag)) = rec.source_path.split_once('#') {
         let db_path = Path::new(db_str);
@@ -318,7 +339,7 @@ fn read_native_turns(rec: &SessionRecord) -> Vec<RawTurn> {
             return Vec::new();
         }
         if let Some(tid) = frag.strip_prefix("thread:") {
-            return read_t3_turns(db_path, tid);
+            return read_t3_turns(db_path, tid, cursor, eff_limit);
         }
         if let Some(cid) = frag.strip_prefix("conv:") {
             return read_antigravity_turns(db_path, cid);
@@ -409,7 +430,7 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
 
         match msg.get("content") {
             Some(Value::String(s)) => {
-                let clean = clean_turn_text_pub(s);
+                let clean = clean_turn_text_unredacted_pub(s);
                 if !clean.is_empty() {
                     text_parts.push(clean);
                 }
@@ -420,7 +441,7 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
                     match kind {
                         "text" => {
                             if let Some(t) = item.get("text").and_then(Value::as_str) {
-                                let clean = clean_turn_text_pub(t);
+                                let clean = clean_turn_text_unredacted_pub(t);
                                 if !clean.is_empty() {
                                     text_parts.push(clean);
                                 }
@@ -433,9 +454,8 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
                                 .unwrap_or("tool")
                                 .to_owned();
                             let input_val = item.get("input").unwrap_or(&Value::Null);
-                            extract_paths_from_tool_input(input_val, &mut files);
-                            let input_summary =
-                                summarize_json_value(input_val, MAX_TOOL_SUMMARY_CHARS);
+                            extract_paths_from_tool_input_raw(input_val, &mut files);
+                            let input_summary = raw_json_value(input_val);
                             let tc_idx = tool_calls.len();
                             tool_calls.push(SessionToolCall {
                                 name,
@@ -452,7 +472,7 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
                                 .get("is_error")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            let output_summary = extract_tool_result_text(item.get("content"));
+                            let output_summary = extract_tool_result_text_raw(item.get("content"));
                             if let Some(tid) = item.get("tool_use_id").and_then(Value::as_str) {
                                 if let Some(&(ti, ci)) = tool_index.get(tid) {
                                     if let Some(tc) =
@@ -492,12 +512,12 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
     turns
 }
 
-fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
+fn extract_tool_result_text_raw(content: Option<&Value>) -> Option<String> {
     let val = content?;
     match val {
         Value::String(s) => {
-            let clean = redact_and_clip(s, MAX_TOOL_SUMMARY_CHARS);
-            (!clean.is_empty()).then_some(clean)
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
         Value::Array(arr) => {
             let mut joined = String::new();
@@ -509,10 +529,10 @@ fn extract_tool_result_text(content: Option<&Value>) -> Option<String> {
                     joined.push_str(t);
                 }
             }
-            let clean = redact_and_clip(&joined, MAX_TOOL_SUMMARY_CHARS);
-            (!clean.is_empty()).then_some(clean)
+            let trimmed = joined.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
-        other => summarize_json_value(other, MAX_TOOL_SUMMARY_CHARS),
+        other => raw_json_value(other),
     }
 }
 
@@ -616,8 +636,8 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
                 other => other.clone(),
             };
             let mut files = BTreeSet::new();
-            extract_paths_from_tool_input(&parsed_arg, &mut files);
-            let input_summary = summarize_json_value(&parsed_arg, MAX_TOOL_SUMMARY_CHARS);
+            extract_paths_from_tool_input_raw(&parsed_arg, &mut files);
+            let input_summary = raw_json_value(&parsed_arg);
             let call_id = target
                 .get("call_id")
                 .and_then(Value::as_str)
@@ -657,9 +677,7 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
         ) {
             if let Some(cid) = target.get("call_id").and_then(Value::as_str) {
                 if let Some(&(ti, ci)) = tool_index.get(cid) {
-                    let out_str = target
-                        .get("output")
-                        .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS));
+                    let out_str = target.get("output").and_then(raw_json_value);
                     let is_err = out_str.as_deref().is_some_and(|s| {
                         let l = s.to_ascii_lowercase();
                         l.contains("exit code: 1")
@@ -708,7 +726,7 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
         {
             continue;
         }
-        let clean = clean_turn_text_pub(&text);
+        let clean = clean_turn_text_unredacted_pub(&text);
         if clean.is_empty() {
             continue;
         }
@@ -735,7 +753,7 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn read_t3_turns(db_path: &Path, thread_id: &str) -> Vec<RawTurn> {
+fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usize) -> Vec<RawTurn> {
     let tid_q = sql_quote(thread_id);
     let msg_sql = format!(
         "SELECT COALESCE(run_id, '') AS run_id, role, COALESCE(created_at, '') AS created_at, \
@@ -748,187 +766,243 @@ fn read_t3_turns(db_path: &Path, thread_id: &str) -> Vec<RawTurn> {
         return Vec::new();
     };
 
-    // Load tool calls / file changes grouped by run_id
-    let mut tools_by_run: HashMap<String, (Vec<SessionToolCall>, BTreeSet<String>)> =
-        HashMap::new();
+    // Lightweight check of which run_ids have tool items (NO payload_json scanned!) so we know
+    // exact turn count even for tool-only assistant turns.
     let item_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_turn_items");
+    let mut runs_with_items: BTreeSet<String> = BTreeSet::new();
     if !item_cols.is_empty() {
-        let item_sql = format!(
-            "SELECT COALESCE(run_id, '') AS run_id, type, status, payload_json \
+        let distinct_sql = format!(
+            "SELECT DISTINCT COALESCE(run_id, '') AS run_id \
              FROM orchestration_v2_projection_turn_items \
              WHERE thread_id = {tid_q} \
-               AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error') \
-             ORDER BY ordinal;"
+               AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error');"
         );
-        if let Ok(Some(items)) = query_sqlite_json_pub(db_path, &item_sql) {
-            for item in items {
-                let run_id = item
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                let payload_str = item
-                    .get("payload_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
-                let entry = tools_by_run.entry(run_id).or_default();
-                let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
-                match item_type {
-                    "command_execution" => {
-                        if payload
-                            .get("exitCode")
-                            .and_then(Value::as_i64)
-                            .is_some_and(|c| c != 0)
-                        {
-                            is_error = true;
-                        }
-                        if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
-                            let (masked, _) = redact_secrets(cmd);
-                            collect_path_mentions_pub(&masked, &mut entry.1);
-                        }
-                        entry.0.push(SessionToolCall {
-                            name: "command_execution".to_owned(),
-                            input_summary: payload
-                                .get("input")
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            output_summary: payload
-                                .get("output")
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            is_error,
-                        });
-                    }
-                    "dynamic_tool" => {
-                        let name = payload
-                            .get("toolName")
-                            .or_else(|| payload.get("title"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        if let Some(inp) = payload.get("input") {
-                            extract_paths_from_tool_input(inp, &mut entry.1);
-                        }
-                        entry.0.push(SessionToolCall {
-                            name,
-                            input_summary: payload
-                                .get("input")
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            output_summary: payload
-                                .get("output")
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            is_error,
-                        });
-                    }
-                    "file_change" => {
-                        if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
-                            let trimmed = fname.trim();
-                            if !trimmed.is_empty()
-                                && !trimmed.contains("://")
-                                && !trimmed.contains('@')
-                            {
-                                entry.1.insert(redact_secrets(trimmed).0);
-                            }
-                        }
-                        entry.0.push(SessionToolCall {
-                            name: "file_change".to_owned(),
-                            input_summary: payload
-                                .get("fileName")
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            output_summary: None,
-                            is_error,
-                        });
-                    }
-                    "file_search" => {
-                        entry.0.push(SessionToolCall {
-                            name: "file_search".to_owned(),
-                            input_summary: payload
-                                .get("title")
-                                .or_else(|| payload.get("input"))
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            output_summary: None,
-                            is_error,
-                        });
-                    }
-                    "error" => {
-                        entry.0.push(SessionToolCall {
-                            name: "error".to_owned(),
-                            input_summary: None,
-                            output_summary: payload
-                                .get("text")
-                                .or_else(|| payload.get("title"))
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
-                            is_error: true,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // Load per-run token usage from provider_turns (via run_attempts when available)
-    let mut tokens_by_run: HashMap<String, SessionTokens> = HashMap::new();
-    let pt_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_provider_turns");
-    let ra_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_run_attempts");
-    if !pt_cols.is_empty() && !ra_cols.is_empty() {
-        let tok_sql = format!(
-            "SELECT COALESCE(ra.run_id, '') AS run_id, \
-             COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
-             FROM orchestration_v2_projection_provider_turns pt \
-             LEFT JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
-             WHERE pt.thread_id = {tid_q};"
-        );
-        if let Ok(Some(trows)) = query_sqlite_json_pub(db_path, &tok_sql) {
-            for r in trows {
-                let rid = r
-                    .get("run_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
-                if !rid.is_empty() && !tj.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(tj) {
-                        if let Some(tok) = extract_usage_tokens(&v) {
-                            tokens_by_run.entry(rid).or_default().add_assign(&tok);
-                        }
+        if let Ok(Some(rows)) = query_sqlite_json_pub(db_path, &distinct_sql) {
+            for r in rows {
+                if let Some(rid) = r.get("run_id").and_then(Value::as_str) {
+                    if !rid.is_empty() {
+                        runs_with_items.insert(rid.to_owned());
                     }
                 }
             }
         }
     }
 
-    let mut turns: Vec<RawTurn> = Vec::with_capacity(msg_rows.len());
+    struct MsgStub {
+        role: String,
+        run_id: String,
+        clean: String,
+        ts: Option<i64>,
+    }
+
+    let mut stubs: Vec<MsgStub> = Vec::with_capacity(msg_rows.len());
+    let mut seen_tool_runs: BTreeSet<String> = BTreeSet::new();
     for row in msg_rows {
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let run_id = row.get("run_id").and_then(Value::as_str).unwrap_or("");
         let msg_text = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
         let ts = parse_rfc3339_secs(row.get("created_at").and_then(Value::as_str));
-        let clean = clean_turn_text_pub(msg_text);
-        let (tool_calls, files) = if role == "assistant" && !run_id.is_empty() {
-            tools_by_run.remove(run_id).unwrap_or_default()
-        } else {
-            (Vec::new(), BTreeSet::new())
-        };
-        let tokens = if role == "assistant" && !run_id.is_empty() {
-            tokens_by_run.remove(run_id)
-        } else {
-            None
-        };
-        if clean.is_empty() && tool_calls.is_empty() {
+        let clean = clean_turn_text_unredacted_pub(msg_text);
+        let has_tools = role == "assistant"
+            && !run_id.is_empty()
+            && runs_with_items.contains(run_id)
+            && !seen_tool_runs.contains(run_id);
+        if clean.is_empty() && !has_tools {
             continue;
         }
-        turns.push(RawTurn {
+        if has_tools {
+            seen_tool_runs.insert(run_id.to_owned());
+        }
+        stubs.push(MsgStub {
             role: role.to_owned(),
-            text: clean,
-            tool_calls,
-            files_touched: files,
-            timestamp: ts,
-            tokens,
+            run_id: run_id.to_owned(),
+            clean,
+            ts,
         });
     }
-    turns
+
+    // Collect ONLY the run_ids belonging to the requested page (`cursor .. cursor + eff_limit`),
+    // avoiding loading multi-megabyte `payload_json` tool blobs for out-of-page turns!
+    let page_run_ids: BTreeSet<&str> = stubs
+        .iter()
+        .skip(cursor)
+        .take(eff_limit)
+        .filter(|s| s.role == "assistant" && !s.run_id.is_empty())
+        .map(|s| s.run_id.as_str())
+        .collect();
+
+    let mut tools_by_run: HashMap<String, (Vec<SessionToolCall>, BTreeSet<String>)> =
+        HashMap::new();
+    let mut tokens_by_run: HashMap<String, SessionTokens> = HashMap::new();
+
+    if !page_run_ids.is_empty() {
+        let in_clause = page_run_ids
+            .iter()
+            .map(|rid| sql_quote(rid))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        if !item_cols.is_empty() {
+            let item_sql = format!(
+                "SELECT COALESCE(run_id, '') AS run_id, type, status, payload_json \
+                 FROM orchestration_v2_projection_turn_items \
+                 WHERE thread_id = {tid_q} \
+                   AND run_id IN ({in_clause}) \
+                   AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error') \
+                 ORDER BY ordinal;"
+            );
+            if let Ok(Some(items)) = query_sqlite_json_pub(db_path, &item_sql) {
+                for item in items {
+                    let run_id = item
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                    let payload_str = item
+                        .get("payload_json")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
+                    let entry = tools_by_run.entry(run_id).or_default();
+                    let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
+                    match item_type {
+                        "command_execution" => {
+                            if payload
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|c| c != 0)
+                            {
+                                is_error = true;
+                            }
+                            if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
+                                collect_path_mentions_pub(cmd, &mut entry.1);
+                            }
+                            entry.0.push(SessionToolCall {
+                                name: "command_execution".to_owned(),
+                                input_summary: payload.get("input").and_then(raw_json_value),
+                                output_summary: payload.get("output").and_then(raw_json_value),
+                                is_error,
+                            });
+                        }
+                        "dynamic_tool" => {
+                            let name = payload
+                                .get("toolName")
+                                .or_else(|| payload.get("title"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            if let Some(inp) = payload.get("input") {
+                                extract_paths_from_tool_input_raw(inp, &mut entry.1);
+                            }
+                            entry.0.push(SessionToolCall {
+                                name,
+                                input_summary: payload.get("input").and_then(raw_json_value),
+                                output_summary: payload.get("output").and_then(raw_json_value),
+                                is_error,
+                            });
+                        }
+                        "file_change" => {
+                            if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
+                                let trimmed = fname.trim();
+                                if !trimmed.is_empty()
+                                    && !trimmed.contains("://")
+                                    && !trimmed.contains('@')
+                                {
+                                    entry.1.insert(trimmed.to_owned());
+                                }
+                            }
+                            entry.0.push(SessionToolCall {
+                                name: "file_change".to_owned(),
+                                input_summary: payload.get("fileName").and_then(raw_json_value),
+                                output_summary: None,
+                                is_error,
+                            });
+                        }
+                        "file_search" => {
+                            entry.0.push(SessionToolCall {
+                                name: "file_search".to_owned(),
+                                input_summary: payload
+                                    .get("title")
+                                    .or_else(|| payload.get("input"))
+                                    .and_then(raw_json_value),
+                                output_summary: None,
+                                is_error,
+                            });
+                        }
+                        "error" => {
+                            entry.0.push(SessionToolCall {
+                                name: "error".to_owned(),
+                                input_summary: None,
+                                output_summary: payload
+                                    .get("text")
+                                    .or_else(|| payload.get("title"))
+                                    .and_then(raw_json_value),
+                                is_error: true,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Load per-run token usage ONLY for the requested page's run_ids
+        let pt_cols =
+            sqlite_table_columns_pub(db_path, "orchestration_v2_projection_provider_turns");
+        let ra_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_run_attempts");
+        if !pt_cols.is_empty() && !ra_cols.is_empty() {
+            let tok_sql = format!(
+                "SELECT COALESCE(ra.run_id, '') AS run_id, \
+                 COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
+                 FROM orchestration_v2_projection_provider_turns pt \
+                 INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
+                 WHERE pt.thread_id = {tid_q} AND ra.run_id IN ({in_clause});"
+            );
+            if let Ok(Some(trows)) = query_sqlite_json_pub(db_path, &tok_sql) {
+                for r in trows {
+                    let rid = r
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
+                    if !rid.is_empty() && !tj.is_empty() {
+                        if let Ok(v) = serde_json::from_str::<Value>(tj) {
+                            if let Some(tok) = extract_usage_tokens(&v) {
+                                tokens_by_run.entry(rid).or_default().add_assign(&tok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stubs
+        .into_iter()
+        .map(|s| {
+            let (tool_calls, files) = if s.role == "assistant" && !s.run_id.is_empty() {
+                tools_by_run.remove(&s.run_id).unwrap_or_default()
+            } else {
+                (Vec::new(), BTreeSet::new())
+            };
+            let tokens = if s.role == "assistant" && !s.run_id.is_empty() {
+                tokens_by_run.remove(&s.run_id)
+            } else {
+                None
+            };
+            RawTurn {
+                role: s.role,
+                text: s.clean,
+                tool_calls,
+                files_touched: files,
+                timestamp: s.ts,
+                tokens,
+            }
+        })
+        .collect()
 }
 
 fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
@@ -984,11 +1058,11 @@ fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if let Some(&(ti, ci)) = tool_index.get(tcid) {
-                let summary = redact_and_clip(content, MAX_TOOL_SUMMARY_CHARS);
-                let is_err = summary.to_ascii_lowercase().starts_with("error:")
-                    || summary.to_ascii_lowercase().contains("\"error\":");
+                let trimmed = content.trim();
+                let is_err = trimmed.to_ascii_lowercase().starts_with("error:")
+                    || trimmed.to_ascii_lowercase().contains("\"error\":");
                 if let Some(tc) = turns.get_mut(ti).and_then(|t| t.tool_calls.get_mut(ci)) {
-                    tc.output_summary = (!summary.is_empty()).then_some(summary);
+                    tc.output_summary = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                     tc.is_error = is_err;
                 }
             }
@@ -997,7 +1071,7 @@ fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
         if role != "user" && role != "assistant" {
             continue;
         }
-        let clean = clean_turn_text_pub(content);
+        let clean = clean_turn_text_unredacted_pub(content);
         let mut tool_calls = Vec::new();
         let mut pending_ids = Vec::new();
         let mut files = BTreeSet::new();
@@ -1020,11 +1094,11 @@ fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
                         Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(args_val),
                         other => other.clone(),
                     };
-                    extract_paths_from_tool_input(&parsed_args, &mut files);
+                    extract_paths_from_tool_input_raw(&parsed_args, &mut files);
                     let ci = tool_calls.len();
                     tool_calls.push(SessionToolCall {
                         name,
-                        input_summary: summarize_json_value(&parsed_args, MAX_TOOL_SUMMARY_CHARS),
+                        input_summary: raw_json_value(&parsed_args),
                         output_summary: None,
                         is_error: false,
                     });
@@ -1083,7 +1157,7 @@ fn read_aginus_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
             continue;
         }
         let content = row.get("content").and_then(Value::as_str).unwrap_or("");
-        let clean = clean_turn_text_pub(content);
+        let clean = clean_turn_text_unredacted_pub(content);
         if clean.is_empty() {
             continue;
         }
@@ -1131,7 +1205,7 @@ fn read_openclaw_sqlite_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> 
                     continue;
                 }
                 let text = extract_text_from_value(msg.get("content"));
-                let clean = clean_turn_text_pub(&text);
+                let clean = clean_turn_text_unredacted_pub(&text);
                 if clean.is_empty() {
                     continue;
                 }
@@ -1173,8 +1247,9 @@ fn read_openclaw_sqlite_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> 
                 if role != "user" && role != "assistant" {
                     continue;
                 }
-                let clean =
-                    clean_turn_text_pub(row.get("content").and_then(Value::as_str).unwrap_or(""));
+                let clean = clean_turn_text_unredacted_pub(
+                    row.get("content").and_then(Value::as_str).unwrap_or(""),
+                );
                 if clean.is_empty() {
                     continue;
                 }
@@ -1220,7 +1295,7 @@ fn read_openclaw_legacy_turns(path: &Path) -> Vec<RawTurn> {
         if role != "user" && role != "assistant" {
             continue;
         }
-        let clean = clean_turn_text_pub(&extract_text_from_value(msg.get("content")));
+        let clean = clean_turn_text_unredacted_pub(&extract_text_from_value(msg.get("content")));
         if clean.is_empty() {
             continue;
         }
@@ -1241,13 +1316,13 @@ fn read_markdown_turns(path: &Path) -> Vec<RawTurn> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let clean = redact_and_clip(&raw, MAX_TURN_TEXT_CHARS);
-    if clean.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Vec::new();
     }
     vec![RawTurn {
         role: "assistant".to_owned(),
-        text: clean,
+        text: trimmed.to_owned(),
         tool_calls: Vec::new(),
         files_touched: BTreeSet::new(),
         timestamp: None,
@@ -1288,8 +1363,9 @@ fn read_antigravity_turns(db_path: &Path, conv_id: &str) -> Vec<RawTurn> {
         if let Ok(Some(rows)) = query_sqlite_json_pub(db_path, &sql) {
             let mut turns = Vec::new();
             for row in rows {
-                let u =
-                    clean_turn_text_pub(row.get("user_body").and_then(Value::as_str).unwrap_or(""));
+                let u = clean_turn_text_unredacted_pub(
+                    row.get("user_body").and_then(Value::as_str).unwrap_or(""),
+                );
                 if !u.is_empty() {
                     turns.push(RawTurn {
                         role: "user".to_owned(),
@@ -1300,7 +1376,7 @@ fn read_antigravity_turns(db_path: &Path, conv_id: &str) -> Vec<RawTurn> {
                         tokens: None,
                     });
                 }
-                let a = clean_turn_text_pub(
+                let a = clean_turn_text_unredacted_pub(
                     row.get("agent_body").and_then(Value::as_str).unwrap_or(""),
                 );
                 if !a.is_empty() {
@@ -1329,7 +1405,10 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+        if line.is_empty()
+            || line.len() > MAX_LINE_BYTES
+            || (!line.contains("USER_INPUT") && !line.contains("PLANNER_RESPONSE"))
+        {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -1345,7 +1424,7 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
                     .or_else(|| val.get("content"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let clean = clean_turn_text_pub(raw);
+                let clean = clean_turn_text_unredacted_pub(raw);
                 if !clean.is_empty() {
                     turns.push(RawTurn {
                         role: "user".to_owned(),
@@ -1364,7 +1443,7 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
                     .or_else(|| val.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let clean = clean_turn_text_pub(raw_text);
+                let clean = clean_turn_text_unredacted_pub(raw_text);
                 let mut tool_calls = Vec::new();
                 let mut files = BTreeSet::new();
                 if let Some(arr) = val.get("tool_calls").and_then(Value::as_array) {
@@ -1378,18 +1457,18 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
                             .get("args")
                             .or_else(|| tc.get("arguments"))
                             .unwrap_or(&Value::Null);
-                        extract_paths_from_tool_input(args_val, &mut files);
+                        extract_paths_from_tool_input_raw(args_val, &mut files);
                         let is_error =
                             tc.get("status").and_then(Value::as_str).is_some_and(|s| {
                                 s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
                             }) || tc.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         tool_calls.push(SessionToolCall {
                             name,
-                            input_summary: summarize_json_value(args_val, MAX_TOOL_SUMMARY_CHARS),
+                            input_summary: raw_json_value(args_val),
                             output_summary: tc
                                 .get("result")
                                 .or_else(|| tc.get("output"))
-                                .and_then(|v| summarize_json_value(v, MAX_TOOL_SUMMARY_CHARS)),
+                                .and_then(raw_json_value),
                             is_error,
                         });
                     }

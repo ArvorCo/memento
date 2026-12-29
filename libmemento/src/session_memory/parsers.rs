@@ -4204,12 +4204,20 @@ fn strip_tag_with_attrs(input: &str, tag_prefix: &str) -> String {
     cur
 }
 
-fn clean_turn_text(raw: &str) -> String {
-    // 1) If wrapped in `<user_request>...</user_request>`, prefer the inner user request.
+fn clean_turn_text_unredacted_multiline(raw: &str) -> String {
+    // 1) If wrapped in `<user_request>...</user_request>` or `<USER_REQUEST>...</USER_REQUEST>`,
+    // prefer the inner user request (strips trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`).
     let mut text = if let Some(idx) = raw.find("<user_request>") {
         let after = &raw[idx + "<user_request>".len()..];
         after
             .split("</user_request>")
+            .next()
+            .unwrap_or(after)
+            .to_owned()
+    } else if let Some(idx) = raw.find("<USER_REQUEST>") {
+        let after = &raw[idx + "<USER_REQUEST>".len()..];
+        after
+            .split("</USER_REQUEST>")
             .next()
             .unwrap_or(after)
             .to_owned()
@@ -4265,6 +4273,9 @@ fn clean_turn_text(raw: &str) -> String {
         ("<permissions instructions>", "</permissions instructions>"),
         ("<collaboration_mode>", "</collaboration_mode>"),
         ("<CONTEXT_SUMMARY>", "</CONTEXT_SUMMARY>"),
+        ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"),
+        ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
+        ("<SYSTEM_MESSAGE>", "</SYSTEM_MESSAGE>"),
         ("<user_action>", "</user_action>"),
     ] {
         if text.contains(open) {
@@ -4329,14 +4340,22 @@ fn clean_turn_text(raw: &str) -> String {
     {
         return String::new();
     }
+    trimmed.to_owned()
+}
+
+fn clean_turn_text(raw: &str) -> String {
+    let cleaned = clean_turn_text_unredacted_multiline(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
     // Mask credentials BEFORE collapsing newlines so multi-line Markdown tables in sessions
     // keep their row/column structure during redaction (Item 1a).
-    let (masked, _) = redact_secrets(trimmed);
+    let (masked, _) = redact_secrets(&cleaned);
     masked.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn clean_turn_text_pub(raw: &str) -> String {
-    clean_turn_text(raw)
+pub(super) fn clean_turn_text_unredacted_pub(raw: &str) -> String {
+    clean_turn_text_unredacted_multiline(raw)
 }
 
 pub(super) fn collect_path_mentions_pub(text: &str, out: &mut BTreeSet<String>) {

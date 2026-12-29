@@ -5,6 +5,23 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.34] - 2026-12-29
+
+### Fixed
+
+- **Session filtering (`--agent`)**: `propagate_t3_state_to_filtered` no longer applies T3 parent
+  propagation onto `t3/*` threads themselves, preventing top-level `t3/antigravity`, `t3/claude`,
+  and `t3/codex` threads from self-referencing as their own `parent_session_id`
+- **Antigravity titles & turns**: unwrapped uppercase `<USER_REQUEST>...</USER_REQUEST>` and
+  stripped `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, and `<SYSTEM_MESSAGE>` harness tags so
+  standalone `agy -p` session titles, summaries, and turns surface the real user request cleanly
+- **`sessions show` latency on large threads**: deferred secret redaction and path extraction until
+  after slicing to the requested page (`--after-turn` / `--limit`), queried T3 tool-item and
+  provider-turn payloads only for `run_id`s in the requested page, and pre-filtered Antigravity
+  `transcript.jsonl` lines before JSON decoding
+- **Windows legacy text index upgrade**: dropped `legacy_index` mmap handles before swapping
+  `code/texts` on v5 -> v6 format upgrades so Windows no longer fails with `Access is denied`
+
 ## [0.4.33] - 2026-12-29
 
 ### Added

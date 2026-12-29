@@ -2637,9 +2637,18 @@ fn propagate_t3_state_to_filtered(
         return;
     }
     for hit in hits.iter_mut() {
+        // Only propagate T3 thread state onto underlying standalone CLI sessions, never onto
+        // T3 threads themselves (prevents a `t3/antigravity` hit from self-parenting!).
+        if hit.agent.to_ascii_lowercase().starts_with("t3/") {
+            continue;
+        }
         let mut best: Option<(i64, &SessionRecord)> = None;
         for t3 in &t3_recs {
-            if t3.is_subagent != hit.is_subagent || !t3.repo.eq_ignore_ascii_case(&hit.repo) {
+            if t3.id == hit.id
+                || t3.session_id == hit.session_id
+                || t3.is_subagent != hit.is_subagent
+                || !t3.repo.eq_ignore_ascii_case(&hit.repo)
+            {
                 continue;
             }
             let diff = (t3.timestamp - hit.timestamp).abs();
@@ -5934,6 +5943,233 @@ mod tests {
             "Feature D/A: Antigravity tool output secret must be redacted: {ag_json}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0434_t3_filtered_by_agent_does_not_self_parent() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let t3_dir = fake_home.join(".t3").join("userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute_batch(&format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT, streaming INTEGER, created_at TEXT, search_text TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT, run_attempt_id TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('p1', 'proj', '/tmp/ws/proj');
+             INSERT INTO orchestration_v2_projection_threads VALUES ('thr-self-1', 'p1', 'Top level T3 Antigravity', 'antigravity', '{now_iso}', '{now_iso}', NULL, NULL, '{{\"branch\":\"main\"}}');
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m1', 'thr-self-1', 'r1', 'user', 0, '{now_iso}', 'Check memory', NULL);
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m2', 'thr-self-1', 'r1', 'assistant', 0, '{now_iso}', 'Checked.', NULL);
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m3', 'thr-self-1', 'r2', 'user', 0, '{now_iso}', 'Second step', NULL);
+             INSERT INTO orchestration_v2_projection_messages VALUES ('m4', 'thr-self-1', 'r2', 'assistant', 0, '{now_iso}', 'Done step 2.', NULL);
+             INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti1', 'thr-self-1', 'r1', 1, 'command_execution', 'completed', '{{\"input\":\"ls\",\"output\":\"ok\"}}');
+             INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti2', 'thr-self-1', 'r2', 2, 'command_execution', 'completed', '{{\"input\":\"echo DB_PASSWORD=ZkT3LazySec77\",\"output\":\"done\"}}');
+             INSERT INTO orchestration_v2_projection_run_attempts VALUES ('att2', 'thr-self-1', 'r2');
+             INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pt2', 'thr-self-1', 'att2', '{{\"turnTokenUsage\":{{\"inputTokens\":500,\"outputTokens\":40}}}}');"
+        ))?;
+        drop(conn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let filtered = store.list_recent(&SessionListRequest {
+            agent: Some("antigravity".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let t3_hit = filtered
+            .iter()
+            .find(|h| h.id == "t3::thr-self-1")
+            .expect("t3/antigravity session must match --agent antigravity");
+        assert_eq!(
+            t3_hit.parent_session_id, None,
+            "t3/antigravity top-level thread must NEVER self-parent when filtered by --agent antigravity"
+        );
+
+        // Also verify lazy page-2 T3 show fetches tool_calls + tokens + redacts secrets for r2
+        let p2 = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-self-1".to_owned(),
+                after_turn: Some(2),
+                limit: 2,
+                max_chars: None,
+            })?
+            .expect("t3 page 2");
+        assert_eq!(p2.total_turns, 4);
+        assert_eq!(p2.returned_turns, 2);
+        assert_eq!(p2.turns[1].turn_index, 4);
+        assert_eq!(p2.turns[1].tool_calls.len(), 1);
+        assert_eq!(p2.turns[1].tokens.as_ref().map(|t| t.input), Some(500));
+        let p2_json = serde_json::to_string(&p2)?;
+        assert!(
+            !p2_json.contains("ZkT3LazySec77") && p2_json.contains("[REDACTED_SECRET]"),
+            "T3 lazy page 2 must redact command secrets: {p2_json}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0434_antigravity_unwraps_user_request_and_strips_metadata_and_lazy_paginates(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let ag_home = fake_home.join(".gemini").join("antigravity-cli");
+        let ag_logs = ag_home
+            .join("brain")
+            .join("ag-xml-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&ag_logs)?;
+
+        // Build a 120-turn transcript where turn 1 wraps prompt in <USER_REQUEST> + <ADDITIONAL_METADATA>
+        // + <USER_SETTINGS_CHANGE>, and turn 102 contains a secret inside tool output.
+        let mut lines = Vec::new();
+        lines.push(
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "created_at": "2026-12-29T07:17:04Z",
+                "text": "<USER_REQUEST> A palavra combinada e jabuticaba. Responda so: ok. </USER_REQUEST> <ADDITIONAL_METADATA> The current local time is: 2026-12-29T04:17:04-03:00. </ADDITIONAL_METADATA> <USER_SETTINGS_CHANGE> The user changed setting `Model Selection` from None to Gemini. </USER_SETTINGS_CHANGE>"
+            })
+            .to_string(),
+        );
+        lines.push(
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T07:17:05Z",
+                "model": "gemini-4-neon-high",
+                "response": "ok",
+                "input_tokens": 1000,
+                "output_tokens": 10
+            })
+            .to_string(),
+        );
+        for i in 1..60 {
+            lines.push(
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-29T07:18:00Z",
+                    "text": format!("Step {i}: inspect module")
+                })
+                .to_string(),
+            );
+            let tool_out = if i == 50 {
+                "DB_PASSWORD=ZkPage50Secret99 ok".to_owned()
+            } else {
+                format!("output {i}")
+            };
+            lines.push(
+                serde_json::json!({
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-29T07:18:01Z",
+                    "model": "gemini-4-neon-high",
+                    "response": format!("Completed step {i}"),
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo test"}, "result": tool_out}],
+                    "input_tokens": 200,
+                    "output_tokens": 20
+                })
+                .to_string(),
+            );
+        }
+        fs::write(ag_logs.join("transcript.jsonl"), lines.join("\n"))?;
+
+        let ag_db = ag_home.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&ag_db)?;
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute_batch(&format!(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                source TEXT,
+                parent_conversation_id TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER
+             );
+             INSERT INTO conversation_summaries VALUES (
+                'ag-xml-1',
+                '<USER_REQUEST> A palavra combinada e jabuticaba. Responda so: ok. </USER_REQUEST> <ADDITIONAL_METADATA> The current local time is: 2026-12-29T04:17:04-03:00. </ADDITIONAL_METADATA>',
+                'ok',
+                120,
+                '{now_iso}',
+                '[\"file:///tmp/ws/parity\"]',
+                'CASCADE_RUN_STATUS_IDLE',
+                'CORTEX_TRAJECTORY_SOURCE_CLI',
+                NULL,
+                0,
+                0
+             );"
+        ))?;
+        drop(conn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let hits = store.list_recent(&SessionListRequest {
+            agent: Some("antigravity".to_owned()),
+            limit: 5,
+            ..Default::default()
+        })?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].title, "A palavra combinada e jabuticaba. Responda so: ok.",
+            "Antigravity title must unwrap <USER_REQUEST> and strip <ADDITIONAL_METADATA>"
+        );
+        assert!(
+            !hits[0].summary.contains("<USER_REQUEST>")
+                && !hits[0].summary.contains("<ADDITIONAL_METADATA>")
+                && !hits[0].summary.contains("<USER_SETTINGS_CHANGE>"),
+            "Antigravity summary must strip harness XML tags: {}",
+            hits[0].summary
+        );
+
+        let p1 = store
+            .show(&SessionShowRequest {
+                id: "antigravity::ag-xml-1".to_owned(),
+                after_turn: None,
+                limit: 2,
+                max_chars: None,
+            })?
+            .expect("page 1");
+        assert_eq!(p1.total_turns, 120);
+        assert_eq!(p1.returned_turns, 2);
+        assert_eq!(
+            p1.turns[0].text,
+            "A palavra combinada e jabuticaba. Responda so: ok."
+        );
+
+        // Fetch page around step 50 (turn_index 101 & 102) and ensure secret is redacted lazily!
+        let p50 = store
+            .show(&SessionShowRequest {
+                id: "antigravity::ag-xml-1".to_owned(),
+                after_turn: Some(100),
+                limit: 2,
+                max_chars: None,
+            })?
+            .expect("page 50");
+        assert_eq!(p50.total_turns, 120);
+        assert_eq!(p50.turns.len(), 2);
+        assert_eq!(p50.turns[1].turn_index, 102);
+        let p50_json = serde_json::to_string(&p50)?;
+        assert!(
+            !p50_json.contains("ZkPage50Secret99"),
+            "Secret on lazy page must still be redacted: {p50_json}"
+        );
+        assert!(
+            p50_json.contains("[REDACTED_SECRET]"),
+            "Redacted placeholder must appear on lazy page: {p50_json}"
+        );
         Ok(())
     }
 }

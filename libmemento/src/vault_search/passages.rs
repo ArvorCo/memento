@@ -1400,6 +1400,9 @@ impl TextIndex {
             let _ = staging_index.garbage_collect_stale_files(std::time::Duration::ZERO);
             save_staging_meta(&new_meta)?;
             drop(staging_index);
+            // Release all mmap handles held against `self.dir` BEFORE renaming it on Windows
+            // (where renaming a directory with an open mmap fails with `os error 5`).
+            drop(legacy_index);
 
             // Atomically swap staging directory into `self.dir` while holding `self.writing`.
             self.keep(None)?;
