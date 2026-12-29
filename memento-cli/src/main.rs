@@ -428,7 +428,8 @@ async fn main() -> Result<()> {
                         "subcommands": ["index", "search", "list", "show", "stats"],
                         "options": [
                             "--recent", "--since", "--working", "--parent", "--hide-archived",
-                            "--after-turn", "--limit", "--max-chars", "--repo", "--agent", "--json"
+                            "--offset", "--after-turn", "--limit", "--max-chars", "--repo",
+                            "--agent", "--json"
                         ]
                     },
                     "code": {

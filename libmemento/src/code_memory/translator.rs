@@ -2653,34 +2653,29 @@ impl QueryTranslator for OnnxMarianTranslator {
     }
 
     fn translate_to_english(&self, query: &str) -> Result<Option<String>> {
+        let normalized = query.trim();
+        if normalized.is_empty() || !needs_translation(normalized) {
+            return Ok(None);
+        }
+        // Fast deterministic technical glossary ALWAYS runs even when ONNX models are absent
+        // (Item 6), avoiding empty results for short PT/ES/FR software queries without models.
+        if let Some(glossary_en) = translate_short_technical_query(normalized) {
+            if !glossary_en.eq_ignore_ascii_case(normalized) {
+                return Ok(Some(glossary_en));
+            }
+        }
         #[cfg(not(feature = "onnx"))]
         {
-            let _ = query;
             Ok(None)
         }
         #[cfg(feature = "onnx")]
         {
-            if !self.is_enabled() || !needs_translation(query) {
+            if !self.is_enabled() {
                 return Ok(None);
             }
-            let normalized = query.trim();
             if let Ok(guard) = self.cache.lock() {
                 if let Some(cached) = guard.get(normalized) {
                     return Ok(Some(cached.clone()));
-                }
-            }
-
-            // Fast deterministic technical glossary for short 2-5 word PT/ES/FR software queries
-            // before invoking MarianMT, avoiding NMT hallucinations on terse phrases.
-            if let Some(glossary_en) = translate_short_technical_query(normalized) {
-                if !glossary_en.eq_ignore_ascii_case(normalized) {
-                    if let Ok(mut guard) = self.cache.lock() {
-                        if guard.len() >= MAX_CACHE_ENTRIES {
-                            guard.clear();
-                        }
-                        guard.insert(normalized.to_owned(), glossary_en.clone());
-                    }
-                    return Ok(Some(glossary_en));
                 }
             }
 

@@ -482,6 +482,19 @@ struct CodeStoreInner {
     vectors: embedder::VectorStore,
 }
 
+/// Returned when `code index` attempts to index a repository using a name that is already
+/// bound to a different canonical root directory (maps to HTTP `409 Conflict`).
+#[derive(Debug, Clone)]
+pub struct RepoRootConflictError(pub String);
+
+impl std::fmt::Display for RepoRootConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RepoRootConflictError {}
+
 pub struct CodeStore {
     dir: PathBuf,
     embedder: Arc<dyn embedder::SemanticEmbedder>,
@@ -1567,22 +1580,22 @@ impl CodeStore {
                 let stored_path = PathBuf::from(stored_root);
                 let stored_canon = stored_path.canonicalize().unwrap_or(stored_path);
                 if stored_canon != incoming_canon {
-                    bail!(
+                    return Err(anyhow::Error::new(RepoRootConflictError(format!(
                         "repository '{}' is already indexed at '{}'; refusing to overwrite it with '{}'. Pass an explicit distinct `--repo <name>`.",
                         repo,
                         stored_root,
                         incoming_canon.display()
-                    );
+                    ))));
                 }
             }
             if let Some(batch_canon) = seen_batch_roots.get(&repo_key) {
                 if batch_canon != &incoming_canon {
-                    bail!(
+                    return Err(anyhow::Error::new(RepoRootConflictError(format!(
                         "duplicate repository name '{}' for distinct roots '{}' and '{}'",
                         repo,
                         batch_canon.display(),
                         incoming_canon.display()
-                    );
+                    ))));
                 }
             } else {
                 seen_batch_roots.insert(repo_key, incoming_canon);
@@ -2437,6 +2450,33 @@ impl CodeStore {
     ///
     /// The plain-text files of the projects are searched along with the code when
     /// `opts.include_texts` is set and no `kind` is given, and on their own for `kind = "text"`.
+    /// Translate a non-English technical query to English.
+    /// Runs the zero-dependency deterministic glossary FIRST (so short PT/ES/FR terms like
+    /// `"senha"` -> `"password"` work even with zero ONNX models downloaded), then falls back
+    /// to the local ONNX translator when enabled.
+    fn translate_query_for_search(&self, query: &str) -> Option<String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if translator::needs_translation(trimmed) {
+            if let Some(glossary_en) = translator::translate_short_technical_query(trimmed) {
+                let g = glossary_en.trim();
+                if !g.is_empty() && !g.eq_ignore_ascii_case(trimmed) {
+                    return Some(g.to_owned());
+                }
+            }
+        }
+        if !self.translator.is_enabled() {
+            return None;
+        }
+        self.translator
+            .translate_to_english(trimmed)
+            .ok()
+            .flatten()
+            .filter(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(trimmed))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn search_rich_with_options(
         &self,
@@ -2452,11 +2492,14 @@ impl CodeStore {
         let texts_only = kind.is_some_and(|k| k.eq_ignore_ascii_case(TEXT_KIND));
         let _active_query = ActiveQueryGuard::enter(&self.active_queries);
         let mut outcome = if texts_only {
-            let translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
+            let translate = !opts.bm25_only && !opts.no_translate;
+            let translated_query = if translate {
+                self.translate_query_for_search(query)
+            } else {
+                None
+            };
             CodeSearchOutcome {
-                translated_query: translate
-                    .then(|| self.translator.translate_to_english(query).ok().flatten())
-                    .flatten(),
+                translated_query,
                 ..CodeSearchOutcome::default()
             }
         } else {
@@ -2550,10 +2593,11 @@ impl CodeStore {
         let limit = limit.clamp(1, 50);
 
         // P0-3 + P0-1b + P2-5: Run disk staleness check (parallelized across subdirs) concurrently
-        // with local CPU translation (MarianMT) and Metal GPU embedding of the original query.
+        // with local translation (deterministic technical glossary always on + optional MarianMT)
+        // and Metal GPU embedding of the original query.
         // All three finish before `self.inner.lock()` reads the index, so freshly updated/deleted
         // files are always reflected on the same query while keeping p95 well under 500 ms.
-        let want_translate = !opts.bm25_only && !opts.no_translate && self.translator.is_enabled();
+        let want_translate = !opts.bm25_only && !opts.no_translate;
         let want_embed = !opts.bm25_only && self.embedder.is_enabled();
         // Item 6b (0.4.12): Skip cold query embedding while target repo(s) still have 0 dense
         // vectors (e.g. right after `models download` while background backfill is starting),
@@ -2585,14 +2629,7 @@ impl CodeStore {
             let h_tr = if want_translate {
                 Some(s.spawn(|| {
                     let t0 = Instant::now();
-                    let out = self
-                        .translator
-                        .translate_to_english(query)
-                        .ok()
-                        .flatten()
-                        .filter(|t| {
-                            !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(query.trim())
-                        });
+                    let out = self.translate_query_for_search(query);
                     (out, t0.elapsed().as_secs_f64() * 1000.0)
                 }))
             } else {
@@ -13115,6 +13152,103 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
             vecs_after, 70,
             "PT Backfill: all 70 symbols must have vectors after backfill retry (got {vecs_after})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item6_portuguese_glossary_works_without_onnx_model() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store_dir = tmp.path().join("code_store");
+        let empty_cache = tmp.path().join("empty_models");
+        let repo = tmp.path().join("authrepo");
+        fs::create_dir_all(&empty_cache)?;
+        fs::create_dir_all(&repo)?;
+        fs::write(
+            repo.join("auth.rs"),
+            "/// Verify the user's password hash against the stored digest.\n\
+             pub fn verify_password(input: &str, expected_hash: &str) -> bool {\n\
+                 !input.is_empty() && expected_hash.len() > 8\n\
+             }\n",
+        )?;
+        fs::write(
+            repo.join("README.md"),
+            "# Auth Guide\n\nHow password rotation works in this service.\n",
+        )?;
+
+        // Disabled embedder + disabled translator (simulating no ONNX model on disk) + disabled reranker
+        let disabled_translator: Arc<dyn translator::QueryTranslator> =
+            Arc::new(translator::DisabledTranslator);
+        assert!(
+            !disabled_translator.is_enabled(),
+            "precondition: ONNX translator must be disabled when cache is empty"
+        );
+        let store = CodeStore::open_or_create_with_components(
+            &store_dir,
+            Arc::new(embedder::DisabledEmbedder),
+            disabled_translator,
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("authrepo"), &repo)?;
+
+        // 1) Code search for "senha" with NO ONNX model must translate via deterministic glossary
+        //    and find `verify_password`!
+        let outcome = store.search_rich_with_options(
+            "senha",
+            Some("authrepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions::default(),
+        )?;
+        assert_eq!(
+            outcome.translated_query.as_deref(),
+            Some("password"),
+            "Item 6: glossary must translate 'senha' -> 'password' even without ONNX model"
+        );
+        assert!(
+            outcome.hits.iter().any(|h| h.symbol == "verify_password"),
+            "Item 6: 'senha' must find verify_password without ONNX model, got: {:?}",
+            outcome.hits.iter().map(|h| &h.symbol).collect::<Vec<_>>()
+        );
+
+        // 2) Text search (`--kind text`) for "senha" with NO ONNX model must also translate via glossary!
+        let text_out = store.search_rich_with_options(
+            "senha",
+            Some("authrepo"),
+            Some("text"),
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions::default(),
+        )?;
+        assert_eq!(
+            text_out.translated_query.as_deref(),
+            Some("password"),
+            "Item 6: --kind text must also use glossary without ONNX model"
+        );
+        assert!(
+            !text_out.texts.is_empty(),
+            "Item 6: --kind text 'senha' must find README.md via glossary translation"
+        );
+
+        // 3) `--no-translate` must still disable glossary translation
+        let no_tr = store.search_rich_with_options(
+            "senha",
+            Some("authrepo"),
+            None,
+            false,
+            &[],
+            5,
+            3,
+            CodeSearchOptions {
+                no_translate: true,
+                ..CodeSearchOptions::default()
+            },
+        )?;
+        assert_eq!(no_tr.translated_query, None);
         Ok(())
     }
 }

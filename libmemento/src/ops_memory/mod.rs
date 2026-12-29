@@ -519,7 +519,7 @@ pub struct OpsStore {
     cache: ToolCache,
 }
 
-pub(crate) fn backup_corrupt_json_file(path: &Path) -> Result<PathBuf> {
+pub(crate) fn quarantine_corrupt_json_file(path: &Path) -> Result<PathBuf> {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let file_name = path
         .file_name()
@@ -532,7 +532,10 @@ pub(crate) fn backup_corrupt_json_file(path: &Path) -> Result<PathBuf> {
         candidate = parent.join(format!("{file_name}.corrupt-{stamp}-{seq}"));
         seq = seq.saturating_add(1);
     }
-    fs::copy(path, &candidate)?;
+    if fs::rename(path, &candidate).is_err() {
+        fs::copy(path, &candidate)?;
+        let _ = fs::remove_file(path);
+    }
     Ok(candidate)
 }
 
@@ -546,39 +549,77 @@ impl OpsStore {
         }
 
         let records_path = dir.join(RECORDS_FILENAME);
+        let mut quarantined_records = false;
         let records: HashMap<String, OpsRecord> = if records_path.is_file() {
-            let raw = fs::read(&records_path)?;
-            let list: Vec<OpsRecord> = match serde_json::from_slice(&raw) {
-                Ok(parsed) => parsed,
+            match fs::read(&records_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| {
+                    serde_json::from_slice::<Vec<OpsRecord>>(&raw).map_err(anyhow::Error::from)
+                }) {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|mut record| {
+                        // Records are masked when stored, but maybe by older rules.
+                        record.title = redact_secrets(&record.title).0;
+                        record.content = redact_secrets(&record.content).0;
+                        record.command = redact::redact_option(record.command).0;
+                        record.error_signature = redact::redact_option(record.error_signature).0;
+                        (record.id.clone(), record)
+                    })
+                    .collect(),
                 Err(parse_err) => {
-                    let backup = backup_corrupt_json_file(&records_path)?;
-                    anyhow::bail!(
-                        "Refusing to overwrite unreadable {} (backed up to {}): {parse_err}",
-                        records_path.display(),
-                        backup.display()
-                    );
+                    match quarantine_corrupt_json_file(&records_path) {
+                        Ok(backup) => eprintln!(
+                            "memento: quarantined unreadable {} to {} (starting empty): {parse_err}",
+                            records_path.display(),
+                            backup.display()
+                        ),
+                        Err(qerr) => eprintln!(
+                            "memento: unreadable {} could not be quarantined ({qerr}); starting empty: {parse_err}",
+                            records_path.display()
+                        ),
+                    }
+                    quarantined_records = true;
+                    HashMap::new()
                 }
-            };
-            list.into_iter()
-                .map(|mut record| {
-                    // Records are masked when stored, but maybe by older rules.
-                    record.title = redact_secrets(&record.title).0;
-                    record.content = redact_secrets(&record.content).0;
-                    record.command = redact::redact_option(record.command).0;
-                    record.error_signature = redact::redact_option(record.error_signature).0;
-                    (record.id.clone(), record)
-                })
-                .collect()
+            }
         } else {
             HashMap::new()
         };
 
         let tantivy_dir = dir.join("tantivy");
+        if quarantined_records && tantivy_dir.exists() {
+            let _ = fs::remove_dir_all(&tantivy_dir);
+        }
         let (index, fields, needs_rebuild) = if tantivy_dir.join("meta.json").is_file() {
-            let idx = Index::open_in_dir(&tantivy_dir)?;
-            register_tokenizer(&idx);
-            let fields = fields_from_schema(&idx.schema())?;
-            (idx, fields, false)
+            match Index::open_in_dir(&tantivy_dir)
+                .map_err(anyhow::Error::from)
+                .and_then(|idx| {
+                    register_tokenizer(&idx);
+                    let f = fields_from_schema(&idx.schema())?;
+                    Ok((idx, f))
+                }) {
+                Ok((idx, f)) => (idx, f, false),
+                Err(err) => {
+                    eprintln!(
+                        "memento: rebuilding unreadable ops tantivy index at {}: {err}",
+                        tantivy_dir.display()
+                    );
+                    let _ = fs::remove_dir_all(&tantivy_dir);
+                    fs::create_dir_all(&tantivy_dir)?;
+                    let (schema, fields) = build_schema();
+                    let settings = IndexSettings {
+                        docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+                        ..IndexSettings::default()
+                    };
+                    let idx = Index::builder()
+                        .schema(schema)
+                        .settings(settings)
+                        .create_in_dir(&tantivy_dir)?;
+                    register_tokenizer(&idx);
+                    (idx, fields, !records.is_empty())
+                }
+            }
         } else {
             fs::create_dir_all(&tantivy_dir)?;
             let (schema, fields) = build_schema();
@@ -607,7 +648,10 @@ impl OpsStore {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
-        let cache = ToolCache::open(dir)?;
+        let cache = ToolCache::open(dir).unwrap_or_else(|err| {
+            eprintln!("memento: tool cache unavailable ({err}); starting with empty cache");
+            ToolCache::empty(dir)
+        });
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -1521,15 +1565,11 @@ mod tests {
         let rec_path_a = dir_a.path().join(RECORDS_FILENAME);
         let corrupt_payload = b"{not valid json!!!";
         fs::write(&rec_path_a, corrupt_payload)?;
-        let res_a = OpsStore::open_or_create(dir_a.path());
+        let store_a = OpsStore::open_or_create(dir_a.path())?;
+        assert_eq!(store_a.stats()?.total_records, 0);
         assert!(
-            res_a.is_err(),
-            "Item 2: corrupt ops_records.json must return Err, not empty store"
-        );
-        assert_eq!(
-            fs::read(&rec_path_a)?,
-            corrupt_payload,
-            "Item 2: original corrupt ops_records.json must not be overwritten"
+            !rec_path_a.exists(),
+            "Item 2/3: unreadable ops_records.json must be quarantined out of the way"
         );
         let backups_a: Vec<_> = fs::read_dir(dir_a.path())?
             .flatten()
@@ -1551,10 +1591,11 @@ mod tests {
         let rec_path_b = dir_b.path().join(RECORDS_FILENAME);
         let future_payload = br#"[{"id":"future-1","kind":"future_kind_v99","title":"t","content":"c","repo":"r","tags":[],"use_count":1,"created_at":1,"updated_at":1,"superseded_by":null,"redacted":false}]"#;
         fs::write(&rec_path_b, future_payload)?;
-        let res_b = OpsStore::open_or_create(dir_b.path());
+        let store_b = OpsStore::open_or_create(dir_b.path())?;
+        assert_eq!(store_b.stats()?.total_records, 0);
         assert!(
-            res_b.is_err(),
-            "Item 2: unknown future kind in ops_records.json must return Err and preserve data"
+            !rec_path_b.exists(),
+            "Item 2/3: newer-version ops_records.json must be moved to .corrupt-<date> without bricking ops"
         );
         let backups_b: Vec<_> = fs::read_dir(dir_b.path())?
             .flatten()
@@ -1647,6 +1688,68 @@ mod tests {
             guard.records.get(&dec_b1.id).unwrap().status,
             OpsStatus::Active,
             "Item 11: repo-b decision must remain Active when repo-a supersedes its own decision"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item3_corrupt_ops_records_quarantined_once_and_boots_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let rec_path = dir.path().join(RECORDS_FILENAME);
+        let corrupt_payload = br#"{"broken": [json"#;
+        fs::write(&rec_path, corrupt_payload)?;
+
+        // 1st open: quarantines corrupt file to .corrupt-<ts>, moves original aside, boots empty!
+        let store1 = OpsStore::open_or_create(dir.path())?;
+        assert!(
+            !rec_path.exists(),
+            "Item 3: unreadable ops_records.json must be moved out of the way after backup"
+        );
+        let backups1: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ops_records.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups1.len(), 1);
+        assert_eq!(fs::read(backups1[0].path())?, corrupt_payload);
+        drop(store1);
+
+        // 2nd open (restart): must NOT create another .corrupt copy, and remember() must work!
+        let store2 = OpsStore::open_or_create(dir.path())?;
+        let backups2: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ops_records.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(
+            backups2.len(),
+            1,
+            "Item 3: restart must NOT create duplicate .corrupt copies"
+        );
+        let rec = store2.remember(RememberInput {
+            kind: OpsKind::Decision,
+            title: "Recovered store works".to_owned(),
+            content: "New decisions persist cleanly without overwriting backup.".to_owned(),
+            repo: Some("demo".to_owned()),
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: None,
+            tags: Vec::new(),
+            fingerprint: None,
+        })?;
+        assert!(!rec.id.is_empty());
+        assert_eq!(
+            fs::read(backups1[0].path())?,
+            corrupt_payload,
+            "Item 3: quarantined backup must remain intact after subsequent remember()"
         );
         Ok(())
     }

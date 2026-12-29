@@ -5,6 +5,55 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-12-29
+
+### Added
+
+- paginated `memento sessions list --offset <N>` returning `total`, `offset`, `has_more`, and
+  `next_offset` in JSON responses (allowing callers to page beyond 500 sessions)
+- `memento sessions search --since <unix> --working --parent <id>` across CLI, daemon, and
+  `memento capabilities --json`
+- `[security].allowed_roots` enforcement on `POST /code/index` and `POST /code/index-workspace`
+  when explicitly configured in `daemon.toml` (HTTP `403 Forbidden`)
+- bounded LRU turn cache for `memento sessions show` keyed by file/WAL mtime and size,
+  eliminating full-session re-reads on paginated requests while invalidating immediately on append
+
+### Fixed
+
+- **Secret redaction (`REDACTION_RULE_VERSION = 16`)**:
+  - masked escaped-quote credential values (`DB_PASSWORD=\"...\"`, `export GITHUB_TOKEN=\"...\"`,
+    `password: \"...\"`, `api_key=\"...\"`, and single-escaped variants) across sessions, tool calls,
+    code, vault search, preflight, and ops records
+  - terminated unquoted named-secret values before literal `\n`/`\r`/`\t` escapes and stopped
+    treating `[REDACTED_SECRET]` as a code array index, so `key=value\n-----BEGIN ... PRIVATE KEY-----`
+    on one physical JSON line masks both the PEM block and the preceding secret value
+- **Ops resilience**: unreadable `ops_records.json` or `tool_cache.json` is moved aside to
+  `.corrupt-<timestamp>` once and the store boots empty with a warning instead of returning `503`
+  across `ops`, `preflight`, `code`, and `sessions` or creating duplicate backups on every restart
+- **Graceful shutdown & client recovery**:
+  - `mementod` now uses `with_graceful_shutdown` on Unix socket, Windows named pipe, and HTTP
+    listeners so in-flight writes finish sending HTTP responses before closing
+  - `memento-cli` detects a shutting-down daemon's exit promptly instead of hanging for 90s and
+    automatically spawns a fresh daemon after lock release
+- **Portuguese code search without ONNX models**: `translate_short_technical_query` now runs
+  regardless of `translator.is_enabled()`, so short PT/ES/FR queries like `"senha"` translate and
+  match even when no local ONNX models are downloaded
+- **Session metadata & parsers**:
+  - populated `worktree_path`, derived parent `repo` name (instead of temporary worktree folder
+    names like `<repo>/.claude/worktrees/<name>`), and derived missing git `branch` from `cwd`
+    across Claude, Codex, Droid, Pi, T3, Hermes, Aginus, and Antigravity
+  - indexed Pi sessions under agent `pi` with `cwd`, `model`, `effort`, `branch`, and `sessions show`
+  - read Aginus `project_path`, `project_name`, `model_name`, and `effort_level`, and stopped
+    marking stale `'active'` sessions untouched for >10 minutes as `running`
+  - preserved full `turn_count` beyond the 60-turn distilled summary cap so `turn_count` matches
+    `total_turns`, and stripped case-insensitive `<USER_REQUEST>` / truncated `<ADDITIONAL_METADATA>`
+    tags from Antigravity titles
+- **Installer (`scripts/install.sh`)**: `--dry-run` now succeeds outside a Memento checkout and
+  `restart_persistent_service` / `start_persistent_service` no longer touch host Homebrew or
+  production launchd services when `MEMENTO_INSTALL_HOME` points to an isolated home
+- **HTTP status codes**: `POST /code/index` now returns `409 Conflict` (instead of `500`) when an
+  existing repository name maps to a different canonical root directory
+
 ## [0.4.34] - 2026-12-29
 
 ### Fixed
@@ -776,192 +825,10 @@ All notable changes to Memento are documented here. The project follows
   the 150 ms budget, or are known to be slow to walk, are now checked in the
   background, at most once a minute
 
-## [0.3.0] - 2026-08-20
+## Older Releases
 
-### Added
+Releases `0.1.0` through `0.3.0` have been archived in
+[docs/changelog-archive-0.1-0.3.md](docs/changelog-archive-0.1-0.3.md).
 
-- public LongMemEval-S session-retrieval runner with isolated per-question
-  stores, an independently verified official-compatible BM25 baseline,
-  category ablations, ranking checksums, and CPU latency distributions
-- optional CPU-only BGE-small dense-embedding comparator with a pinned ONNX
-  runtime, exact cosine search, model revision provenance, and resumable
-  passage-level SQLite cache
-- native LongMemEval timestamp diagnostic with explicit historical reference
-  dates, date-bearing source metadata, and protocol labels that keep it
-  separate from the official flat retrieval score
-- public LoCoMo dialog-turn evidence runner with isolated conversation stores,
-  malformed-label normalization, local BM25, published DRAGON references,
-  category breakdowns, latency distributions, and ranking checksums
-- cross-platform public benchmark orchestrator with immutable upstream dataset
-  revisions, license metadata, SHA-256 download verification, smoke runs, and
-  exact accepted-report validation for LoCoMo and LongMemEval-S
-- context-gated personal-memory lexical families and bounded local token-graph
-  diffusion for category-to-instance and multi-session aggregation recall
-- stable sequential-record graph edges, weighted reciprocal-rank fusion of
-  literal and rich rankings, and a bounded passage-window lane after a
-  stage-local protected top-ten prefix for sparse transcript/feed retrieval
-
-### Changed
-
-- English inflection groups now bridge common singular, plural, and verb forms
-  for both lexical candidate recall and spectral query seeds
-- sparse learning now uses deterministic Lanczos initialization, stable
-  reorthogonalization, and canonical eigenvector signs so identical stores and
-  queries produce identical rankings
-- spectral query expansion is document-level recall-only: it cannot rerank
-  directly matched documents or seed graph propagation, enters after a
-  protected lexical prefix, and is skipped for arithmetic, ordering, and
-  relative-time queries whose operators it does not model
-- recommendation retrieval now fuses the complete utterance with a
-  subject-only corpus-local projection and applies bounded lexical salience
-  only when conversational scaffolding dominates the query
-- relative dates now resolve against a validated optional `reference_date`,
-  including named weekdays and day/week/month/year offsets in English and
-  Portuguese; elapsed-time questions remain distinct from aggregation
-- the final CPU-only LongMemEval-S baseline reaches 98.8% Recall-any@5, 93.8%
-  Recall-all@10, and 0.914 nDCG@10 across 419 scoreable questions with a
-  deterministic ranking checksum
-- the CPU-only LoCoMo baseline reaches 66.0%, 73.7%, 82.8%, and 87.5% dialog
-  evidence recall at 5/10/25/50 across 1,982 scoreable questions, exceeding
-  the paper's published DRAGON dialog results at every cutoff without an
-  embedding model or GPU
-- atomic conversation retrieval now builds a bounded speaker-aware passage
-  index that keeps each answer's provenance while indexing its preceding
-  question; a deterministic question-to-reply lane and `3:1` reciprocal-rank
-  fusion improve answer-turn recall without changing full-session retrieval
-- broad personal category families are enabled for sparse sequential records
-  but gated off for full-session corpora where direct evidence is more precise
-- release tags now run the complete locked release gate before building or
-  publishing artifacts; Linux archives use static-PIE MUSL targets and the
-  workflow rejects any binary that still requires a dynamic loader
-- every macOS and Linux release target now executes an isolated native runtime
-  smoke test covering aligned binary versions, initialization, diagnostics,
-  idempotent sync, learning, ready segments, and grounded source provenance
-- release publication now attests its checksum manifest and Homebrew formula,
-  then reinstalls the public artifacts through the checksum-verifying Unix
-  installer on both macOS/Linux architectures and through Homebrew on macOS
-
-### Fixed
-
-- fresh learning now publishes the consolidated sparse matrix together with
-  cached eigenvectors, fixing semantic expansion being silently unavailable
-  immediately after sync
-- elapsed-time questions such as “How many months ago?” no longer activate
-  aggregation diffusion and displace temporally relevant direct evidence
-- ordering questions such as “which event happened first?” no longer activate
-  collection diffusion, and open-ended activity suggestions no longer expand
-  into every hobby present in the corpus
-
-## [0.2.1] - 2026-08-19
-
-### Added
-
-- benchmark report schema v2 with an explicit corpus, SHA-256 dataset/corpus
-  fingerprints, warm-up rounds, repeated latency distributions, confidence,
-  and rank-stability diagnostics
-- deterministic fielded BM25 comparator over title, path, and body fields
-- English and Portuguese natural-language date constraints plus inflection and
-  translation bridges for high-value retrieval concepts
-
-### Changed
-
-- daemon ingest and research benchmarks now share one cross-platform corpus
-  discovery implementation, including `.mementoignore` and supported file types
-- exact dates are combined with source identity during reranking instead of
-  boosting every document from the same day equally
-- guide and protocol questions prefer canonical documents
-- generated onboarding config waits for the scheduled interval instead of
-  importing every detected connector immediately on daemon startup
-- the measured 30-case private regression suite improves hit@5 from 86.7% to
-  100% and MRR from 0.793 to 1.000 on the same fingerprinted corpus and store
-
-### Fixed
-
-- benchmark comparisons can no longer silently infer a smaller lexical corpus
-  from expected paths or compare reports produced from changing vault contents
-
-## [0.2.0] - 2026-08-19
-
-### Added
-
-- native Windows x64 and ARM64 runtime support using private local named pipes
-- checksum-verifying PowerShell installer with per-user PATH, agent skill, MCP,
-  optional Python feeder, and WinGet-assisted dependency setup
-- Windows CI, installer integration tests, release ZIPs, and named-pipe
-  ingest/query smoke tests
-- native DOCX, PPTX, XLSX, and Jupyter notebook conversion without requiring
-  Microsoft Office or Pandoc
-
-### Changed
-
-- daemon, CLI, and MCP now share a platform-neutral local IPC contract
-- release automation publishes six native targets across macOS, Linux, and
-  Windows
-
-## [0.1.1] - 2026-08-17
-
-### Fixed
-
-- explicit `--program release|source|brew` installs now honor the selected
-  method even when older Memento binaries already exist on `PATH`
-- the generated Homebrew formula passes strict online audit and installs the
-  runtime skill under `pkgshare`
-
-### Changed
-
-- GitHub Actions use current Node 24-based releases and CI audits both Rust and
-  npm dependencies on every change
-- release archives and Homebrew now include the MCP server, configurable vault
-  feeder, agent installer, and canonical runtime skill
-- folder and Obsidian discovery now include PDFs and reject binary Office files
-  with actionable conversion guidance
-
-### Security
-
-- upgraded vulnerable Next.js, PDF parsing, cache, randomness, and concurrency
-  dependencies; npm and RustSec now report zero known vulnerabilities
-
-## [0.1.0] - 2026-08-17
-
-### Added
-
-- hash-incremental imports for documents, PDFs, tabular files, and read-only database queries
-- hierarchical and tag-based vault hubs with idempotent Obsidian navigation
-- token-bounded local MCP server with search, document pagination, status, sync, and learn tools
-- compact/JSON CLI output and exact paginated access to ingested source documents
-- a complete documentation portal with quick start, CLI/configuration reference,
-  architecture and retrieval diagrams, ingestion recipes, troubleshooting,
-  development, benchmark, security, and release guides
-- automated validation for internal links, Markdown fences, Mermaid
-  accessibility metadata, file size, and private-path hygiene
-- portable `memento-runtime` Agent Skill for Codex, Claude Code, OpenClaw, and
-  compatible AgentSkills hosts
-- idempotent agent installer with Homebrew/release/source program methods,
-  user/project skill scopes, and MCP/CLI integration modes
-- copy-paste installation prompt with end-to-end runtime and retrieval proof
-- local daemon and CLI for import, sync, learn, query, status, and diagnostics
-- rebuildable BM25-style postings index with metadata and multilingual query bridges
-- Obsidian wikilink graph with query-local personalized PageRank
-- bounded, citation-aware extractive answer synthesis
-- incremental source sync, runtime manifests, checkpoints, and recovery snapshots
-- release benchmarks, cross-platform binary packaging, and Homebrew formula generation
-
-### Changed
-
-- query work is bounded by an indexed candidate pool instead of scanning the vault
-- exact dates and rare metadata constraints are protected from semantic expansion
-- learning runs outside the daemon's state lock so status remains responsive
-- confidence now reflects retrieval strength, coverage, rank margin, and matrix coherence
-
-### Security
-
-- Unix socket remains the default transport
-- optional HTTP is loopback-only unless remote access is explicitly allowed
-- HTTP requests require the generated bearer token outside the health endpoint
-
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/ArvorCo/memento/compare/v0.2.1...v0.3.0
-[0.2.1]: https://github.com/ArvorCo/memento/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/ArvorCo/memento/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/ArvorCo/memento/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/ArvorCo/memento/releases/tag/v0.1.0
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.35...HEAD
+[0.4.35]: https://github.com/ArvorCo/memento/compare/v0.4.34...v0.4.35

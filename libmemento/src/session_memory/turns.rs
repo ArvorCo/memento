@@ -5,10 +5,12 @@
 //! projects conversation history into a single normalized turn schema with tool calls,
 //! per-turn touched files, timestamps, and token usage.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,7 @@ use serde_json::Value;
 use crate::ops_memory::redact_secrets;
 
 use super::parsers::{
-    clean_turn_text_unredacted_pub, collect_path_mentions_pub, query_sqlite_json_pub,
+    clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, query_sqlite_json_pub,
     sqlite_table_columns_pub, SessionRecord, SessionTokens,
 };
 use super::SessionHit;
@@ -105,6 +107,7 @@ pub struct SessionShowResponse {
     pub took_ms: f64,
 }
 
+#[derive(Clone)]
 struct RawTurn {
     role: String,
     text: String,
@@ -112,6 +115,127 @@ struct RawTurn {
     files_touched: BTreeSet<String>,
     timestamp: Option<i64>,
     tokens: Option<SessionTokens>,
+}
+
+#[derive(Clone)]
+struct T3MsgStub {
+    role: String,
+    run_id: String,
+    clean: String,
+    ts: Option<i64>,
+}
+
+type T3RunCacheValue = (
+    Vec<SessionToolCall>,
+    BTreeSet<String>,
+    Option<SessionTokens>,
+);
+
+struct T3CachedSession {
+    db_path: PathBuf,
+    thread_id: String,
+    has_items_table: bool,
+    stubs: Vec<T3MsgStub>,
+    run_cache: Mutex<HashMap<String, T3RunCacheValue>>,
+}
+
+enum CachedTurnsEntry {
+    Flat(Arc<Vec<RawTurn>>),
+    T3(Arc<T3CachedSession>),
+}
+
+const SHOW_CACHE_MAX_ENTRIES: usize = 16;
+
+struct ShowTurnCache {
+    order: VecDeque<(String, String)>,
+    entries: HashMap<(String, String), CachedTurnsEntry>,
+}
+
+impl ShowTurnCache {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::with_capacity(SHOW_CACHE_MAX_ENTRIES + 1),
+            entries: HashMap::with_capacity(SHOW_CACHE_MAX_ENTRIES + 1),
+        }
+    }
+
+    fn get(&mut self, key: &(String, String)) -> Option<CachedTurnsEntry> {
+        let entry = self.entries.get(key)?;
+        let cloned = match entry {
+            CachedTurnsEntry::Flat(v) => CachedTurnsEntry::Flat(Arc::clone(v)),
+            CachedTurnsEntry::T3(v) => CachedTurnsEntry::T3(Arc::clone(v)),
+        };
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        Some(cloned)
+    }
+
+    fn insert(&mut self, key: (String, String), value: CachedTurnsEntry) {
+        let src = key.0.clone();
+        self.order.retain(|k| {
+            if k.0 == src && k != &key {
+                self.entries.remove(k);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+        while self.order.len() > SHOW_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+static SHOW_TURN_CACHE: OnceLock<Mutex<ShowTurnCache>> = OnceLock::new();
+static SHOW_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static SHOW_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn show_cache_stats_for_test() -> (u64, u64) {
+    (
+        SHOW_CACHE_HITS.load(Ordering::Relaxed),
+        SHOW_CACHE_MISSES.load(Ordering::Relaxed),
+    )
+}
+
+fn path_stamp_str(path: &Path) -> String {
+    fs::metadata(path)
+        .map(|m| file_stamp(&m))
+        .unwrap_or_else(|_| "missing".to_owned())
+}
+
+fn compute_source_stamp(rec: &SessionRecord) -> Option<String> {
+    if let Some((db_str, frag)) = rec.source_path.split_once('#') {
+        let db_path = Path::new(db_str);
+        if !db_path.is_file() {
+            return None;
+        }
+        let wal_path = PathBuf::from(format!("{db_str}-wal"));
+        let mut stamp = format!(
+            "{}|wal:{}",
+            path_stamp_str(db_path),
+            path_stamp_str(&wal_path)
+        );
+        if let Some(cid) = frag.strip_prefix("conv:") {
+            let tr = antigravity_transcript_path(db_path, cid);
+            stamp.push_str("|tr:");
+            stamp.push_str(&path_stamp_str(&tr));
+        }
+        Some(stamp)
+    } else {
+        let p = Path::new(&rec.source_path);
+        p.is_file().then(|| path_stamp_str(p))
+    }
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -282,9 +406,10 @@ fn estimate_turn_chars(turn: &SessionTurn) -> usize {
 
 /// Read, sanitize, paginate, and size-cap turns for an indexed session record.
 ///
-/// Performance: sanitization (60+ secret-redaction regexes) and T3 tool/token SQLite payload
-/// fetches are performed lazily ONLY for the `<= limit` turns in the requested page, rather than
-/// across thousands of out-of-page turns.
+/// Performance (Item 8): parsed unredacted turns are cached in a bounded LRU cache keyed by
+/// `(source_path, file/wal mtime+size)` so paginating across large 2,400+ turn sessions never
+/// re-reads or re-parses the full backing file/DB, while any append invalidates immediately.
+/// Sanitization (secret redaction) runs lazily ONLY for the `<= limit` turns on the returned page.
 pub fn load_session_turns(
     rec: &SessionRecord,
     after_turn: Option<usize>,
@@ -297,21 +422,44 @@ pub fn load_session_turns(
         .clamp(MIN_SHOW_MAX_CHARS, MAX_SHOW_MAX_CHARS);
     let cursor = after_turn.unwrap_or(0);
 
-    let mut raw_turns = read_native_turns(rec, cursor, eff_limit);
-    if raw_turns.is_empty() {
-        raw_turns = fallback_turns_from_transcript(rec);
-    }
+    let cached_entry = load_or_cache_entry(rec);
+    let (total_turns, page_raw): (usize, Vec<(usize, RawTurn)>) = match cached_entry {
+        Some(CachedTurnsEntry::Flat(all)) => {
+            let total = all.len();
+            let slice = all
+                .iter()
+                .enumerate()
+                .skip(cursor)
+                .take(eff_limit)
+                .map(|(i, rt)| (i + 1, rt.clone()))
+                .collect();
+            (total, slice)
+        }
+        Some(CachedTurnsEntry::T3(t3)) => {
+            let total = t3.stubs.len();
+            let slice = materialize_t3_page(&t3, cursor, eff_limit);
+            (total, slice)
+        }
+        None => {
+            let fallback = fallback_turns_from_transcript(rec);
+            let total = fallback.len();
+            let slice = fallback
+                .into_iter()
+                .enumerate()
+                .skip(cursor)
+                .take(eff_limit)
+                .map(|(i, rt)| (i + 1, rt))
+                .collect();
+            (total, slice)
+        }
+    };
 
-    let total_turns = raw_turns.len();
-    let mut selected: Vec<SessionTurn> = Vec::with_capacity(eff_limit.min(total_turns));
+    let mut selected: Vec<SessionTurn> = Vec::with_capacity(page_raw.len());
     let mut used_chars = 0usize;
     let mut truncated = false;
 
-    for (idx, rt) in raw_turns.into_iter().enumerate().skip(cursor) {
-        if selected.len() >= eff_limit {
-            break;
-        }
-        let mut turn = sanitize_turn(rt, idx + 1);
+    for (turn_index, rt) in page_raw {
+        let mut turn = sanitize_turn(rt, turn_index);
         let cost = estimate_turn_chars(&turn);
         if !selected.is_empty() && used_chars + cost > eff_max_chars {
             truncated = true;
@@ -331,61 +479,84 @@ pub fn load_session_turns(
     (selected, total_turns, has_more, next_after_turn, truncated)
 }
 
-fn read_native_turns(rec: &SessionRecord, cursor: usize, eff_limit: usize) -> Vec<RawTurn> {
+fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
+    let stamp = compute_source_stamp(rec)?;
+    let key = (rec.source_path.clone(), stamp);
+    let cache = SHOW_TURN_CACHE.get_or_init(|| Mutex::new(ShowTurnCache::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            SHOW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(hit);
+        }
+    }
+
+    SHOW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let built = build_native_entry(rec)?;
+    if let Ok(mut guard) = cache.lock() {
+        let to_store = match &built {
+            CachedTurnsEntry::Flat(v) => CachedTurnsEntry::Flat(Arc::clone(v)),
+            CachedTurnsEntry::T3(v) => CachedTurnsEntry::T3(Arc::clone(v)),
+        };
+        guard.insert(key, to_store);
+    }
+    Some(built)
+}
+
+fn build_native_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
     let agent_l = rec.agent.to_ascii_lowercase();
     if let Some((db_str, frag)) = rec.source_path.split_once('#') {
         let db_path = Path::new(db_str);
         if !db_path.is_file() {
-            return Vec::new();
+            return None;
         }
         if let Some(tid) = frag.strip_prefix("thread:") {
-            return read_t3_turns(db_path, tid, cursor, eff_limit);
+            let cached = load_t3_stubs(db_path, tid)?;
+            return Some(CachedTurnsEntry::T3(Arc::new(cached)));
         }
-        if let Some(cid) = frag.strip_prefix("conv:") {
-            return read_antigravity_turns(db_path, cid);
-        }
-        if let Some(sid) = frag.strip_prefix("session:") {
+        let raw = if let Some(cid) = frag.strip_prefix("conv:") {
+            read_antigravity_turns(db_path, cid)
+        } else if let Some(sid) = frag.strip_prefix("session:") {
             if agent_l.starts_with("hermes") {
-                return read_hermes_turns(db_path, sid);
+                read_hermes_turns(db_path, sid)
+            } else if agent_l.starts_with("aginus") {
+                read_aginus_turns(db_path, sid)
+            } else if agent_l.starts_with("openclaw") {
+                read_openclaw_sqlite_turns(db_path, sid)
+            } else {
+                Vec::new()
             }
-            if agent_l.starts_with("aginus") {
-                return read_aginus_turns(db_path, sid);
-            }
-            if agent_l.starts_with("openclaw") {
-                return read_openclaw_sqlite_turns(db_path, sid);
-            }
-        }
-        return Vec::new();
+        } else {
+            Vec::new()
+        };
+        return (!raw.is_empty()).then(|| CachedTurnsEntry::Flat(Arc::new(raw)));
     }
 
     let path = Path::new(&rec.source_path);
     if !path.is_file() {
-        return Vec::new();
+        return None;
     }
-    if agent_l == "claude" {
-        return read_claude_or_droid_turns(path, false);
-    }
-    if agent_l == "droid" {
-        return read_claude_or_droid_turns(path, true);
-    }
-    if agent_l == "codex" {
-        return read_codex_turns(path);
-    }
-    if path
+    let raw = if agent_l == "claude" {
+        read_claude_or_droid_turns(path, false)
+    } else if agent_l == "droid" || agent_l == "pi" {
+        read_claude_or_droid_turns(path, true)
+    } else if agent_l == "codex" {
+        read_codex_turns(path)
+    } else if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("md"))
     {
-        return read_markdown_turns(path);
-    }
-    if path
+        read_markdown_turns(path)
+    } else if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
     {
-        return read_openclaw_legacy_turns(path);
-    }
-    Vec::new()
+        read_openclaw_legacy_turns(path)
+    } else {
+        Vec::new()
+    };
+    (!raw.is_empty()).then(|| CachedTurnsEntry::Flat(Arc::new(raw)))
 }
 
 fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
@@ -402,6 +573,14 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
         if line.is_empty() || line.len() > MAX_LINE_BYTES {
             continue;
         }
+        if !is_droid
+            && !line.contains("\"type\":\"user\"")
+            && !line.contains("\"type\":\"assistant\"")
+            && !line.contains("\"type\": \"user\"")
+            && !line.contains("\"type\": \"assistant\"")
+        {
+            continue;
+        }
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -409,7 +588,12 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
             continue;
         }
         let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        if is_droid && top_type == "session_start" {
+        if is_droid
+            && matches!(
+                top_type,
+                "session_start" | "session" | "model_change" | "thinking_level_change"
+            )
+        {
             continue;
         }
         let msg = val.get("message").unwrap_or(&val);
@@ -753,7 +937,7 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usize) -> Vec<RawTurn> {
+fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
     let tid_q = sql_quote(thread_id);
     let msg_sql = format!(
         "SELECT COALESCE(run_id, '') AS run_id, role, COALESCE(created_at, '') AS created_at, \
@@ -763,14 +947,15 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
          ORDER BY created_at, rowid;"
     );
     let Ok(Some(msg_rows)) = query_sqlite_json_pub(db_path, &msg_sql) else {
-        return Vec::new();
+        return None;
     };
 
     // Lightweight check of which run_ids have tool items (NO payload_json scanned!) so we know
     // exact turn count even for tool-only assistant turns.
     let item_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_turn_items");
+    let has_items_table = !item_cols.is_empty();
     let mut runs_with_items: BTreeSet<String> = BTreeSet::new();
-    if !item_cols.is_empty() {
+    if has_items_table {
         let distinct_sql = format!(
             "SELECT DISTINCT COALESCE(run_id, '') AS run_id \
              FROM orchestration_v2_projection_turn_items \
@@ -788,14 +973,7 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
         }
     }
 
-    struct MsgStub {
-        role: String,
-        run_id: String,
-        clean: String,
-        ts: Option<i64>,
-    }
-
-    let mut stubs: Vec<MsgStub> = Vec::with_capacity(msg_rows.len());
+    let mut stubs: Vec<T3MsgStub> = Vec::with_capacity(msg_rows.len());
     let mut seen_tool_runs: BTreeSet<String> = BTreeSet::new();
     for row in msg_rows {
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
@@ -813,36 +991,67 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
         if has_tools {
             seen_tool_runs.insert(run_id.to_owned());
         }
-        stubs.push(MsgStub {
+        stubs.push(T3MsgStub {
             role: role.to_owned(),
             run_id: run_id.to_owned(),
             clean,
             ts,
         });
     }
+    if stubs.is_empty() {
+        return None;
+    }
+    Some(T3CachedSession {
+        db_path: db_path.to_path_buf(),
+        thread_id: thread_id.to_owned(),
+        has_items_table,
+        stubs,
+        run_cache: Mutex::new(HashMap::new()),
+    })
+}
 
-    // Collect ONLY the run_ids belonging to the requested page (`cursor .. cursor + eff_limit`),
-    // avoiding loading multi-megabyte `payload_json` tool blobs for out-of-page turns!
-    let page_run_ids: BTreeSet<&str> = stubs
+fn materialize_t3_page(
+    t3: &T3CachedSession,
+    cursor: usize,
+    eff_limit: usize,
+) -> Vec<(usize, RawTurn)> {
+    let page_slice: Vec<(usize, &T3MsgStub)> = t3
+        .stubs
         .iter()
+        .enumerate()
         .skip(cursor)
         .take(eff_limit)
-        .filter(|s| s.role == "assistant" && !s.run_id.is_empty())
-        .map(|s| s.run_id.as_str())
         .collect();
+    if page_slice.is_empty() {
+        return Vec::new();
+    }
 
-    let mut tools_by_run: HashMap<String, (Vec<SessionToolCall>, BTreeSet<String>)> =
-        HashMap::new();
-    let mut tokens_by_run: HashMap<String, SessionTokens> = HashMap::new();
+    let missing_runs: BTreeSet<String> = {
+        let guard = t3.run_cache.lock().ok();
+        page_slice
+            .iter()
+            .filter(|(_, s)| s.role == "assistant" && !s.run_id.is_empty())
+            .filter(|(_, s)| {
+                guard
+                    .as_ref()
+                    .is_none_or(|cache| !cache.contains_key(&s.run_id))
+            })
+            .map(|(_, s)| s.run_id.clone())
+            .collect()
+    };
 
-    if !page_run_ids.is_empty() {
-        let in_clause = page_run_ids
+    if !missing_runs.is_empty() {
+        let tid_q = sql_quote(&t3.thread_id);
+        let in_clause = missing_runs
             .iter()
             .map(|rid| sql_quote(rid))
             .collect::<Vec<_>>()
             .join(", ");
+        let mut tools_by_run: HashMap<String, (Vec<SessionToolCall>, BTreeSet<String>)> =
+            HashMap::new();
+        let mut tokens_by_run: HashMap<String, SessionTokens> = HashMap::new();
 
-        if !item_cols.is_empty() {
+        if t3.has_items_table {
             let item_sql = format!(
                 "SELECT COALESCE(run_id, '') AS run_id, type, status, payload_json \
                  FROM orchestration_v2_projection_turn_items \
@@ -851,7 +1060,7 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
                    AND type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error') \
                  ORDER BY ordinal;"
             );
-            if let Ok(Some(items)) = query_sqlite_json_pub(db_path, &item_sql) {
+            if let Ok(Some(items)) = query_sqlite_json_pub(&t3.db_path, &item_sql) {
                 for item in items {
                     let run_id = item
                         .get("run_id")
@@ -948,10 +1157,10 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
             }
         }
 
-        // Load per-run token usage ONLY for the requested page's run_ids
         let pt_cols =
-            sqlite_table_columns_pub(db_path, "orchestration_v2_projection_provider_turns");
-        let ra_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_run_attempts");
+            sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_provider_turns");
+        let ra_cols =
+            sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_run_attempts");
         if !pt_cols.is_empty() && !ra_cols.is_empty() {
             let tok_sql = format!(
                 "SELECT COALESCE(ra.run_id, '') AS run_id, \
@@ -960,7 +1169,7 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
                  INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
                  WHERE pt.thread_id = {tid_q} AND ra.run_id IN ({in_clause});"
             );
-            if let Ok(Some(trows)) = query_sqlite_json_pub(db_path, &tok_sql) {
+            if let Ok(Some(trows)) = query_sqlite_json_pub(&t3.db_path, &tok_sql) {
                 for r in trows {
                     let rid = r
                         .get("run_id")
@@ -978,29 +1187,44 @@ fn read_t3_turns(db_path: &Path, thread_id: &str, cursor: usize, eff_limit: usiz
                 }
             }
         }
+
+        if let Ok(mut cache) = t3.run_cache.lock() {
+            for rid in missing_runs {
+                let (tcs, files) = tools_by_run.remove(&rid).unwrap_or_default();
+                let tok = tokens_by_run.remove(&rid);
+                cache.insert(rid, (tcs, files, tok));
+            }
+        }
     }
 
-    stubs
+    let mut attached_runs: BTreeSet<&str> = BTreeSet::new();
+    let cache_guard = t3.run_cache.lock().ok();
+    page_slice
         .into_iter()
-        .map(|s| {
-            let (tool_calls, files) = if s.role == "assistant" && !s.run_id.is_empty() {
-                tools_by_run.remove(&s.run_id).unwrap_or_default()
+        .map(|(idx, s)| {
+            let (tool_calls, files, tokens) = if s.role == "assistant"
+                && !s.run_id.is_empty()
+                && attached_runs.insert(s.run_id.as_str())
+            {
+                cache_guard
+                    .as_ref()
+                    .and_then(|c| c.get(&s.run_id))
+                    .cloned()
+                    .unwrap_or_else(|| (Vec::new(), BTreeSet::new(), None))
             } else {
-                (Vec::new(), BTreeSet::new())
+                (Vec::new(), BTreeSet::new(), None)
             };
-            let tokens = if s.role == "assistant" && !s.run_id.is_empty() {
-                tokens_by_run.remove(&s.run_id)
-            } else {
-                None
-            };
-            RawTurn {
-                role: s.role,
-                text: s.clean,
-                tool_calls,
-                files_touched: files,
-                timestamp: s.ts,
-                tokens,
-            }
+            (
+                idx + 1,
+                RawTurn {
+                    role: s.role.clone(),
+                    text: s.clean.clone(),
+                    tool_calls,
+                    files_touched: files,
+                    timestamp: s.ts,
+                    tokens,
+                },
+            )
         })
         .collect()
 }

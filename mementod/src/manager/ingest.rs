@@ -272,6 +272,47 @@ impl MementoManager {
         Ok((canon, allowed_roots, max_bytes))
     }
 
+    /// Enforce `[security].allowed_roots` on `code index` / `code index --workspace` when
+    /// explicitly configured in `daemon.toml` (Item 10). When `[security].allowed_roots` is
+    /// empty/unset, any existing local directory is allowed to preserve zero-config UX.
+    pub fn validate_code_index_dir_path(&self, raw_path: &Path) -> Result<PathBuf> {
+        let normalized = normalize_path(&raw_path.to_string_lossy());
+        let canon = fs::canonicalize(&normalized).map_err(|err| {
+            anyhow::anyhow!(
+                "repository directory not found: '{}' ({err})",
+                normalized.display()
+            )
+        })?;
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_dir() {
+            anyhow::bail!("repository directory not found: {}", canon.display());
+        }
+        let cfg = crate::scheduler::load_daemon_config(&self.data_dir)?;
+        let explicit_roots: Vec<String> = cfg
+            .as_ref()
+            .and_then(|c| c.security.as_ref())
+            .map(|s| s.allowed_roots.clone())
+            .unwrap_or_default();
+        if !explicit_roots.is_empty() {
+            let mut allowed_canon: Vec<PathBuf> = Vec::with_capacity(explicit_roots.len());
+            for r in explicit_roots {
+                if !r.trim().is_empty() {
+                    let expanded = crate::scheduler::expand_config_path(&r);
+                    if let Ok(c) = fs::canonicalize(&expanded) {
+                        allowed_canon.push(c);
+                    }
+                }
+            }
+            if !allowed_canon.iter().any(|root| canon.starts_with(root)) {
+                anyhow::bail!(
+                    "access denied: directory '{}' is outside configured [security].allowed_roots in daemon.toml",
+                    canon.display()
+                );
+            }
+        }
+        Ok(canon)
+    }
+
     pub(super) async fn import_file(&self, path: &str) -> Result<Vec<PreparedDocument>> {
         let (canon_path, size) = self.validate_import_file_path(path)?;
         let normalized_path = normalize_path(path);

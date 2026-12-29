@@ -391,38 +391,86 @@ async fn run_daemon(
         });
     }
 
-    // Start servers
-    let local_handle = server::serve_local(app, local_listener);
-
-    let http_handle = if let Some((http_app, listener, addr)) = http_listener {
-        Some(server::serve_http(http_app, listener, addr))
-    } else {
-        None
+    // Start servers with graceful shutdown so in-flight writes finish sending their HTTP
+    // responses to clients before the socket closes (Item 5).
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let wait_shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|&stop| stop).await;
     };
 
-    // Wait for shutdown signal
-    let outcome = tokio::select! {
-        result = local_handle => {
-            if let Err(e) = result {
+    let mut local_handle = tokio::spawn(server::serve_local(
+        app,
+        local_listener,
+        wait_shutdown(shutdown_rx.clone()),
+    ));
+
+    let mut http_handle = http_listener.map(|(http_app, listener, addr)| {
+        tokio::spawn(server::serve_http(
+            http_app,
+            listener,
+            addr,
+            wait_shutdown(shutdown_rx.clone()),
+        ))
+    });
+
+    // Wait for shutdown signal or server failure
+    let (outcome, local_done, http_done) = tokio::select! {
+        result = &mut local_handle => {
+            if let Ok(Err(e)) = result {
                 warn!("Local server error: {e}");
             }
-            ShutdownOutcome::Clean
+            (ShutdownOutcome::Clean, true, false)
         }
-        result = async { match http_handle { Some(h) => h.await, None => std::future::pending().await } } => {
-            if let Err(e) = result {
+        result = async {
+            match http_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            if let Ok(Err(e)) = result {
                 warn!("HTTP server error: {e}");
             }
-            ShutdownOutcome::Clean
+            (ShutdownOutcome::Clean, false, true)
         }
         _ = shutdown_signal() => {
-            info!("Shutdown signal received");
-            ShutdownOutcome::Clean
+            info!("Shutdown signal received — draining in-flight requests");
+            (ShutdownOutcome::Clean, false, false)
         }
         () = server::data_dir_lost(daemon_lock.as_ref(), &dir, DATA_DIR_CHECK) => {
             warn!("Data directory {} is gone; closing", dir.display());
-            ShutdownOutcome::DataDirLost
+            (ShutdownOutcome::DataDirLost, false, false)
         }
     };
+
+    // Signal servers to stop accepting new connections and finish sending responses to all
+    // in-flight requests before tearing down the runtime, socket, PID, or lock.
+    let _ = shutdown_tx.send(true);
+    let drain_deadline = tokio::time::Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
+    if !local_done {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if tokio::time::timeout(remaining, &mut local_handle)
+            .await
+            .is_err()
+        {
+            warn!(
+                "Local server drain timed out after {:?}",
+                RUNTIME_SHUTDOWN_TIMEOUT
+            );
+            local_handle.abort();
+        }
+    }
+    if !http_done {
+        if let Some(mut hh) = http_handle {
+            let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(remaining, &mut hh).await.is_err() {
+                warn!(
+                    "HTTP server drain timed out after {:?}",
+                    RUNTIME_SHUTDOWN_TIMEOUT
+                );
+                hh.abort();
+            }
+        }
+    }
 
     info!("mementod shut down cleanly");
     Ok(outcome)

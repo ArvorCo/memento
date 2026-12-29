@@ -1715,24 +1715,45 @@ pub struct CodeIndexRequest {
     pub repo: Option<String>,
 }
 
+fn code_index_err(err: anyhow::Error) -> (StatusCode, String) {
+    if err
+        .downcast_ref::<libmemento::code_memory::RepoRootConflictError>()
+        .is_some()
+    {
+        (StatusCode::CONFLICT, err.to_string())
+    } else {
+        internal_err(err)
+    }
+}
+
+fn validate_code_index_path(
+    mgr: &MementoManager,
+    raw: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let path = PathBuf::from(raw.trim());
+    mgr.validate_code_index_dir_path(&path).map_err(|err| {
+        let msg = err.to_string();
+        if msg.starts_with("access denied:") {
+            (StatusCode::FORBIDDEN, msg)
+        } else {
+            (StatusCode::BAD_REQUEST, msg)
+        }
+    })
+}
+
 pub async fn code_index_post(
+    State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
     Json(req): Json<CodeIndexRequest>,
 ) -> Result<Json<CodeIndexStats>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
-    let path = PathBuf::from(req.path.trim());
-    if !path.is_dir() {
-        return Err(bad_req(format!(
-            "repository directory not found: {}",
-            path.display()
-        )));
-    }
+    let path = validate_code_index_path(&mgr, &req.path)?;
     let code = Arc::clone(&layer.code);
     tokio::task::spawn_blocking(move || code.index_repo(req.repo.as_deref(), &path))
         .await
         .map_err(|e| internal_err(e.into()))?
         .map(Json)
-        .map_err(internal_err)
+        .map_err(code_index_err)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1741,23 +1762,18 @@ pub struct CodeIndexWorkspaceRequest {
 }
 
 pub async fn code_index_workspace_post(
+    State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
     Json(req): Json<CodeIndexWorkspaceRequest>,
 ) -> Result<Json<WorkspaceIndexStats>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
-    let path = PathBuf::from(req.path.trim());
-    if !path.is_dir() {
-        return Err(bad_req(format!(
-            "workspace directory not found: {}",
-            path.display()
-        )));
-    }
+    let path = validate_code_index_path(&mgr, &req.path)?;
     let code = Arc::clone(&layer.code);
     tokio::task::spawn_blocking(move || code.index_workspace(&path))
         .await
         .map_err(|e| internal_err(e.into()))?
         .map(Json)
-        .map_err(internal_err)
+        .map_err(code_index_err)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2059,6 +2075,11 @@ pub async fn sessions_search_post(
 pub struct SessionListResponse {
     pub sessions: Vec<SessionHit>,
     pub count: usize,
+    pub total: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_days: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2077,27 +2098,32 @@ pub async fn sessions_list_post(
     req.repo = normalize_repo_opt(&layer.code, req.repo);
     let recent_days = req.recent_days;
     let sessions_store = Arc::clone(&layer.sessions);
-    let (sessions, indexed_ts, refreshing) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<SessionHit>, i64, bool)> {
+    let (page, indexed_ts, refreshing) = tokio::task::spawn_blocking(
+        move || -> Result<(libmemento::session_memory::SessionListPage, i64, bool)> {
             let (ts, refreshing) = sessions_store.trigger_background_refresh(
                 SessionDiscoverConfig::default(),
                 std::time::Duration::from_secs(5),
             );
-            let list = sessions_store.list_recent(&req)?;
-            Ok((list, ts, refreshing))
-        })
-        .await
-        .map_err(|e| internal_err(e.into()))?
-        .map_err(internal_err)?;
-    let count = sessions.len();
+            let page = sessions_store.list_recent_page(&req)?;
+            Ok((page, ts, refreshing))
+        },
+    )
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(internal_err)?;
+    let count = page.sessions.len();
     let warnings = if refreshing {
         vec!["atualizando sessões em segundo plano".to_owned()]
     } else {
         Vec::new()
     };
     Ok(Json(SessionListResponse {
-        sessions,
+        sessions: page.sessions,
         count,
+        total: page.total,
+        offset: page.offset,
+        has_more: page.has_more,
+        next_offset: page.next_offset,
         recent_days,
         warnings,
         indexed_at: format_unix_iso(indexed_ts),
@@ -2781,5 +2807,96 @@ mod tests {
             Some("demo"),
         );
         assert!(cjk.len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn tdd_0435_item10_code_index_returns_409_on_conflict_and_403_outside_allowed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        let repo_a = allowed.join("same-name");
+        let repo_b = allowed.join("other-parent").join("same-name");
+        let repo_out = outside.join("blocked-repo");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&repo_out).unwrap();
+        std::fs::write(repo_a.join("lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo_b.join("lib.rs"), "pub fn beta() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo_out.join("lib.rs"), "pub fn secret() -> i32 { 3 }\n").unwrap();
+
+        std::fs::write(
+            data_dir.join("config").join("daemon.toml"),
+            format!(
+                "[security]\nallowed_roots = [\"{}\"]\n",
+                allowed.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let mgr = Arc::new(MementoManager::new(&data_dir).unwrap());
+        let layer = OpsLayer {
+            ops: Arc::new(OpsStore::open_or_create(&data_dir.join("ops")).unwrap()),
+            code: Arc::new(
+                CodeStore::open_or_create_with_components(
+                    &data_dir.join("code"),
+                    Arc::new(libmemento::code_memory::embedder::DisabledEmbedder),
+                    Arc::new(libmemento::code_memory::translator::DisabledTranslator),
+                    Arc::new(libmemento::code_memory::reranker::DisabledReranker),
+                )
+                .unwrap(),
+            ),
+            sessions: Arc::new(SessionStore::open_or_create(&data_dir.join("sessions")).unwrap()),
+        };
+
+        // 1) Directory outside [security].allowed_roots -> HTTP 403 Forbidden
+        let blocked = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: repo_out.display().to_string(),
+                repo: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            blocked.unwrap_err().0,
+            StatusCode::FORBIDDEN,
+            "Item 10a: code index outside [security].allowed_roots must return 403 Forbidden"
+        );
+
+        // 2) Directory inside allowed_roots -> HTTP 200 OK
+        let ok = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: repo_a.display().to_string(),
+                repo: Some("same-name".to_owned()),
+            }),
+        )
+        .await;
+        assert!(
+            ok.is_ok(),
+            "Item 10a: repo inside allowed_roots must succeed"
+        );
+
+        // 3) Same repo name pointing to a different canonical root -> HTTP 409 Conflict (NOT 500!)
+        let conflict = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: repo_b.display().to_string(),
+                repo: Some("same-name".to_owned()),
+            }),
+        )
+        .await;
+        let (status, msg) =
+            conflict.expect_err("duplicate repo name with different root must fail");
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "Item 10b: duplicate repo name for different root must return 409 Conflict, got {status}: {msg}"
+        );
     }
 }

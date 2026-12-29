@@ -88,6 +88,15 @@ pub struct SessionSearchRequest {
     /// Inclusive UTC date `YYYY-MM-DD`
     #[serde(default)]
     pub before: Option<String>,
+    /// Only include sessions with `timestamp >= since` (Unix seconds UTC).
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Only include currently active/working sessions.
+    #[serde(default)]
+    pub working_only: bool,
+    /// Only include child sessions whose `parent_session_id` matches this ID.
+    #[serde(default)]
+    pub parent: Option<String>,
     #[serde(default = "default_session_limit")]
     pub limit: usize,
 }
@@ -117,6 +126,9 @@ pub struct SessionListRequest {
     pub include_archived: bool,
     #[serde(default = "default_session_list_limit")]
     pub limit: usize,
+    /// Zero-based pagination offset into the filtered session list (Item 7e).
+    #[serde(default)]
+    pub offset: usize,
 }
 
 impl Default for SessionListRequest {
@@ -130,8 +142,19 @@ impl Default for SessionListRequest {
             parent: None,
             include_archived: true,
             limit: default_session_list_limit(),
+            offset: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionListPage {
+    pub sessions: Vec<SessionHit>,
+    pub total: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 fn default_true_val() -> bool {
@@ -649,6 +672,7 @@ impl SessionStore {
             },
             DroidJsonl {
                 key: String,
+                agent: &'static str,
                 path: PathBuf,
                 stamp: String,
             },
@@ -1017,6 +1041,7 @@ impl SessionStore {
                     } else {
                         jobs.push(PendingJob::DroidJsonl {
                             key,
+                            agent: tag,
                             path: p.to_path_buf(),
                             stamp,
                         });
@@ -1366,12 +1391,18 @@ impl SessionStore {
                                     row_stamps: None,
                                 });
                             }
-                            PendingJob::DroidJsonl { key, path, stamp } => {
-                                let recs = parsers::parse_droid_jsonl(path, repos_ref)
-                                    .ok()
-                                    .flatten()
-                                    .into_iter()
-                                    .collect();
+                            PendingJob::DroidJsonl {
+                                key,
+                                agent,
+                                path,
+                                stamp,
+                            } => {
+                                let parsed = if *agent == "pi" {
+                                    parsers::parse_pi_jsonl(path, repos_ref)
+                                } else {
+                                    parsers::parse_droid_jsonl(path, repos_ref)
+                                };
+                                let recs = parsed.ok().flatten().into_iter().collect();
                                 local.push(ParsedJob {
                                     key: key.clone(),
                                     stamp: stamp.clone(),
@@ -1798,20 +1829,39 @@ impl SessionStore {
             }
         };
 
-        let after_ts = req.after.as_deref().and_then(|s| parse_date_ts(s, false));
+        let after_ts = match (
+            req.after.as_deref().and_then(|s| parse_date_ts(s, false)),
+            req.since,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let before_ts = req.before.as_deref().and_then(|s| parse_date_ts(s, true));
+        let parent_filter = req
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let search_fetch_limit =
+            if req.working_only || req.since.is_some() || parent_filter.is_some() {
+                limit.saturating_mul(25).clamp(200, 4_000)
+            } else {
+                limit.saturating_mul(6).max(48)
+            };
 
         let primary_q = build_query(&base_filters, true, true);
         let mut top = searcher.search(
             primary_q.as_ref(),
-            &TopDocs::with_limit(limit.saturating_mul(6).max(48)).order_by_score(),
+            &TopDocs::with_limit(search_fetch_limit).order_by_score(),
         )?;
         let mut used_semantic_fallback = false;
         if top.is_empty() && !tokens.is_empty() && !semantic_terms.is_empty() {
             let fallback_q = build_query(&base_filters, false, true);
             top = searcher.search(
                 fallback_q.as_ref(),
-                &TopDocs::with_limit(limit.saturating_mul(4).max(32)).order_by_score(),
+                &TopDocs::with_limit(search_fetch_limit).order_by_score(),
             )?;
             used_semantic_fallback = !top.is_empty();
         }
@@ -1872,6 +1922,11 @@ impl SessionStore {
                 || before_ts.is_some_and(|b| rec.timestamp > b)
             {
                 continue;
+            }
+            if let Some(wanted_parent) = parent_filter {
+                if !parent_id_matches(rec.parent_session_id.as_deref(), wanted_parent) {
+                    continue;
+                }
             }
             let title_folded = fold_text(&format!("{} {}", rec.title, rec.repo));
             let title_words: Vec<&str> = title_folded
@@ -2098,6 +2153,9 @@ impl SessionStore {
             }
             list
         };
+        if req.working_only {
+            deduped.retain(|h| h.working);
+        }
         let outdated = !guard.meta.fingerprints.is_empty()
             && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
         drop(guard);
@@ -2138,15 +2196,29 @@ impl SessionStore {
     }
 
     /// List sessions ordered by most recent timestamp (for sidebar UIs like Aginus),
-    /// with optional `--recent <days>`, `--repo`, `--agent`, and `include_archived` filters.
+    /// with optional `--recent <days>`, `--since`, `--repo`, `--agent`, `--working`, `--parent`,
+    /// `include_archived`, and `--offset` pagination.
     pub fn list_recent(&self, req: &SessionListRequest) -> Result<Vec<SessionHit>> {
+        Ok(self.list_recent_page(req)?.sessions)
+    }
+
+    /// Paginated session listing supporting `offset` and returning `total`, `has_more`, and
+    /// `next_offset` so callers can page past the per-call limit of 500 (Item 7e).
+    pub fn list_recent_page(&self, req: &SessionListRequest) -> Result<SessionListPage> {
         let limit = req.limit.clamp(1, 500);
+        let offset = req.offset;
         let guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("session store lock poisoned"))?;
         if guard.meta.source_counts.values().sum::<usize>() == 0 {
-            return Ok(Vec::new());
+            return Ok(SessionListPage {
+                sessions: Vec::new(),
+                total: 0,
+                offset,
+                has_more: false,
+                next_offset: None,
+            });
         }
 
         let fields = guard.fields;
@@ -2188,11 +2260,9 @@ impl SessionStore {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let fetch_limit = if req.working_only || parent_filter.is_some() {
-            total_indexed.clamp(limit.saturating_mul(8), 20_000)
-        } else {
-            limit.saturating_mul(4).max(200)
-        };
+        let fetch_limit = total_indexed
+            .max(offset.saturating_add(limit).saturating_mul(2))
+            .clamp(200, 50_000);
         let top = searcher.search(
             q.as_ref(),
             &TopDocs::with_limit(fetch_limit)
@@ -2209,7 +2279,7 @@ impl SessionStore {
         };
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
-        let mut out = Vec::with_capacity(limit.min(top.len()));
+        let mut out = Vec::with_capacity(top.len().min(2048));
         for (_ts_val, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) else {
@@ -2224,7 +2294,9 @@ impl SessionStore {
                 continue;
             }
             if min_ts.is_some_and(|cut| rec.timestamp < cut) {
-                continue;
+                // `top` is ordered descending by `timestamp`, so once we pass `min_ts` no older
+                // record can match!
+                break;
             }
             if !req.include_archived && rec.archived {
                 continue;
@@ -2235,9 +2307,6 @@ impl SessionStore {
                 }
             }
             out.push(SessionHit::from_record(rec, 1.0));
-            if !req.working_only && out.len() >= limit.saturating_mul(2) {
-                break;
-            }
         }
         let mut final_list = if agent_filter.is_none() {
             dedupe_t3_and_provider_sessions(out)
@@ -2254,9 +2323,18 @@ impl SessionStore {
             && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
         drop(guard);
         final_list.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
-        final_list.truncate(limit);
-        sanitize_hits_during_upgrade(outdated, &mut final_list);
-        Ok(final_list)
+        let total = final_list.len();
+        let mut page: Vec<SessionHit> = final_list.into_iter().skip(offset).take(limit).collect();
+        let has_more = offset.saturating_add(page.len()) < total;
+        let next_offset = has_more.then_some(offset.saturating_add(page.len()));
+        sanitize_hits_during_upgrade(outdated, &mut page);
+        Ok(SessionListPage {
+            sessions: page,
+            total,
+            offset,
+            has_more,
+            next_offset,
+        })
     }
 
     /// Read a single session and its normalized, paginated, secret-redacted turns (`sessions show`).
@@ -2342,9 +2420,7 @@ impl SessionStore {
             turns::load_session_turns(&rec, req.after_turn, req.limit, req.max_chars);
         let returned_turns = turns.len();
         let mut hit = SessionHit::from_record(rec, 1.0);
-        if total_turns > hit.turn_count {
-            hit.turn_count = total_turns;
-        }
+        hit.turn_count = total_turns;
         let mut hit_slice = [hit];
         sanitize_hits_during_upgrade(outdated, &mut hit_slice);
         let [session] = hit_slice;
@@ -2430,6 +2506,9 @@ fn reparse_single_session_file_for_upgrade(
     }
     if agent_l == "droid" {
         return parsers::parse_droid_jsonl(path, known).ok().flatten();
+    }
+    if agent_l == "pi" {
+        return parsers::parse_pi_jsonl(path, known).ok().flatten();
     }
     if ext == "md" {
         return parsers::parse_openclaw_markdown(path, &hit.agent)
@@ -6170,6 +6249,605 @@ mod tests {
             p50_json.contains("[REDACTED_SECRET]"),
             "Redacted placeholder must appear on lazy page: {p50_json}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item4_and_7d_worktree_path_repo_and_git_branch_from_cwd() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+
+        // 1) Real git worktree layout on disk: `<repo>/.claude/worktrees/feat-wt`
+        let repo_root = dir.path().join("my-app");
+        let wt_dir = repo_root.join(".claude").join("worktrees").join("feat-wt");
+        let git_wt_dir = repo_root.join(".git").join("worktrees").join("feat-wt");
+        fs::create_dir_all(&wt_dir)?;
+        fs::create_dir_all(&git_wt_dir)?;
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", git_wt_dir.display()),
+        )?;
+        fs::write(
+            git_wt_dir.join("HEAD"),
+            "ref: refs/heads/feat/worktree-ui\n",
+        )?;
+        fs::write(git_wt_dir.join("commondir"), "../..\n")?;
+
+        // Also a deleted/non-existent `.claude/worktrees/gone-wt` path (must still detect by pattern!)
+        let gone_wt = dir
+            .path()
+            .join("other-repo")
+            .join(".claude")
+            .join("worktrees")
+            .join("gone-wt");
+
+        // Also a normal git repo for Hermes & Droid (no explicit branch stored -> derive from git HEAD)
+        let normal_repo = dir.path().join("normal-svc");
+        fs::create_dir_all(normal_repo.join(".git"))?;
+        fs::write(
+            normal_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/release/2.0\n",
+        )?;
+
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_ts = chrono::Utc::now().timestamp();
+
+        // Claude session running inside `<my-app>/.claude/worktrees/feat-wt`
+        let claude_proj = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-tmp-my-app-claude-worktrees-feat-wt");
+        fs::create_dir_all(&claude_proj)?;
+        fs::write(
+            claude_proj.join("claude-wt-1.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": wt_dir.display().to_string(),
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": "Implement worktree support" }
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done." }] }
+                })
+            ),
+        )?;
+        // Claude session in deleted worktree `<other-repo>/.claude/worktrees/gone-wt`
+        fs::write(
+            claude_proj.join("claude-wt-gone.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": gone_wt.display().to_string(),
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": "Cleanup old worktree" }
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "Cleaned." }] }
+                })
+            ),
+        )?;
+
+        // Droid session with cwd in `normal_repo` and NO gitBranch field in jsonl/settings
+        let droid_dir = fake_home
+            .join(".factory")
+            .join("sessions")
+            .join("normal-svc");
+        fs::create_dir_all(&droid_dir)?;
+        fs::write(
+            droid_dir.join("droid-git-1.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({ "type": "session_start", "id": "droid-git-1", "title": "Droid git check", "cwd": normal_repo.display().to_string() }),
+                serde_json::json!({ "timestamp": now_iso, "message": { "role": "user", "content": "Check branch" } }),
+                serde_json::json!({ "timestamp": now_iso, "message": { "role": "assistant", "content": "Checked." } })
+            ),
+        )?;
+
+        // Hermes SQLite session with cwd in `normal_repo` and NO git_branch column
+        let hermes_dir = fake_home.join(".hermes");
+        fs::create_dir_all(&hermes_dir)?;
+        let hermes_db = hermes_dir.join("state.db");
+        let hconn = rusqlite::Connection::open(&hermes_db)?;
+        hconn.execute_batch(&format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL, ended_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('h-git-1', 'local', 'Hermes git check', '{}', {now_ts}, {now_ts}, {now_ts}, 0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-git-1', 'user', 'Check hermes branch', {now_ts});
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('h-git-1', 'assistant', 'Done.', {now_ts});",
+            normal_repo.display().to_string().replace('\'', "''")
+        ))?;
+        drop(hconn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        let all = store.list_recent(&SessionListRequest {
+            limit: 20,
+            ..Default::default()
+        })?;
+
+        let wt1 = all
+            .iter()
+            .find(|h| h.session_id == "claude-wt-1")
+            .expect("claude-wt-1 indexed");
+        assert_eq!(
+            wt1.repo, "my-app",
+            "Item 4: repo must be parent repo 'my-app', NOT worktree folder 'feat-wt': got {:?}",
+            wt1.repo
+        );
+        assert_eq!(
+            wt1.worktree_path.as_deref(),
+            Some(wt_dir.to_string_lossy().as_ref()),
+            "Item 4: worktree_path must be populated for git worktree cwd"
+        );
+        assert_eq!(
+            wt1.branch.as_deref(),
+            Some("feat/worktree-ui"),
+            "Item 4/7d: branch must be derived from git worktree HEAD"
+        );
+
+        let wt_gone = all
+            .iter()
+            .find(|h| h.session_id == "claude-wt-gone")
+            .expect("claude-wt-gone indexed");
+        assert_eq!(
+            wt_gone.repo, "other-repo",
+            "Item 4: deleted .claude/worktrees/<name> must still resolve repo to 'other-repo'"
+        );
+        assert_eq!(
+            wt_gone.worktree_path.as_deref(),
+            Some(gone_wt.to_string_lossy().as_ref()),
+            "Item 4: deleted .claude/worktrees/<name> must still set worktree_path"
+        );
+
+        let droid = all
+            .iter()
+            .find(|h| h.session_id == "droid-git-1")
+            .expect("droid-git-1 indexed");
+        assert_eq!(
+            droid.branch.as_deref(),
+            Some("release/2.0"),
+            "Item 7d: Droid branch must be derived from git HEAD of cwd"
+        );
+
+        let hermes = all
+            .iter()
+            .find(|h| h.session_id == "h-git-1")
+            .expect("h-git-1 indexed");
+        assert_eq!(
+            hermes.branch.as_deref(),
+            Some("release/2.0"),
+            "Item 7d: Hermes branch must be derived from git HEAD of cwd"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item7_pi_aginus_pagination_search_filters_and_turn_count() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_ts = chrono::Utc::now().timestamp();
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let stale_ts = now_ts - 5 * 86_400; // 5 days ago!
+
+        // Repo with git branch for Pi & Aginus
+        let pi_repo = dir.path().join("SampleAudioApp");
+        fs::create_dir_all(pi_repo.join(".git"))?;
+        fs::write(
+            pi_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/pi-dev\n",
+        )?;
+
+        let aginus_repo = dir.path().join("SampleProject");
+        fs::create_dir_all(aginus_repo.join(".git"))?;
+        fs::write(
+            aginus_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/sample-main\n",
+        )?;
+
+        // 7b) Real Pi session format under `~/.pi/agent/sessions/--tmp-...--/*.jsonl`
+        let pi_dir = fake_home
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join("--tmp-SampleAudioApp--");
+        fs::create_dir_all(&pi_dir)?;
+        let pi_lines = [
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-sess-42",
+                "timestamp": now_iso,
+                "cwd": pi_repo.display().to_string()
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "thinking_level_change",
+                "timestamp": now_iso,
+                "thinkingLevel": "medium"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "model_change",
+                "timestamp": now_iso,
+                "provider": "openai",
+                "modelId": "demo-pi-model"
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Review SampleAudioApp audio pipeline" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": "Reviewed audio pipeline." }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        fs::write(
+            pi_dir.join("2026-12-29_pi-sess-42.jsonl"),
+            format!("{pi_lines}\n"),
+        )?;
+
+        // 7c) Real Aginus sessions.sqlite schema (project_path, project_name, model_name, effort_level, stale 'active'!)
+        let aginus_bot = fake_home.join("Aginus").join("demo-assistant");
+        fs::create_dir_all(&aginus_bot)?;
+        let aginus_db = aginus_bot.join("sessions.sqlite");
+        let aconn = rusqlite::Connection::open(&aginus_db)?;
+        let proj_path_sql = aginus_repo.display().to_string().replace('\'', "''");
+        aconn.execute_batch(&format!(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                parent_session_id TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT 'local',
+                model_name TEXT NOT NULL DEFAULT 'demo-local-model',
+                effort_level TEXT NOT NULL DEFAULT 'medium',
+                status TEXT NOT NULL DEFAULT 'active',
+                project_name TEXT NOT NULL DEFAULT 'Vault',
+                project_path TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL
+             );
+             INSERT INTO sessions VALUES ('ag-stale-1', 'demo-assistant', 'Old snake game', '', {stale_ts}.0, {stale_ts}.0, '', 'local', 'demo-local-model', 'medium', 'active', 'SampleProject', '{proj_path_sql}', 1200, 300);
+             INSERT INTO sessions VALUES ('ag-live-2', 'demo-assistant', 'Live audio pipeline fix', '', {now_ts}.0, {now_ts}.0, '', 'local', 'demo-local-model', 'high', 'active', 'SampleProject', '{proj_path_sql}', 500, 100);
+             INSERT INTO messages VALUES ('am1', 'ag-stale-1', 'demo-assistant', 'user', 'Build snake game for audio pipeline', {stale_ts}.0);
+             INSERT INTO messages VALUES ('am2', 'ag-stale-1', 'demo-assistant', 'assistant', 'Done.', {stale_ts}.0);
+             INSERT INTO messages VALUES ('am3', 'ag-live-2', 'demo-assistant', 'user', 'Fix audio pipeline live now', {now_ts}.0);
+             INSERT INTO messages VALUES ('am4', 'ag-live-2', 'demo-assistant', 'assistant', 'Working on it.', {now_ts}.0);"
+        ))?;
+        drop(aconn);
+
+        // 7g) Claude session with 90 real turns (> MAX_TURNS_PER_SESSION=60) so turn_count MUST match total_turns=90!
+        let claude_dir = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-tmp-longproj");
+        fs::create_dir_all(&claude_dir)?;
+        let mut long_lines = Vec::new();
+        for i in 0..45 {
+            long_lines.push(
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": "/tmp/longproj",
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": format!("Long audio pipeline question {i}") }
+                })
+                .to_string(),
+            );
+            long_lines.push(
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("Long answer {i}") }] }
+                })
+                .to_string(),
+            );
+        }
+        fs::write(
+            claude_dir.join("claude-long-90.jsonl"),
+            format!("{}\n", long_lines.join("\n")),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // 7b assertions: Pi session labeled `pi` with cwd, model, effort, branch, and readable by `show`
+        let pi_list = store.list_recent(&SessionListRequest {
+            agent: Some("pi".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            pi_list.len(),
+            1,
+            "Item 7b: Pi session must be indexed under agent='pi'"
+        );
+        assert_eq!(pi_list[0].agent, "pi");
+        assert_eq!(
+            pi_list[0].cwd.as_deref(),
+            Some(pi_repo.to_string_lossy().as_ref())
+        );
+        assert_eq!(pi_list[0].repo, "SampleAudioApp");
+        assert_eq!(pi_list[0].model.as_deref(), Some("demo-pi-model"));
+        assert_eq!(pi_list[0].effort.as_deref(), Some("medium"));
+        assert_eq!(pi_list[0].branch.as_deref(), Some("pi-dev"));
+        let pi_show = store
+            .show(&SessionShowRequest {
+                id: pi_list[0].id.clone(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("Item 7b: Pi session must be readable via sessions show");
+        assert_eq!(pi_show.total_turns, 2);
+
+        // 7c assertions: Aginus cwd/branch/model/effort + stale 'active' is completed (working=false)
+        let ag_list = store.list_recent(&SessionListRequest {
+            agent: Some("aginus".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let ag_stale = ag_list
+            .iter()
+            .find(|h| h.session_id == "ag-stale-1")
+            .expect("ag-stale-1 indexed");
+        assert_eq!(
+            ag_stale.cwd.as_deref(),
+            Some(aginus_repo.to_string_lossy().as_ref())
+        );
+        assert_eq!(ag_stale.branch.as_deref(), Some("sample-main"));
+        assert_eq!(ag_stale.model.as_deref(), Some("demo-local-model"));
+        assert_eq!(ag_stale.effort.as_deref(), Some("medium"));
+        assert_eq!(
+            ag_stale.status.as_deref(),
+            Some("completed"),
+            "Item 7c: 5-day-old Aginus 'active' session must NOT stay 'running'"
+        );
+        assert!(!ag_stale.working);
+
+        let ag_live = ag_list
+            .iter()
+            .find(|h| h.session_id == "ag-live-2")
+            .expect("ag-live-2 indexed");
+        assert_eq!(ag_live.status.as_deref(), Some("running"));
+        assert!(ag_live.working);
+
+        // 7g assertion: turn_count matches total_turns (90, NOT capped at 60!)
+        let claude_list = store.list_recent(&SessionListRequest {
+            agent: Some("claude".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let long_hit = claude_list
+            .iter()
+            .find(|h| h.session_id == "claude-long-90")
+            .expect("claude-long-90 indexed");
+        let long_show = store
+            .show(&SessionShowRequest {
+                id: long_hit.id.clone(),
+                after_turn: None,
+                limit: 5,
+                max_chars: None,
+            })?
+            .expect("claude-long-90 show");
+        assert_eq!(
+            long_hit.turn_count, long_show.total_turns,
+            "Item 7g: indexed turn_count ({}) must equal show total_turns ({})",
+            long_hit.turn_count, long_show.total_turns
+        );
+        assert_eq!(long_hit.turn_count, 90);
+
+        // 7e assertion: list pagination (limit=2, offset=0 -> page 1, offset=2 -> page 2, total=4)
+        let page1 = store.list_recent_page(&SessionListRequest {
+            limit: 2,
+            offset: 0,
+            ..Default::default()
+        })?;
+        assert_eq!(page1.total, 4);
+        assert_eq!(page1.sessions.len(), 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_offset, Some(2));
+        let page2 = store.list_recent_page(&SessionListRequest {
+            limit: 2,
+            offset: 2,
+            ..Default::default()
+        })?;
+        assert_eq!(page2.total, 4);
+        assert_eq!(page2.sessions.len(), 2);
+        assert!(!page2.has_more);
+        assert_eq!(page2.next_offset, None);
+        assert_ne!(page1.sessions[0].id, page2.sessions[0].id);
+
+        // 7f assertion: sessions search with --since and --working
+        let since_hits = store.search_rich(
+            &SessionSearchRequest {
+                query: "audio pipeline".to_owned(),
+                since: Some(now_ts - 3600),
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            since_hits.hits.iter().all(|h| h.timestamp >= now_ts - 3600),
+            "Item 7f: sessions search --since must exclude older sessions"
+        );
+        assert!(
+            !since_hits.hits.iter().any(|h| h.session_id == "ag-stale-1"),
+            "Item 7f: 5-day-old session must be excluded by --since"
+        );
+        let working_hits = store.search_rich(
+            &SessionSearchRequest {
+                query: "audio pipeline".to_owned(),
+                working_only: true,
+                limit: 10,
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert!(
+            !working_hits.hits.is_empty() && working_hits.hits.iter().all(|h| h.working),
+            "Item 7f: sessions search --working must return only active sessions: {:?}",
+            working_hits
+                .hits
+                .iter()
+                .map(|h| (&h.id, h.working))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item8_sessions_show_caches_pages_and_invalidates_on_append() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let claude_dir = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-tmp-bigsess");
+        fs::create_dir_all(&claude_dir)?;
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        let log_path = claude_dir.join("claude-2400.jsonl");
+        let mut lines = Vec::with_capacity(2400);
+        for i in 0..1200 {
+            lines.push(
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": "/tmp/bigsess",
+                    "timestamp": now_iso,
+                    "message": { "role": "user", "content": format!("User prompt {i} for cache pagination test") }
+                })
+                .to_string(),
+            );
+            lines.push(
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("Assistant answer {i} with details") }] }
+                })
+                .to_string(),
+            );
+        }
+        fs::write(&log_path, format!("{}\n", lines.join("\n")))?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let (hits_before, misses_before) = turns::show_cache_stats_for_test();
+        let p1 = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-2400".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("page 1");
+        assert_eq!(p1.total_turns, 2400);
+        assert_eq!(p1.returned_turns, 20);
+        assert!(p1.has_more);
+        assert_eq!(p1.next_after_turn, Some(20));
+
+        // Subsequent pages MUST hit the in-memory cache without re-reading the 2400-turn file!
+        let t0 = Instant::now();
+        let p2 = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-2400".to_owned(),
+                after_turn: Some(20),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("page 2");
+        let p50 = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-2400".to_owned(),
+                after_turn: Some(1000),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("page 50");
+        let p_last = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-2400".to_owned(),
+                after_turn: Some(2380),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("last page");
+        let cached_elapsed = t0.elapsed();
+        let (hits_after, misses_after) = turns::show_cache_stats_for_test();
+
+        assert_eq!(p2.turns[0].turn_index, 21);
+        assert_eq!(p50.turns[0].turn_index, 1001);
+        assert_eq!(p_last.turns[0].turn_index, 2381);
+        assert!(!p_last.has_more);
+        assert!(
+            misses_after > misses_before,
+            "page 1 must populate show turn cache"
+        );
+        assert!(
+            hits_after >= hits_before + 3,
+            "Item 8: pages 2, 50, and last MUST hit show turn cache (hits before={hits_before}, after={hits_after})"
+        );
+        assert!(
+            cached_elapsed < Duration::from_millis(250),
+            "Item 8: 3 cached pages on 2400-turn session must finish fast, took {cached_elapsed:?}"
+        );
+
+        // Appending new turns must immediately invalidate the cache entry via file stamp!
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&log_path)?;
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "cwd": "/tmp/bigsess",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Brand new appended turn 2401" }
+            })
+        )?;
+        f.sync_all()?;
+        drop(f);
+
+        let p_new = store
+            .show(&SessionShowRequest {
+                id: "claude::claude-2400".to_owned(),
+                after_turn: Some(2400),
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("appended page");
+        assert_eq!(p_new.total_turns, 2401);
+        assert_eq!(p_new.turns.len(), 1);
+        assert_eq!(p_new.turns[0].turn_index, 2401);
+        assert_eq!(p_new.turns[0].text, "Brand new appended turn 2401");
         Ok(())
     }
 }

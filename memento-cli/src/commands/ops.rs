@@ -480,6 +480,15 @@ pub enum SessionsSubcommand {
         /// Inclusive UTC end date (YYYY-MM-DD)
         #[arg(long)]
         before: Option<String>,
+        /// Only include sessions updated at or after this Unix timestamp (seconds UTC)
+        #[arg(long)]
+        since: Option<i64>,
+        /// Only include sessions that are currently working/active
+        #[arg(long, default_value_t = false)]
+        working: bool,
+        /// Only include child sessions of this parent session ID
+        #[arg(long)]
+        parent: Option<String>,
         /// Max sessions to return
         #[arg(short, long, default_value_t = 8)]
         limit: usize,
@@ -510,9 +519,12 @@ pub enum SessionsSubcommand {
         /// Exclude archived sessions
         #[arg(long, default_value_t = false)]
         hide_archived: bool,
-        /// Max sessions to return
+        /// Max sessions to return per page (up to 500)
         #[arg(short, long, default_value_t = 50)]
         limit: usize,
+        /// Zero-based pagination offset into matching sessions
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         /// Emit raw daemon JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -1345,6 +1357,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             file,
             after,
             before,
+            since,
+            working,
+            parent,
             limit,
             json: as_json,
         } => {
@@ -1355,6 +1370,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 "file": file,
                 "after": after,
                 "before": before,
+                "since": since,
+                "working_only": working,
+                "parent": parent,
                 "limit": limit,
             });
             let raw = client::post("/sessions/search", &payload.to_string()).await?;
@@ -1421,6 +1439,7 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             parent,
             hide_archived,
             limit,
+            offset,
             json: as_json,
         } => {
             let payload = json!({
@@ -1432,6 +1451,7 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 "parent": parent,
                 "include_archived": !hide_archived,
                 "limit": limit,
+                "offset": offset,
             });
             let raw = client::post("/sessions/list", &payload.to_string()).await?;
             if as_json {

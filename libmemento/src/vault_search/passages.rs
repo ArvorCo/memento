@@ -3470,6 +3470,9 @@ mod tests {
 
         // 3) Verify `refresh()` during an in-flight v5->v6 (`reindexing == true`) does NOT
         //    block or discard other repos, and its fresh file edit survives the final swap!
+        //    Drop prior TextIndex handles first so Windows releases mmap handles before swapping.
+        drop(reopened);
+        drop(upgraded);
         let mut v5_meta: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path)?)?;
         v5_meta["version"] = serde_json::json!(5);
         fs::write(&meta_path, serde_json::to_vec(&v5_meta)?)?;

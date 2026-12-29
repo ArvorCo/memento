@@ -51,25 +51,42 @@ pub struct ToolCache {
 }
 
 impl ToolCache {
+    pub fn empty(dir: &Path) -> Self {
+        Self {
+            path: dir.join(CACHE_FILENAME),
+            state: Mutex::new(CacheDiskState::default()),
+        }
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(CACHE_FILENAME);
         let disk = if path.is_file() {
-            let raw = fs::read(&path)?;
-            let mut stored: CacheDiskState = match serde_json::from_slice(&raw) {
-                Ok(parsed) => parsed,
-                Err(parse_err) => {
-                    let backup = super::backup_corrupt_json_file(&path)?;
-                    anyhow::bail!(
-                        "Refusing to overwrite unreadable {} (backed up to {}): {parse_err}",
-                        path.display(),
-                        backup.display()
-                    );
+            match fs::read(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|raw| {
+                    serde_json::from_slice::<CacheDiskState>(&raw).map_err(anyhow::Error::from)
+                }) {
+                Ok(mut stored) => {
+                    for entry in stored.entries.values_mut() {
+                        entry.summary = redact_secrets(&entry.summary).0;
+                    }
+                    stored
                 }
-            };
-            for entry in stored.entries.values_mut() {
-                entry.summary = redact_secrets(&entry.summary).0;
+                Err(parse_err) => {
+                    match super::quarantine_corrupt_json_file(&path) {
+                        Ok(backup) => eprintln!(
+                            "memento: quarantined unreadable {} to {} (starting empty): {parse_err}",
+                            path.display(),
+                            backup.display()
+                        ),
+                        Err(qerr) => eprintln!(
+                            "memento: unreadable {} could not be quarantined ({qerr}); starting empty: {parse_err}",
+                            path.display()
+                        ),
+                    }
+                    CacheDiskState::default()
+                }
             }
-            stored
         } else {
             CacheDiskState::default()
         };
@@ -221,15 +238,11 @@ mod tests {
         let corrupt_payload = b"{broken tool cache json";
         fs::write(&cache_path, corrupt_payload)?;
 
-        let res = ToolCache::open(dir.path());
+        let cache = ToolCache::open(dir.path())?;
+        assert_eq!(cache.stats().entries, 0);
         assert!(
-            res.is_err(),
-            "Item 2: corrupt tool_cache.json must return Err instead of silently resetting to empty"
-        );
-        assert_eq!(
-            fs::read(&cache_path)?,
-            corrupt_payload,
-            "Item 2: original corrupt tool_cache.json must stay intact"
+            !cache_path.exists(),
+            "Item 2/3: unreadable tool_cache.json must be moved to .corrupt-<date>"
         );
         let backups: Vec<_> = fs::read_dir(dir.path())?
             .flatten()
@@ -245,6 +258,48 @@ mod tests {
             "Item 2: expected .corrupt-<date> backup for unreadable tool_cache.json"
         );
         assert_eq!(fs::read(backups[0].path())?, corrupt_payload);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0435_item3_corrupt_tool_cache_quarantined_once_and_boots_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache_path = dir.path().join("tool_cache.json");
+        let corrupt_payload = b"{broken tool cache json";
+        fs::write(&cache_path, corrupt_payload)?;
+
+        // 1st open: moves corrupt cache aside and boots empty cleanly (never blocks ops/code/sessions!)
+        let cache1 = ToolCache::open(dir.path())?;
+        assert!(
+            !cache_path.exists(),
+            "Item 3: unreadable tool_cache.json must be moved out of the way after backup"
+        );
+        assert_eq!(cache1.stats().entries, 0);
+        let backups1: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tool_cache.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups1.len(), 1);
+        assert_eq!(fs::read(backups1[0].path())?, corrupt_payload);
+        drop(cache1);
+
+        // 2nd open (restart): zero duplicate .corrupt copies
+        let cache2 = ToolCache::open(dir.path())?;
+        let backups2: Vec<_> = fs::read_dir(dir.path())?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("tool_cache.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups2.len(), 1);
+        cache2.put("t", "a", "r", "fp", "ok", 100, 3600)?;
+        assert_eq!(cache2.stats().entries, 1);
         Ok(())
     }
 }

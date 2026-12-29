@@ -466,7 +466,13 @@ install_skills() {
   if [[ ! -f "$memento_skill_source/SKILL.md" && -f "$memento_prefix/share/memento/skills/$MEMENTO_SKILL_NAME/SKILL.md" ]]; then
     memento_skill_source="$memento_prefix/share/memento/skills/$MEMENTO_SKILL_NAME"
   fi
-  [[ -f "$memento_skill_source/SKILL.md" ]] || die "canonical skill not found at $memento_skill_source"
+  if [[ ! -f "$memento_skill_source/SKILL.md" ]]; then
+    if [[ "$memento_dry_run" -eq 1 ]]; then
+      log "would install skill for agent discovery once release payload is unpacked"
+      return
+    fi
+    die "canonical skill not found at $memento_skill_source"
+  fi
   for target in $memento_resolved_targets; do
     destination="$(skill_destination_for "$target")"
     if [[ "$destination" == "$memento_skill_source" ]]; then
@@ -649,13 +655,18 @@ start_linux_service() {
   run_command systemctl --user enable --now "$unit"
 }
 
+is_isolated_install_home() {
+  [[ -n "${MEMENTO_INSTALL_HOME:-}" && "$memento_user_home" != "${HOME:-}" ]]
+}
+
 start_persistent_service() {
   local binary data_dir brew_prefix=""
   binary="$(command -v mementod || printf '%s/bin/mementod' "$memento_prefix")"
   data_dir="${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}"
   case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
-  # Preserve an existing Homebrew supervisor instead of registering a second job.
-  if [[ "$data_dir" == "$memento_user_home/.memento" ]] && command_exists brew; then
+  # Preserve an existing Homebrew supervisor instead of registering a second job
+  # (never touch the host Homebrew service when MEMENTO_INSTALL_HOME points elsewhere).
+  if ! is_isolated_install_home && [[ "$data_dir" == "${HOME:-}/.memento" ]] && command_exists brew; then
     if [[ "$memento_program_source" == "brew" ]]; then
       run_command brew services start memento
       return
@@ -675,10 +686,14 @@ start_persistent_service() {
 
 restart_persistent_service() {
   local data_dir brew_prefix="" binary
+  # Never restart the real logged-in user's daemon when installing into an isolated home.
+  if is_isolated_install_home; then
+    return 1
+  fi
   binary="$(command -v mementod || printf '%s/bin/mementod' "$memento_prefix")"
   data_dir="${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}"
   case "$data_dir" in /*) ;; *) data_dir="$PWD/$data_dir" ;; esac
-  if [[ "$data_dir" == "$memento_user_home/.memento" ]] && command_exists brew; then
+  if [[ "$data_dir" == "${HOME:-}/.memento" ]] && command_exists brew; then
     brew_prefix="$(brew --prefix arvorco/tap/memento 2>/dev/null || true)"
     if [[ "$memento_program_source" == "brew" ]] || [[ -n "$brew_prefix" && "$binary" -ef "$brew_prefix/bin/mementod" ]]; then
       run_command brew services restart memento && return 0
@@ -692,7 +707,7 @@ restart_persistent_service() {
       if launchctl print "$domain/$label" >/dev/null 2>&1; then
         run_command launchctl kickstart -k "$domain/$label" && return 0
       fi
-      if [[ "$data_dir" == "$memento_user_home/.memento" ]] && launchctl print "$domain/co.arvor.memento.production" >/dev/null 2>&1; then
+      if [[ "$data_dir" == "${HOME:-}/.memento" ]] && launchctl print "$domain/co.arvor.memento.production" >/dev/null 2>&1; then
         run_command launchctl kickstart -k "$domain/co.arvor.memento.production" && return 0
       fi
       return 1
@@ -744,12 +759,14 @@ initialize_runtime() {
         warn "restart the existing Memento daemon to load the new vault schedule"
       fi
     elif start_persistent_service; then
-      local attempt=0
-      until run_memento memento status --no-start --json >/dev/null 2>&1; do
-        ((attempt += 1))
-        [[ "$attempt" -lt 30 ]] || die "service registered, but daemon did not become reachable"
-        sleep 1
-      done
+      if [[ "$memento_dry_run" -eq 0 ]]; then
+        local attempt=0
+        until run_memento memento status --no-start --json >/dev/null 2>&1; do
+          ((attempt += 1))
+          [[ "$attempt" -lt 30 ]] || die "service registered, but daemon did not become reachable"
+          sleep 1
+        done
+      fi
     else
       die "could not start a persistent user service; use --no-service for an unmanaged daemon"
     fi

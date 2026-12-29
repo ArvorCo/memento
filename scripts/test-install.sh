@@ -149,4 +149,70 @@ test -x "$memento_item12_prefix/bin/mementod"
 test -x "$memento_item12_prefix/bin/memento-mcp"
 test -x "$memento_item12_prefix/bin/memento-agent-install"
 
+# Item 9a (0.4.35): `--dry-run` executed outside the Memento repo tree (standalone copy with no
+# sibling SKILL.md yet) MUST exit 0 and print its dry-run plan cleanly.
+memento_item9_dir="$memento_test_temp/item9-outside"
+memento_item9_home="$memento_test_temp/item9-home"
+memento_item9_prefix="$memento_test_temp/item9-prefix"
+mkdir -p "$memento_item9_dir" "$memento_item9_home" "$memento_item9_prefix"
+cp "$memento_test_root/scripts/install.sh" "$memento_item9_dir/memento-agent-install"
+chmod 755 "$memento_item9_dir/memento-agent-install"
+(
+  cd "$memento_item9_dir"
+  env -u MEMENTO_SKILL_SOURCE \
+    PATH="$memento_item12_bin:$PATH" \
+    MEMENTO_INSTALL_HOME="$memento_item9_home" \
+    MEMENTO_INSTALL_PREFIX="$memento_item9_prefix" \
+    "$memento_item9_dir/memento-agent-install" \
+    --program release \
+    --version 0.9.9 \
+    --agent generic \
+    --integration cli \
+    --dry-run
+)
+
+# Item 9b (0.4.35): when MEMENTO_INSTALL_HOME points to an isolated home different from $HOME,
+# `restart_persistent_service` MUST NEVER call `launchctl kickstart` or `brew services restart`
+# on the real user's production daemon!
+memento_item9b_home="$memento_test_temp/item9b-home"
+memento_item9b_prefix="$memento_test_temp/item9b-prefix"
+memento_item9b_stub="$memento_test_temp/item9b-stub"
+memento_item9b_log="$memento_test_temp/item9b-service-calls.log"
+mkdir -p "$memento_item9b_home" "$memento_item9b_prefix/bin" "$memento_item9b_stub"
+cp "$memento_test_root/scripts/install.sh" "$memento_item9b_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item9b_prefix/bin/memento-agent-install"
+cat >"$memento_item9b_stub/launchctl" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "print" ]]; then
+  exit 0
+fi
+printf 'launchctl %s\n' "\$*" >>"$memento_item9b_log"
+exit 0
+EOF
+cat >"$memento_item9b_stub/brew" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--prefix" ]]; then
+  printf '%s\n' "$memento_item9b_prefix"
+  exit 0
+fi
+printf 'brew %s\n' "\$*" >>"$memento_item9b_log"
+exit 0
+EOF
+chmod 755 "$memento_item9b_stub/launchctl" "$memento_item9b_stub/brew"
+
+PATH="$memento_item9b_stub:$memento_item12_bin:$PATH" \
+  MEMENTO_INSTALL_HOME="$memento_item9b_home" \
+  MEMENTO_INSTALL_PREFIX="$memento_item9b_prefix" \
+  "$memento_item9b_prefix/bin/memento-agent-install" \
+  --program release \
+  --version 0.9.9 \
+  --agent generic \
+  --integration cli
+
+if [[ -s "$memento_item9b_log" ]]; then
+  printf 'FAIL: isolated MEMENTO_INSTALL_HOME touched real host service manager:\n' >&2
+  cat "$memento_item9b_log" >&2
+  exit 1
+fi
+
 printf 'Agent installer tests passed.\n'

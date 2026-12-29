@@ -85,26 +85,160 @@ pub fn start_daemon() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingDaemonState {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+async fn wait_for_existing_daemon_or_exit<F, Fut>(
+    timeout: std::time::Duration,
+    mut probe_health: F,
+    mut is_alive: impl FnMut() -> bool,
+) -> ExistingDaemonState
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let started = std::time::Instant::now();
+    while started.elapsed() < timeout {
+        if probe_health().await {
+            return ExistingDaemonState::Ready;
+        }
+        if !is_alive() {
+            return ExistingDaemonState::Exited;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if probe_health().await {
+        ExistingDaemonState::Ready
+    } else if !is_alive() {
+        ExistingDaemonState::Exited
+    } else {
+        ExistingDaemonState::TimedOut
+    }
+}
+
+/// Wait briefly for a just-exited daemon to finish releasing `mementod.lock` so the freshly
+/// spawned daemon does not immediately fail with lock contention.
+async fn wait_for_daemon_lock_release(max_wait: std::time::Duration) {
+    let lock_path = data_dir().join("mementod.lock");
+    let started = std::time::Instant::now();
+    while started.elapsed() < max_wait {
+        if !daemon_lock_is_held(&lock_path) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn daemon_lock_is_held(lock_path: &std::path::Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(lock_path) else {
+            return false;
+        };
+        unsafe extern "C" {
+            fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const LOCK_EX: std::ffi::c_int = 2;
+        const LOCK_NB: std::ffi::c_int = 4;
+        const LOCK_UN: std::ffi::c_int = 8;
+        let acquired = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0;
+        if acquired {
+            unsafe {
+                flock(file.as_raw_fd(), LOCK_UN);
+            }
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(lock_path)
+            .is_err()
+    }
+}
+
 pub async fn ensure_daemon_running(timeout: std::time::Duration) -> Result<()> {
     #[cfg(unix)]
     {
         let sock = memento_ipc::unix_socket_path(&data_dir());
         memento_ipc::validate_unix_socket_path(&sock).map_err(anyhow::Error::msg)?;
     }
-    if wait_for_daemon_ready(std::time::Duration::from_millis(800))
-        .await
-        .is_ok()
-    {
+    if get("/health").await.is_ok() {
         return Ok(());
     }
 
+    // If a daemon PID exists, it may either be starting up OR shutting down right after SIGTERM.
+    // Wait until it either becomes healthy OR exits; never hang for 90s waiting on a dying PID!
     if daemon_process_is_alive() {
-        return wait_for_daemon_ready(timeout).await;
+        let wait_cap = timeout.min(std::time::Duration::from_secs(15));
+        match wait_for_existing_daemon_or_exit(
+            wait_cap,
+            || async { get("/health").await.is_ok() },
+            daemon_process_is_alive,
+        )
+        .await
+        {
+            ExistingDaemonState::Ready => return Ok(()),
+            ExistingDaemonState::Exited => {
+                // Old daemon finished exiting — wait briefly for its lock release, then spawn a fresh one.
+                wait_for_daemon_lock_release(std::time::Duration::from_secs(3)).await;
+            }
+            ExistingDaemonState::TimedOut => {
+                // Still alive after 15s (e.g. cold large-store startup); continue waiting while alive.
+                match wait_for_existing_daemon_or_exit(
+                    timeout.saturating_sub(wait_cap),
+                    || async { get("/health").await.is_ok() },
+                    daemon_process_is_alive,
+                )
+                .await
+                {
+                    ExistingDaemonState::Ready => return Ok(()),
+                    ExistingDaemonState::Exited => {
+                        wait_for_daemon_lock_release(std::time::Duration::from_secs(3)).await;
+                    }
+                    ExistingDaemonState::TimedOut => {
+                        anyhow::bail!("existing mementod process did not become ready in time");
+                    }
+                }
+            }
+        }
+    } else {
+        // Even if mementod.pid was already removed or never written, wait briefly if an exiting
+        // daemon is in its final lock-release window.
+        wait_for_daemon_lock_release(std::time::Duration::from_secs(3)).await;
+        if get("/health").await.is_ok() {
+            return Ok(());
+        }
     }
 
     eprintln!("Starting mementod...");
     start_daemon()?;
-    wait_for_daemon_ready_after_start(timeout).await
+    match wait_for_daemon_ready_after_start(timeout).await {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Handle narrow race where a shutting-down daemon released its lock right after our
+            // first spawn attempted to acquire it: retry once cleanly if no daemon is running.
+            if !daemon_process_is_alive() && get("/health").await.is_err() {
+                wait_for_daemon_lock_release(std::time::Duration::from_secs(3)).await;
+                start_daemon()?;
+                return wait_for_daemon_ready_after_start(timeout).await;
+            }
+            Err(first_err)
+        }
+    }
 }
 
 async fn wait_for_daemon_ready_after_start(timeout: std::time::Duration) -> Result<()> {
@@ -198,6 +332,7 @@ fn process_is_alive(pid: i32) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub async fn wait_for_daemon_ready(timeout: std::time::Duration) -> Result<()> {
     let started = std::time::Instant::now();
     let mut last_error = None;
@@ -331,6 +466,34 @@ mod tests {
         assert!(
             cmd.contains("MEMENTO_LOG_FILE='/tmp/memento-data/mementod.log'"),
             "CLI daemon launcher must set MEMENTO_LOG_FILE so mementod rotates mementod.log: {cmd}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tdd_0435_item5_client_detects_dying_daemon_promptly_instead_of_waiting_90s() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let polls = AtomicUsize::new(0);
+        let started = Instant::now();
+        let state = super::wait_for_existing_daemon_or_exit(
+            Duration::from_secs(30),
+            || async { false },
+            || {
+                // Simulate a shutting-down daemon that stays alive for ~200ms then exits
+                polls.fetch_add(1, Ordering::SeqCst) < 2
+            },
+        )
+        .await;
+        assert_eq!(
+            state,
+            super::ExistingDaemonState::Exited,
+            "Item 5: client must detect dying daemon exit instead of waiting out full 90s timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Item 5: exit detection took too long: {:?}",
+            started.elapsed()
         );
     }
 }

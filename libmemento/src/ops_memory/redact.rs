@@ -12,7 +12,7 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 15;
+pub const REDACTION_RULE_VERSION: u32 = 16;
 
 /// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
 /// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
@@ -1032,7 +1032,7 @@ fn named_secret() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(
-            r#"(?im)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|anon|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|app|webhook|client(?:e)?|bot|servi[cç]o|sistema|servidor|sess[aã]o|jwt|oauth|assinatura|hmac|cookie|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|gate|door|lock|padlock|safe|desbloqueio)))?)(?P<sep>["'`*]{0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>"(?:[^"\\\n]|\\.){4,}"|"(?:[^"\\\n]|\\.){1,}$|'(?:[^'\n]|'\\''|'"'"'){4,}'|'(?:[^'\n]|'\\''|'"'"'){1,}$|`[^`\n]{4,}`|`[^`\n]{1,}$|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
+            r#"(?im)(?P<key>[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_.-]{1,63}(?:[ \t]+(?:key|api|anon|ssh|gpg|pgp|code|phrase|2fa|mfa|otp|totp|secreta|privada|acesso|acceso|mestra|maestra|master|seguran[cç]a|verifica[cç][aã]o|recupera[cç][aã]o|(?:de[ \t]+la|del|de|do|da)[ \t]+(?:acesso|acceso|api|app|webhook|client(?:e)?|bot|servi[cç]o|sistema|servidor|sess[aã]o|jwt|oauth|assinatura|hmac|cookie|wifi|cofre|banco|segredo|ssh|gpg|pgp|recupera[cç][aã]o|alarme|alarm|porta|port[aã]o|portaria|fechadura|cadeado|interfone|entrada|garagem|gate|door|lock|padlock|safe|desbloqueio)))?)(?P<sep>(?:\\["']|["'`*]){0,3}[ \t]{0,20}(?:=>|->|→|:=|=|:)[*]{0,2}[ \t]{0,20})(?P<value>\\"(?:[^"\\\n]|\\[^"]){1,}\\"|\\"(?:[^"\\\n]|\\[^"]){1,}$|\\'(?:[^'\\\n]|\\[^']){1,}\\'|\\'(?:[^'\\\n]|\\[^']){1,}$|"(?:[^"\\\n]|\\.){4,}"|"(?:[^"\\\n]|\\.){1,}$|'(?:[^'\n]|'\\''|'"'"'){4,}'|'(?:[^'\n]|'\\''|'"'"'){1,}$|`[^`\n]{4,}`|`[^`\n]{1,}$|ssh-(?:ed25519|rsa|dss)[ \t]+[A-Za-z0-9+/=]{16,}|[^\s'",;}{)(\]\[`]{4,})"#,
         )
         .expect("valid named secret regex")
     })
@@ -1988,6 +1988,9 @@ fn looks_like_code_call_or_path(
     if value.contains("::") {
         return true;
     }
+    if trailing_after_match.starts_with("[REDACTED") {
+        return false;
+    }
     let followed_by_call = trailing_after_match.starts_with(['(', '[']);
     followed_by_call && !(is_password && has_letters_and_digits(value))
 }
@@ -2169,12 +2172,32 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                     }
                     break;
                 };
-                let whole = found.get(0).map_or(pos..pos, |all| all.range());
+                let mut whole = found.get(0).map_or(pos..pos, |all| all.range());
                 let key_m = found.name("key").expect("key capture");
                 let sep_m = found.name("sep").expect("sep capture");
                 let key = key_m.as_str();
                 let sep = sep_m.as_str();
-                let raw_val = &found["value"];
+                let raw_val_full = &found["value"];
+                let escaped_dq = raw_val_full.starts_with(r#"\""#);
+                let escaped_sq = raw_val_full.starts_with(r#"\'"#);
+                let raw_val =
+                    if !(raw_val_full.starts_with(['"', '\'', '`']) || escaped_dq || escaped_sq) {
+                        // Stop unquoted values before JSON-escaped `\n` / `\r` / `\t` delimiters so
+                        // `api_key=secret\n-----BEGIN ...` preserves `\n` and never confuses the
+                        // following `[REDACTED_SECRET]` for an array index.
+                        let cut = [r"\r\n", r"\n", r"\r", r"\t"]
+                            .iter()
+                            .filter_map(|esc| raw_val_full.find(esc))
+                            .min();
+                        if let Some(idx) = cut {
+                            whole.end = sep_m.end() + idx;
+                            &raw_val_full[..idx]
+                        } else {
+                            raw_val_full
+                        }
+                    } else {
+                        raw_val_full
+                    };
                 let classify = if !kw_re.is_match(key.as_bytes()) {
                     None
                 } else {
@@ -2188,10 +2211,25 @@ fn redact_named_secrets(input: &str) -> Option<String> {
 
                 let mut masked_here = false;
                 if let Some((password, bare_pin)) = classify {
-                    let was_quoted_or_unclosed = raw_val.starts_with(['"', '\'', '`']);
-                    let was_string_quoted =
-                        raw_val.starts_with(['"', '\'']) && raw_val.ends_with(['"', '\'']);
-                    let value = raw_val.trim_matches(['"', '\'', '`', '*']);
+                    let was_quoted_or_unclosed =
+                        raw_val.starts_with(['"', '\'', '`']) || escaped_dq || escaped_sq;
+                    let escaped_dq_closed =
+                        escaped_dq && raw_val.len() >= 4 && raw_val.ends_with(r#"\""#);
+                    let escaped_sq_closed =
+                        escaped_sq && raw_val.len() >= 4 && raw_val.ends_with(r#"\'"#);
+                    let was_string_quoted = (raw_val.starts_with(['"', '\''])
+                        && raw_val.ends_with(['"', '\'']))
+                        || escaped_dq_closed
+                        || escaped_sq_closed;
+                    let value = if escaped_dq {
+                        let inner = raw_val.strip_prefix(r#"\""#).unwrap_or(raw_val);
+                        inner.strip_suffix(r#"\""#).unwrap_or(inner)
+                    } else if escaped_sq {
+                        let inner = raw_val.strip_prefix(r#"\'"#).unwrap_or(raw_val);
+                        inner.strip_suffix(r#"\'"#).unwrap_or(inner)
+                    } else {
+                        raw_val.trim_matches(['"', '\'', '`', '*'])
+                    };
                     let is_arrow = sep.contains("->") || sep.contains('→');
                     let sep_is_colon = sep.contains(':') && !sep.contains('=');
                     let sep_is_type_like = sep_is_colon || is_arrow;
@@ -2241,9 +2279,13 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                                     && raw_val.len() >= 2)
                                 || (raw_val.starts_with('`')
                                     && raw_val.ends_with('`')
-                                    && raw_val.len() >= 2));
+                                    && raw_val.len() >= 2)
+                                || escaped_dq_closed
+                                || escaped_sq_closed);
                         let quoted_secret_assign = was_quoted_or_unclosed
-                            && (value.len() >= 4 || (is_unclosed_quote && !value.is_empty()))
+                            && (value.len() >= 4
+                                || ((is_unclosed_quote || escaped_dq || escaped_sq)
+                                    && !value.is_empty()))
                             && !is_reference(value)
                             && !is_non_secret_word(value)
                             && !is_passphrase_ui_instruction(value)
@@ -2267,7 +2309,9 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                             && (key.contains('_')
                                 || key
                                     .chars()
-                                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+                                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                                || trailing.starts_with(r"\n[REDACTED_SECRET]")
+                                || trailing.starts_with(r"\r\n[REDACTED_SECRET]"));
                         let should_mask = if bare_pin {
                             numeric_pin || is_credential(value, false)
                         } else if bare_pass || is_arrow {
@@ -2292,7 +2336,17 @@ fn redact_named_secrets(input: &str) -> Option<String> {
                             }
                             out.push_str(key);
                             out.push_str(sep);
-                            out.push_str(REDACTED);
+                            if escaped_dq_closed {
+                                out.push_str(r#"\""#);
+                                out.push_str(REDACTED);
+                                out.push_str(r#"\""#);
+                            } else if escaped_sq_closed {
+                                out.push_str(r#"\'"#);
+                                out.push_str(REDACTED);
+                                out.push_str(r#"\'"#);
+                            } else {
+                                out.push_str(REDACTED);
+                            }
                             pos = whole.end;
                             redacted = true;
                             masked_here = true;
@@ -9404,5 +9458,124 @@ create a report and alter layout without secrets.\n";
             !clean4.contains("MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"),
             "Item 7: escaped-newline PEM body leaked: {clean4:?}"
         );
+    }
+
+    #[test]
+    fn tdd_0435_item1_escaped_quotes_and_item2_kv_before_escaped_newline_pem() {
+        const {
+            assert!(
+                REDACTION_RULE_VERSION >= 16,
+                "Items 1-2: REDACTION_RULE_VERSION must be bumped to >= 16"
+            );
+        }
+
+        // Item 1: escaped double/single quotes in JSON strings, shell tool_calls, logs
+        for (raw, secret) in [
+            (r#"DB_PASSWORD=\"FakeDbPass99\""#, "FakeDbPass99"),
+            (r#"export GITHUB_TOKEN=\"FakeGhTok88\""#, "FakeGhTok88"),
+            (r#"password: \"FakePassWord77\""#, "FakePassWord77"),
+            (r#"api_key=\"FakeApiKey66\""#, "FakeApiKey66"),
+            (r#"\"api_key\": \"FakeJsonApi55\""#, "FakeJsonApi55"),
+            (
+                r#"{"cmd":"export DB_PASSWORD=\"FakeCmdPass44\" && run"}"#,
+                "FakeCmdPass44",
+            ),
+            (r#"DB_PASSWORD=\'FakeSingleEsc33\'"#, "FakeSingleEsc33"),
+            (r#"DB_PASSWORD=\"primavera\""#, "primavera"),
+            (r#"api_key=\"abacaxi\""#, "abacaxi"),
+            (r#"password: \"correct horse 42\""#, "horse 42"),
+        ] {
+            let (clean, did) = redact_secrets(raw);
+            assert!(did, "Item 1: expected redaction for {raw}");
+            assert!(
+                !clean.contains(secret),
+                "Item 1: secret {secret:?} leaked in {clean:?} (input: {raw:?})"
+            );
+            assert_eq!(
+                redact_secrets(&clean).0,
+                clean,
+                "Item 1: redaction must be idempotent for {clean:?}"
+            );
+        }
+
+        // False-positive controls with escaped quotes must stay untouched
+        for safe in [
+            r#"password: \"required\""#,
+            r#"DB_PASSWORD=\"$DB_PASSWORD\""#,
+            r#"api_key=\"process.env.API_KEY\""#,
+            r#"password_policy: \"strong-2026\""#,
+            r#"max_tokens: \"4096\""#,
+        ] {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "Item 1 false positive on safe escaped-quote control: {safe:?} -> {clean:?}"
+            );
+        }
+
+        // Item 2: key=value followed by literal `\n-----BEGIN ... PRIVATE KEY-----` on the same
+        // physical line (e.g. JSON-encoded string) must redact BOTH the PEM AND the preceding value!
+    }
+
+    #[test]
+    fn tdd_0435_item2_kv_before_escaped_newline_pem() {
+        for (raw, kv_secret, pem_secret) in [
+            (
+                r#"DB_PASSWORD=FakeVal123\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7fakeBody123456\n-----END RSA PRIVATE KEY-----"#,
+                "FakeVal123",
+                "MIIEpAIBAAKCAQEA7fakeBody123456",
+            ),
+            (
+                r#"{"text":"DB_PASSWORD=FakeJson99\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7fakeBody999999\n-----END RSA PRIVATE KEY-----"}"#,
+                "FakeJson99",
+                "MIIEpAIBAAKCAQEA7fakeBody999999",
+            ),
+            (
+                r#"api_key=FakeApiSecret\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw"#,
+                "FakeApiSecret",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            ),
+            (
+                r#"token=FakeTokValue\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIPemSecret1234567890abcdef\n-----END EC PRIVATE KEY-----"#,
+                "FakeTokValue",
+                "MHcCAQEEIPemSecret1234567890abcdef",
+            ),
+            (
+                r#"DB_PASSWORD=\"FakeEscPem77\"\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"#,
+                "FakeEscPem77",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            ),
+            (
+                r#"SECRET_KEY=abacaxi\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"#,
+                "abacaxi",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            ),
+            (
+                r#"password=girasol\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"#,
+                "girasol",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            ),
+            (
+                r#"DB_PASSWORD=v123\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----"#,
+                "v123",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            ),
+        ] {
+            let (clean, did) = redact_secrets(raw);
+            assert!(did, "Item 2: expected redaction for {raw}");
+            assert!(
+                !clean.contains(pem_secret),
+                "Item 2: PEM body leaked in {clean:?}"
+            );
+            assert!(
+                !clean.contains(kv_secret),
+                "Item 2: preceding key=value secret {kv_secret:?} leaked in {clean:?} (input: {raw:?})"
+            );
+            assert_eq!(
+                redact_secrets(&clean).0,
+                clean,
+                "Item 2: redaction must be idempotent for {clean:?}"
+            );
+        }
     }
 }

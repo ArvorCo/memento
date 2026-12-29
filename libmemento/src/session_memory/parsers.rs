@@ -270,12 +270,173 @@ pub fn file_stamp(meta: &fs::Metadata) -> String {
     format!("{mtime_ns}:{}", meta.len())
 }
 
+/// Extract `(main_repo_root, worktree_root)` from a path matching common worktree directory layouts
+/// (`.claude/worktrees/<name>`, `.codex/worktrees/<name>`, `.worktrees/<name>`, `.git-worktrees/<name>`).
+fn split_worktree_pattern(raw: &str) -> Option<(String, String)> {
+    let norm = raw.trim().replace('\\', "/");
+    for marker in [
+        "/.claude/worktrees/",
+        "/.codex/worktrees/",
+        "/.worktrees/",
+        "/.git-worktrees/",
+    ] {
+        if let Some(idx) = norm.find(marker) {
+            let repo_root = &norm[..idx];
+            if repo_root.is_empty() {
+                continue;
+            }
+            let after = &norm[idx + marker.len()..];
+            let wt_name = after.split('/').next().unwrap_or("").trim();
+            if wt_name.is_empty() {
+                continue;
+            }
+            let wt_root = format!("{repo_root}{marker}{wt_name}");
+            return Some((repo_root.to_owned(), wt_root));
+        }
+    }
+    None
+}
+
+fn parse_git_head_branch(head_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(head_path).ok()?;
+    let trimmed = raw.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ref: ") {
+        let b = rest.trim().rsplit('/').next().unwrap_or("").trim();
+        return (!b.is_empty()).then(|| b.to_owned());
+    }
+    None
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Inspect `cwd` for worktree layout (by path pattern AND live `.git` file/dir) and git HEAD branch.
+/// Pure lightweight filesystem reads — zero subprocess spawns.
+fn detect_worktree_and_git_from_cwd(cwd: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    let (pattern_main, pattern_wt) = match split_worktree_pattern(trimmed) {
+        Some((m, w)) => (Some(m), Some(w)),
+        None => (None, None),
+    };
+
+    let mut fs_main: Option<String> = None;
+    let mut fs_wt: Option<String> = None;
+    let mut git_branch: Option<String> = None;
+
+    let mut cur = Some(Path::new(trimmed));
+    for _ in 0..8 {
+        let Some(dir) = cur else { break };
+        let dot_git = dir.join(".git");
+        let Ok(meta) = fs::metadata(&dot_git) else {
+            cur = dir.parent();
+            continue;
+        };
+        if meta.is_file() {
+            if let Ok(raw) = fs::read_to_string(&dot_git) {
+                if let Some(gd_raw) = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) {
+                    let gd_str = gd_raw.trim();
+                    let gd_path = if Path::new(gd_str).is_absolute() {
+                        PathBuf::from(gd_str)
+                    } else {
+                        normalize_lexical_path(&dir.join(gd_str))
+                    };
+                    git_branch = parse_git_head_branch(&gd_path.join("HEAD"));
+                    let gd_norm = gd_path.to_string_lossy().replace('\\', "/");
+                    let is_wt = gd_norm.contains("/.git/worktrees/")
+                        || gd_norm.contains("/worktrees/")
+                        || gd_path.join("commondir").is_file();
+                    if is_wt {
+                        fs_wt = Some(dir.to_string_lossy().into_owned());
+                        // Resolve main repository root via `commondir` or `/.git/worktrees/`
+                        if let Ok(common_raw) = fs::read_to_string(gd_path.join("commondir")) {
+                            let common_str = common_raw.trim();
+                            let common_path = if Path::new(common_str).is_absolute() {
+                                PathBuf::from(common_str)
+                            } else {
+                                normalize_lexical_path(&gd_path.join(common_str))
+                            };
+                            if let Some(main_root) = common_path.parent() {
+                                fs_main = Some(main_root.to_string_lossy().into_owned());
+                            }
+                        } else if let Some((before_git, _)) = gd_norm.split_once("/.git/worktrees/")
+                        {
+                            if !before_git.is_empty() {
+                                fs_main = Some(before_git.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        } else if meta.is_dir() {
+            git_branch = parse_git_head_branch(&dot_git.join("HEAD"));
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    (fs_main.or(pattern_main), fs_wt.or(pattern_wt), git_branch)
+}
+
+/// Populate missing `worktree_path`, canonical parent `repo`, and missing git `branch` from `cwd`.
+fn enrich_record_from_cwd(rec: &mut SessionRecord, known_repos: &HashMap<String, String>) {
+    let inspect_path = rec
+        .worktree_path
+        .as_deref()
+        .or(rec.cwd.as_deref())
+        .map(str::to_owned);
+    let Some(path) = inspect_path else {
+        return;
+    };
+    let (main_root, wt_path, git_branch) = detect_worktree_and_git_from_cwd(&path);
+    if rec.worktree_path.is_none() {
+        if let Some(wt) = wt_path {
+            rec.worktree_path = Some(redact_secrets(&wt).0);
+        }
+    }
+    if let Some(main) = main_root {
+        let inferred = infer_repo_from_path(&main, known_repos);
+        if inferred != "global" {
+            rec.repo = inferred;
+        }
+    }
+    if rec.branch.is_none() {
+        if let Some(b) = git_branch {
+            rec.branch = Some(redact_secrets(&b).0);
+        }
+    }
+}
+
 /// Infer a canonical short repository/project name from a working directory path
 /// or Claude Code's dash-encoded project folder name (e.g. `-Users-alice-dev-memento`).
 pub fn infer_repo_from_path(raw: &str, known_repos: &HashMap<String, String>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "global".to_owned();
+    }
+    // If the path points inside a git worktree (`<repo>/.claude/worktrees/<name>` etc.),
+    // resolve the repository name from `<repo>`, NEVER from the temporary worktree directory name.
+    if let Some((repo_root, _)) = split_worktree_pattern(trimmed) {
+        return infer_repo_from_path(&repo_root, known_repos);
     }
     // Check known workspace repo names first (longest match wins)
     let lower = trimmed.to_lowercase();
@@ -297,9 +458,15 @@ pub fn infer_repo_from_path(raw: &str, known_repos: &HashMap<String, String>) ->
         if !last.is_empty() && !last.starts_with('-') {
             return last.to_owned();
         }
-        // Claude's `-Users-foo-projects-myrepo` folder name: take last non-empty dash component
+        // Claude's `-Users-foo-projects-myrepo` folder name: strip `-claude-worktrees-<wt>` suffix first
         if last.starts_with('-') {
-            if let Some(tail) = last.rsplit('-').find(|seg| !seg.is_empty()) {
+            let stripped = last
+                .split("-claude-worktrees-")
+                .next()
+                .and_then(|s| s.split("-codex-worktrees-").next())
+                .and_then(|s| s.split("-worktrees-").next())
+                .unwrap_or(last);
+            if let Some(tail) = stripped.rsplit('-').find(|seg| !seg.is_empty()) {
                 return tail.to_owned();
             }
         }
@@ -353,6 +520,7 @@ pub fn parse_claude_jsonl(
     };
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
+    let mut actual_turn_count: usize = 0;
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
@@ -459,6 +627,7 @@ pub fn parse_claude_jsonl(
         if clean_turn.is_empty() {
             continue;
         }
+        actual_turn_count += 1;
         if msg_type == "user" && first_user.is_empty() {
             first_user = truncate_chars(&clean_turn, 140);
         }
@@ -502,6 +671,7 @@ pub fn parse_claude_jsonl(
         files_touched.into_iter().take(40).collect(),
         ts,
     );
+    rec.turn_count = actual_turn_count.max(rec.turn_count);
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;
     rec.working = working;
@@ -510,6 +680,7 @@ pub fn parse_claude_jsonl(
     rec.model = model.map(|m| redact_secrets(&m).0);
     rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
     rec.tokens = (!tokens.is_empty()).then_some(tokens);
+    enrich_record_from_cwd(&mut rec, known_repos);
     Ok(Some(rec))
 }
 
@@ -622,6 +793,8 @@ pub fn parse_codex_jsonl_with_archived(
     let mut parent_session_id: Option<String> = None;
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
+    let mut actual_turn_count: usize = 0;
+    let mut last_codex_role_text: Option<(String, String)> = None;
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
@@ -844,6 +1017,14 @@ pub fn parse_codex_jsonl_with_archived(
         if clean.is_empty() {
             continue;
         }
+        if last_codex_role_text
+            .as_ref()
+            .is_some_and(|(r, t)| r == role && t == &clean)
+        {
+            continue;
+        }
+        last_codex_role_text = Some((role.to_owned(), clean.clone()));
+        actual_turn_count += 1;
         collect_path_mentions(&clean, &mut files_touched);
         if role == "user" && first_user.is_empty() {
             first_user = truncate_chars(&clean, 140);
@@ -882,6 +1063,7 @@ pub fn parse_codex_jsonl_with_archived(
         files_touched.into_iter().take(40).collect(),
         ts,
     );
+    rec.turn_count = actual_turn_count.max(rec.turn_count);
     rec.archived = archived;
     rec.status = Some("completed".to_owned());
     rec.is_subagent = is_subagent || parent_session_id.is_some();
@@ -890,6 +1072,7 @@ pub fn parse_codex_jsonl_with_archived(
     rec.model = model.map(|m| redact_secrets(&m).0);
     rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
     rec.tokens = total_tokens.or_else(|| (!summed_tokens.is_empty()).then_some(summed_tokens));
+    enrich_record_from_cwd(&mut rec, known_repos);
     Ok(Some(rec))
 }
 
@@ -898,21 +1081,38 @@ pub fn parse_droid_jsonl(
     path: &Path,
     known_repos: &HashMap<String, String>,
 ) -> Result<Option<SessionRecord>> {
+    parse_droid_or_pi_jsonl(path, known_repos, "droid")
+}
+
+/// Parse a Pi coding agent `.jsonl` session file (`~/.pi/agent/sessions/**/*.jsonl`).
+pub fn parse_pi_jsonl(
+    path: &Path,
+    known_repos: &HashMap<String, String>,
+) -> Result<Option<SessionRecord>> {
+    parse_droid_or_pi_jsonl(path, known_repos, "pi")
+}
+
+fn parse_droid_or_pi_jsonl(
+    path: &Path,
+    known_repos: &HashMap<String, String>,
+    agent_kind: &str,
+) -> Result<Option<SessionRecord>> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
     let reader = BufReader::with_capacity(32 * 1024, file);
 
+    let default_sid = format!("{agent_kind}-session");
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("droid-session")
+        .unwrap_or(&default_sid)
         .to_owned();
     let parent_dir = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let mut repo = infer_repo_from_path(parent_dir, known_repos);
+    let mut repo = infer_repo_from_path(parent_dir.trim_matches('-'), known_repos);
     let mut cwd_val: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut model: Option<String> = None;
@@ -922,6 +1122,7 @@ pub fn parse_droid_jsonl(
     let mut tokens = SessionTokens::default();
     let mut title = String::new();
     let mut turns: Vec<String> = Vec::new();
+    let mut actual_turn_count: usize = 0;
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
@@ -999,9 +1200,16 @@ pub fn parse_droid_jsonl(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if val.get("type").and_then(Value::as_str) == Some("session_start") {
+        let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(top_type, "session_start" | "session") {
             if let Some(id) = val.get("id").and_then(Value::as_str) {
                 session_id = id.to_owned();
+            }
+            if let Some(ts_str) = val.get("timestamp").and_then(Value::as_str) {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+                    let ts = dt.timestamp();
+                    parsed_ts = Some(parsed_ts.map_or(ts, |cur| cur.max(ts)));
+                }
             }
             if let Some(t) = val.get("title").and_then(Value::as_str) {
                 if !t.is_empty() && t != "New Session" {
@@ -1029,6 +1237,7 @@ pub fn parse_droid_jsonl(
             }
             if let Some(m) = val
                 .get("model")
+                .or_else(|| val.get("modelId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1038,9 +1247,10 @@ pub fn parse_droid_jsonl(
             if let Some(e) = val
                 .get("reasoningEffort")
                 .or_else(|| val.get("effort"))
+                .or_else(|| val.get("thinkingLevel"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
             {
                 effort = Some(e.to_owned());
             }
@@ -1065,6 +1275,29 @@ pub fn parse_droid_jsonl(
             {
                 parent_session_id = Some(pid.to_owned());
                 is_subagent = true;
+            }
+            continue;
+        }
+        if top_type == "model_change" {
+            if let Some(m) = val
+                .get("modelId")
+                .or_else(|| val.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_owned());
+            }
+            continue;
+        }
+        if top_type == "thinking_level_change" {
+            if let Some(lvl) = val
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+            {
+                effort = Some(lvl.to_owned());
             }
             continue;
         }
@@ -1100,6 +1333,7 @@ pub fn parse_droid_jsonl(
         if clean.is_empty() {
             continue;
         }
+        actual_turn_count += 1;
         if role == "user" && title.is_empty() {
             title = truncate_chars(&clean, 140);
         }
@@ -1115,12 +1349,13 @@ pub fn parse_droid_jsonl(
         return Ok(None);
     }
     if title.is_empty() {
-        title = format!("Droid session {session_id}");
+        let label = if agent_kind == "pi" { "Pi" } else { "Droid" };
+        title = format!("{label} session {session_id}");
     }
     let mut rec = finalize_record(
-        format!("droid::{session_id}"),
+        format!("{agent_kind}::{session_id}"),
         session_id,
-        "droid".to_owned(),
+        agent_kind.to_owned(),
         repo,
         title,
         turns,
@@ -1130,6 +1365,7 @@ pub fn parse_droid_jsonl(
         files_touched.into_iter().take(40).collect(),
         parsed_ts.unwrap_or_else(|| meta_unix_secs(&meta)),
     );
+    rec.turn_count = actual_turn_count.max(rec.turn_count);
     rec.status = Some("completed".to_owned());
     rec.is_subagent = is_subagent || parent_session_id.is_some();
     rec.parent_session_id = parent_session_id;
@@ -1137,6 +1373,7 @@ pub fn parse_droid_jsonl(
     rec.model = model.map(|m| redact_secrets(&m).0);
     rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
     rec.tokens = (!tokens.is_empty()).then_some(tokens);
+    enrich_record_from_cwd(&mut rec, known_repos);
     Ok(Some(rec))
 }
 
@@ -1952,6 +2189,7 @@ ORDER BY t.thread_id, m.created_at;
         working: bool,
         parent_thread_id: Option<String>,
         turns: Vec<String>,
+        actual_turn_count: usize,
         files: BTreeSet<String>,
         chars: usize,
     }
@@ -2101,10 +2339,12 @@ ORDER BY t.thread_id, m.created_at;
                 working,
                 parent_thread_id,
                 turns: Vec::new(),
+                actual_turn_count: 0,
                 files: BTreeSet::new(),
                 chars: 0,
             }
         });
+        acc.actual_turn_count += 1;
         collect_path_mentions(&clean, &mut acc.files);
         if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
             let tag = if role == "user" { "U" } else { "A" };
@@ -2147,6 +2387,7 @@ ORDER BY t.thread_id, m.created_at;
         rec.archived = acc.archived;
         rec.working = acc.working;
         rec.status = acc.status;
+        rec.turn_count = acc.actual_turn_count.max(rec.turn_count);
         rec.is_subagent = is_subagent;
         rec.parent_session_id = acc.parent_thread_id;
         rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
@@ -2154,6 +2395,7 @@ ORDER BY t.thread_id, m.created_at;
         rec.model = acc.model.map(|m| redact_secrets(&m).0);
         rec.effort = acc.effort;
         rec.tokens = t3_tokens_by_thread.remove(&tid).filter(|t| !t.is_empty());
+        enrich_record_from_cwd(&mut rec, known_repos);
         out.push(rec);
     }
     let max_ts = out
@@ -2397,6 +2639,7 @@ ORDER BY s.id, m.id;
         archived: bool,
         is_open: bool,
         turns: Vec<String>,
+        actual_turn_count: usize,
         files: BTreeSet<String>,
         chars: usize,
     }
@@ -2508,10 +2751,12 @@ ORDER BY s.id, m.id;
                 archived,
                 is_open,
                 turns: Vec::new(),
+                actual_turn_count: 0,
                 files: BTreeSet::new(),
                 chars: 0,
             }
         });
+        acc.actual_turn_count += 1;
         if acc.title.is_empty() && role == "user" {
             acc.title = truncate_chars(&clean, 140);
         }
@@ -2571,12 +2816,14 @@ ORDER BY s.id, m.id;
         rec.archived = acc.archived;
         rec.working = working;
         rec.status = status;
+        rec.turn_count = acc.actual_turn_count.max(rec.turn_count);
         rec.is_subagent = is_subagent;
         rec.parent_session_id = acc.parent_session_id;
         rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
         rec.model = acc.model.map(|m| redact_secrets(&m).0);
         rec.effort = acc.effort;
         rec.tokens = (!acc.tokens.is_empty()).then_some(acc.tokens);
+        enrich_record_from_cwd(&mut rec, known_repos);
         out.push(rec);
     }
     let max_ts = out
@@ -3269,11 +3516,27 @@ pub fn parse_aginus_sqlite_incremental(
     } else {
         "''"
     };
-    let cwd_expr = match (has("cwd"), has("workspace_root")) {
-        (true, true) => "COALESCE(NULLIF(s.cwd, ''), s.workspace_root, '')",
-        (true, false) => "COALESCE(s.cwd, '')",
-        (false, true) => "COALESCE(s.workspace_root, '')",
-        (false, false) => "''",
+    let cwd_expr = {
+        let mut parts: Vec<&str> = Vec::new();
+        if has("cwd") {
+            parts.push("NULLIF(s.cwd, '')");
+        }
+        if has("project_path") {
+            parts.push("NULLIF(s.project_path, '')");
+        }
+        if has("workspace_root") {
+            parts.push("NULLIF(s.workspace_root, '')");
+        }
+        if parts.is_empty() {
+            "''".to_owned()
+        } else {
+            format!("COALESCE({}, '')", parts.join(", "))
+        }
+    };
+    let project_name_expr = if has("project_name") {
+        "COALESCE(s.project_name, '')"
+    } else {
+        "''"
     };
     let wt_expr = if has("worktree_path") {
         "COALESCE(s.worktree_path, '')"
@@ -3286,16 +3549,28 @@ pub fn parse_aginus_sqlite_incremental(
         (false, true) => "COALESCE(s.git_branch, '')",
         (false, false) => "''",
     };
-    let model_expr = if has("model") {
-        "COALESCE(s.model, '')"
-    } else {
-        "''"
-    };
-    let effort_expr = match (has("effort"), has("reasoning_effort")) {
-        (true, true) => "COALESCE(NULLIF(s.effort, ''), s.reasoning_effort, '')",
-        (true, false) => "COALESCE(s.effort, '')",
-        (false, true) => "COALESCE(s.reasoning_effort, '')",
+    let model_expr = match (has("model"), has("model_name")) {
+        (true, true) => "COALESCE(NULLIF(s.model, ''), s.model_name, '')",
+        (true, false) => "COALESCE(s.model, '')",
+        (false, true) => "COALESCE(s.model_name, '')",
         (false, false) => "''",
+    };
+    let effort_expr = {
+        let mut parts: Vec<&str> = Vec::new();
+        if has("effort") {
+            parts.push("NULLIF(s.effort, '')");
+        }
+        if has("effort_level") {
+            parts.push("NULLIF(s.effort_level, '')");
+        }
+        if has("reasoning_effort") {
+            parts.push("NULLIF(s.reasoning_effort, '')");
+        }
+        if parts.is_empty() {
+            "''".to_owned()
+        } else {
+            format!("COALESCE({}, '')", parts.join(", "))
+        }
     };
     let parent_expr = if has("parent_session_id") {
         "COALESCE(s.parent_session_id, '')"
@@ -3383,6 +3658,7 @@ SELECT
   COALESCE(s.summary, '') AS summary,
   {status_expr} AS status,
   {cwd_expr} AS cwd,
+  {project_name_expr} AS project_name,
   {wt_expr} AS worktree_path,
   {branch_expr} AS branch,
   {model_expr} AS model,
@@ -3415,6 +3691,7 @@ ORDER BY s.id, m.created_at;
         bot_id: String,
         title: String,
         summary: String,
+        project_name: String,
         cwd: Option<String>,
         worktree_path: Option<String>,
         branch: Option<String>,
@@ -3422,11 +3699,11 @@ ORDER BY s.id, m.created_at;
         effort: Option<String>,
         parent_session_id: Option<String>,
         tokens: SessionTokens,
-        status: Option<String>,
+        status_raw: String,
         archived: bool,
-        working: bool,
         updated_at: i64,
         turns: Vec<String>,
+        actual_turn_count: usize,
         files: BTreeSet<String>,
         chars: usize,
     }
@@ -3443,12 +3720,6 @@ ORDER BY s.id, m.created_at;
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let archived = matches!(status_raw.as_str(), "archived" | "deleted" | "closed");
-            let norm_status = normalize_status_str(&status_raw).unwrap_or("completed");
-            let working = !archived
-                && matches!(
-                    norm_status,
-                    "running" | "awaiting_approval" | "awaiting_user"
-                );
             let model = row
                 .get("model")
                 .and_then(Value::as_str)
@@ -3491,6 +3762,12 @@ ORDER BY s.id, m.created_at;
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
+                project_name: row
+                    .get("project_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned(),
                 cwd,
                 worktree_path: wt,
                 branch: row
@@ -3522,11 +3799,11 @@ ORDER BY s.id, m.created_at;
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                 },
-                status: Some(norm_status.to_owned()),
+                status_raw,
                 archived,
-                working,
                 updated_at: row.get("updated_at").and_then(Value::as_i64).unwrap_or(0),
                 turns: Vec::new(),
+                actual_turn_count: 0,
                 files: BTreeSet::new(),
                 chars: 0,
             }
@@ -3534,18 +3811,21 @@ ORDER BY s.id, m.created_at;
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
         let clean = clean_turn_text(msg);
-        if !clean.is_empty()
-            && acc.turns.len() < MAX_TURNS_PER_SESSION
-            && acc.chars < MAX_DISTILLED_CHARS
-        {
-            collect_path_mentions(&clean, &mut acc.files);
-            let tag = if role == "user" { "U" } else { "A" };
-            let clipped = truncate_chars(&clean, 500);
-            acc.chars += clipped.len();
-            acc.turns.push(format!("{tag}: {clipped}"));
+        if !clean.is_empty() {
+            if matches!(role, "user" | "assistant" | "system") {
+                acc.actual_turn_count += 1;
+            }
+            if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
+                collect_path_mentions(&clean, &mut acc.files);
+                let tag = if role == "user" { "U" } else { "A" };
+                let clipped = truncate_chars(&clean, 500);
+                acc.chars += clipped.len();
+                acc.turns.push(format!("{tag}: {clipped}"));
+            }
         }
     }
 
+    let now_ts = Utc::now().timestamp();
     let mut out = Vec::with_capacity(by_session.len());
     for (sid, mut acc) in by_session {
         if !acc.summary.trim().is_empty() {
@@ -3561,11 +3841,28 @@ ORDER BY s.id, m.created_at;
         } else {
             acc.updated_at
         };
+        // Aginus defaults `status` to `'active'` even on idle sessions from days ago; only treat
+        // `'active'` as live when updated within the last 10 minutes.
+        let is_recent_live = (now_ts - ts).abs() <= 600;
+        let norm_status = match normalize_status_str(&acc.status_raw) {
+            Some("running") if acc.status_raw == "active" && !is_recent_live => "completed",
+            Some(s) => s,
+            None => "completed",
+        };
+        let working = !acc.archived
+            && matches!(
+                norm_status,
+                "running" | "awaiting_approval" | "awaiting_user"
+            );
         let repo = acc
             .cwd
             .as_deref()
             .map(|c| infer_repo_from_path(c, &HashMap::new()))
             .filter(|r| r != "global")
+            .or_else(|| {
+                (!acc.project_name.is_empty() && !acc.project_name.eq_ignore_ascii_case("vault"))
+                    .then(|| acc.project_name.clone())
+            })
             .unwrap_or_else(|| "aginus".to_owned());
         let mut rec = finalize_record(
             format!("aginus::{}::{sid}", acc.bot_id),
@@ -3581,8 +3878,13 @@ ORDER BY s.id, m.created_at;
             ts,
         );
         rec.archived = acc.archived;
-        rec.working = acc.working;
-        rec.status = acc.status;
+        rec.working = working;
+        rec.status = Some(norm_status.to_owned());
+        rec.turn_count = if acc.actual_turn_count > 0 {
+            acc.actual_turn_count
+        } else {
+            rec.turn_count
+        };
         rec.is_subagent = acc.parent_session_id.is_some();
         rec.parent_session_id = acc.parent_session_id;
         rec.cwd = acc.cwd.map(|c| redact_secrets(&c).0);
@@ -3590,6 +3892,7 @@ ORDER BY s.id, m.created_at;
         rec.model = acc.model.map(|m| redact_secrets(&m).0);
         rec.effort = acc.effort;
         rec.tokens = (!acc.tokens.is_empty()).then_some(acc.tokens);
+        enrich_record_from_cwd(&mut rec, &HashMap::new());
         out.push(rec);
     }
     let max_ts = out
@@ -3825,6 +4128,7 @@ pub fn parse_antigravity_sqlite_incremental(
         // Inspect optional transcript.jsonl for turns, model, tokens, files_touched, and timestamp
         let tr_path = super::turns::antigravity_transcript_path(db_path, cid);
         let mut turns: Vec<String> = Vec::new();
+        let mut actual_turn_count: usize = 0;
         let mut files: BTreeSet<String> = BTreeSet::new();
         let mut model: Option<String> = None;
         let mut tokens = SessionTokens::default();
@@ -3858,6 +4162,7 @@ pub fn parse_antigravity_sqlite_incremental(
                                 .unwrap_or("");
                             let clean = clean_turn_text(txt);
                             if !clean.is_empty() {
+                                actual_turn_count += 1;
                                 collect_path_mentions(&clean, &mut files);
                                 if first_user.is_empty() {
                                     first_user = truncate_chars(&clean, 140);
@@ -3900,6 +4205,13 @@ pub fn parse_antigravity_sqlite_incremental(
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             let clean = clean_turn_text(txt);
+                            let has_tools = v
+                                .get("tool_calls")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty());
+                            if !clean.is_empty() || has_tools {
+                                actual_turn_count += 1;
+                            }
                             if !clean.is_empty() {
                                 collect_path_mentions(&clean, &mut files);
                                 if turns.len() < MAX_TURNS_PER_SESSION
@@ -4015,12 +4327,14 @@ pub fn parse_antigravity_sqlite_incremental(
         rec.archived = archived;
         rec.working = working;
         rec.status = Some(norm_status.to_owned());
+        rec.turn_count = actual_turn_count.max(rec.turn_count);
         rec.is_subagent = parent_session_id.is_some();
         rec.parent_session_id = parent_session_id;
         rec.cwd = cwd.map(|c| redact_secrets(&c).0);
         rec.model = model.map(|m| redact_secrets(&m).0);
         rec.effort = effort;
         rec.tokens = (!tokens.is_empty()).then_some(tokens);
+        enrich_record_from_cwd(&mut rec, known_repos);
         out.push(rec);
     }
 
@@ -4205,25 +4519,35 @@ fn strip_tag_with_attrs(input: &str, tag_prefix: &str) -> String {
 }
 
 fn clean_turn_text_unredacted_multiline(raw: &str) -> String {
-    // 1) If wrapped in `<user_request>...</user_request>` or `<USER_REQUEST>...</USER_REQUEST>`,
-    // prefer the inner user request (strips trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`).
-    let mut text = if let Some(idx) = raw.find("<user_request>") {
-        let after = &raw[idx + "<user_request>".len()..];
-        after
-            .split("</user_request>")
-            .next()
-            .unwrap_or(after)
-            .to_owned()
-    } else if let Some(idx) = raw.find("<USER_REQUEST>") {
-        let after = &raw[idx + "<USER_REQUEST>".len()..];
-        after
-            .split("</USER_REQUEST>")
-            .next()
-            .unwrap_or(after)
-            .to_owned()
+    // 1) If wrapped in `<user_request>...</user_request>` (any case), prefer the inner user request
+    // (automatically dropping trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` even when truncated).
+    let raw_lower = raw.to_ascii_lowercase();
+    let mut text = if let Some(idx) = raw_lower.find("<user_request>") {
+        let start = idx + "<user_request>".len();
+        let after = &raw[start..];
+        let after_lower = &raw_lower[start..];
+        if let Some(end_rel) = after_lower.find("</user_request>") {
+            after[..end_rel].to_owned()
+        } else {
+            after.to_owned()
+        }
     } else {
         raw.to_owned()
     };
+    // Strip any truncated trailing harness metadata blocks lacking their closing tag
+    // (common in DB titles truncated to ~140 chars like `<ADDITIONAL_METADATA> The current local time...`).
+    for marker in [
+        "<ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "<SYSTEM_MESSAGE>",
+        "<t3_code_instructions>",
+    ] {
+        if let Some(pos) = text.find(marker) {
+            if !text[pos..].contains(&marker.replacen('<', "</", 1)) {
+                text.truncate(pos);
+            }
+        }
+    }
 
     // 1b) Unwrap Claude `<pasted_content id="...">...</pasted_content ...>` wrapper tags,
     // preserving the real user prompt inside (Item 6a).

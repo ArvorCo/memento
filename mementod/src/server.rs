@@ -156,39 +156,73 @@ fn pipe_server(endpoint: &str, first: bool) -> std::io::Result<NamedPipeServer> 
 }
 
 #[cfg(unix)]
-pub async fn serve_local(app: Router, listener: LocalListener) -> anyhow::Result<()> {
+pub async fn serve_local<F>(app: Router, listener: LocalListener, shutdown: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     info!("Listening on Unix socket: {}", listener.endpoint);
-    axum::serve(listener.inner, app).await?;
+    axum::serve(listener.inner, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 
 #[cfg(windows)]
-pub async fn serve_local(app: Router, mut listener: LocalListener) -> anyhow::Result<()> {
+pub async fn serve_local<F>(
+    app: Router,
+    mut listener: LocalListener,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     info!("Listening on Windows named pipe: {}", listener.endpoint);
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut in_flight = tokio::task::JoinSet::new();
     loop {
-        listener.inner.connect().await?;
-        let connected = listener.inner;
-        listener.inner = pipe_server(&listener.endpoint, false)?;
-        let service = TowerToHyperService::new(app.clone());
-        tokio::spawn(async move {
-            let io = TokioIo::new(connected);
-            if let Err(error) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await
-            {
-                warn!("Named pipe connection error: {error}");
+        tokio::select! {
+            _ = &mut shutdown => break,
+            res = listener.inner.connect() => {
+                res?;
+                let connected = listener.inner;
+                listener.inner = pipe_server(&listener.endpoint, false)?;
+                let service = TowerToHyperService::new(app.clone());
+                in_flight.spawn(async move {
+                    let io = TokioIo::new(connected);
+                    if let Err(error) = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await
+                    {
+                        warn!("Named pipe connection error: {error}");
+                    }
+                });
             }
-        });
+        }
+        while in_flight.try_join_next().is_some() {}
     }
+    // Wait for active named-pipe connections to finish sending responses.
+    let drain = async { while in_flight.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), drain).await;
+    Ok(())
 }
 
 pub async fn bind_http(host: &str, port: u16) -> anyhow::Result<TcpListener> {
     Ok(TcpListener::bind(format!("{host}:{port}")).await?)
 }
 
-pub async fn serve_http(app: Router, listener: TcpListener, addr: String) -> anyhow::Result<()> {
+pub async fn serve_http<F>(
+    app: Router,
+    listener: TcpListener,
+    addr: String,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     info!("Listening on HTTP: {addr}");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 
@@ -311,5 +345,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tdd_0435_item5_graceful_shutdown_delivers_inflight_write_response() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let listener = bind_local(&dir).unwrap();
+        let started_write = Arc::new(AtomicBool::new(false));
+        let started_clone = Arc::clone(&started_write);
+
+        let app = Router::new().route(
+            "/slow-write",
+            post(move || {
+                let flag = Arc::clone(&started_clone);
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    (StatusCode::OK, "saved-ok")
+                }
+            }),
+        );
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(serve_local(app, listener, async move {
+            let _ = rx.wait_for(|&v| v).await;
+        }));
+
+        // Open real Unix socket connection and send an in-flight HTTP/1.1 POST write
+        let sock = memento_ipc::unix_socket_path(&dir);
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let raw_req = b"POST /slow-write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        stream.write_all(raw_req).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let resp_fut = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.map(|_| buf)
+        });
+
+        // Wait until the handler has actually entered the write, then trigger shutdown!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !started_write.load(Ordering::SeqCst) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tx.send(true);
+
+        // Client MUST receive HTTP 200 "saved-ok", NEVER connection reset!
+        let raw_resp = resp_fut.await.unwrap().expect(
+            "Item 5: in-flight write must receive HTTP response instead of connection error",
+        );
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200") && resp_text.ends_with("saved-ok"),
+            "Item 5: unexpected HTTP response during graceful shutdown: {resp_text:?}"
+        );
+
+        // Server task must also exit cleanly right after the in-flight response finishes
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server must finish promptly after in-flight response")
+            .unwrap()
+            .unwrap();
     }
 }
