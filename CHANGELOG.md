@@ -5,6 +5,18 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.36] - 2026-12-29
+
+### Fixed
+
+- **Exact `turn_count` parity for tool-only turns**: Claude, Droid/Pi (`tool_use`-only assistant
+  messages), Codex (`function_call` / `custom_tool_call` synthetic assistant turns), and Hermes
+  (`tool_calls`-only assistant rows) now count tool-only turns during indexing so `sessions list`
+  `turn_count` matches `sessions show` `total_turns` exactly across all agents
+- **`scripts/install.sh` clean-machine `--dry-run`**: replaced bare `|| return` with `|| return 0`
+  in `install_missing_support_files` and `remove_existing_mcp` so `set -e` no longer exits 1 when
+  running `--dry-run` outside the repository tree without `memento-agent-install` on `PATH`
+
 ## [0.4.35] - 2026-12-29
 
 ### Added
@@ -830,5 +842,6 @@ All notable changes to Memento are documented here. The project follows
 Releases `0.1.0` through `0.3.0` have been archived in
 [docs/changelog-archive-0.1-0.3.md](docs/changelog-archive-0.1-0.3.md).
 
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.35...HEAD
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.36...HEAD
+[0.4.36]: https://github.com/ArvorCo/memento/compare/v0.4.35...v0.4.36
 [0.4.35]: https://github.com/ArvorCo/memento/compare/v0.4.34...v0.4.35

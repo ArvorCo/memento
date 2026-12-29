@@ -487,8 +487,8 @@ install_missing_support_files() {
   if command_exists memento-agent-install; then
     return
   fi
-  [[ -f "$memento_script_dir/install.sh" ]] || return
-  [[ -f "$memento_skill_source/SKILL.md" ]] || return
+  [[ -f "$memento_script_dir/install.sh" ]] || return 0
+  [[ -f "$memento_skill_source/SKILL.md" ]] || return 0
   run_command mkdir -p \
     "$memento_prefix/bin" \
     "$memento_prefix/share/memento/skills/$MEMENTO_SKILL_NAME"
@@ -501,7 +501,7 @@ install_missing_support_files() {
 
 remove_existing_mcp() {
   local target="$1"
-  [[ "$memento_dry_run" -eq 0 ]] || return
+  [[ "$memento_dry_run" -eq 0 ]] || return 0
   case "$target" in
     codex) codex mcp remove memento >/dev/null 2>&1 || true ;;
     claude-code)

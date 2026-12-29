@@ -273,7 +273,9 @@ pub fn file_stamp(meta: &fs::Metadata) -> String {
 /// Extract `(main_repo_root, worktree_root)` from a path matching common worktree directory layouts
 /// (`.claude/worktrees/<name>`, `.codex/worktrees/<name>`, `.worktrees/<name>`, `.git-worktrees/<name>`).
 fn split_worktree_pattern(raw: &str) -> Option<(String, String)> {
-    let norm = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
+    // Both `\` and `/` are single-byte ASCII, so byte offsets in `norm` match `trimmed` 1:1.
+    let norm = trimmed.replace('\\', "/");
     for marker in [
         "/.claude/worktrees/",
         "/.codex/worktrees/",
@@ -281,17 +283,16 @@ fn split_worktree_pattern(raw: &str) -> Option<(String, String)> {
         "/.git-worktrees/",
     ] {
         if let Some(idx) = norm.find(marker) {
-            let repo_root = &norm[..idx];
-            if repo_root.is_empty() {
+            if idx == 0 {
                 continue;
             }
             let after = &norm[idx + marker.len()..];
-            let wt_name = after.split('/').next().unwrap_or("").trim();
-            if wt_name.is_empty() {
+            let wt_name = after.split('/').next().unwrap_or("");
+            if wt_name.trim().is_empty() {
                 continue;
             }
-            let wt_root = format!("{repo_root}{marker}{wt_name}");
-            return Some((repo_root.to_owned(), wt_root));
+            let wt_end = idx + marker.len() + wt_name.len();
+            return Some((trimmed[..idx].to_owned(), trimmed[..wt_end].to_owned()));
         }
     }
     None
@@ -619,15 +620,18 @@ pub fn parse_claude_jsonl(
         {
             had_error = true;
         }
-        let (text, touched) = extract_anthropic_message_content(msg);
+        let (text, touched, has_tool_use) = extract_anthropic_message_content(msg);
         for f in touched {
             files_touched.insert(f);
         }
         let clean_turn = clean_turn_text(&text);
-        if clean_turn.is_empty() {
+        if clean_turn.is_empty() && !has_tool_use {
             continue;
         }
         actual_turn_count += 1;
+        if clean_turn.is_empty() {
+            continue;
+        }
         if msg_type == "user" && first_user.is_empty() {
             first_user = truncate_chars(&clean_turn, 140);
         }
@@ -794,6 +798,7 @@ pub fn parse_codex_jsonl_with_archived(
     let mut first_user = String::new();
     let mut turns: Vec<String> = Vec::new();
     let mut actual_turn_count: usize = 0;
+    let mut last_codex_role: Option<String> = None;
     let mut last_codex_role_text: Option<(String, String)> = None;
     let mut files_touched: BTreeSet<String> = BTreeSet::new();
     let mut parsed_ts: Option<i64> = None;
@@ -814,7 +819,9 @@ pub fn parse_codex_jsonl_with_archived(
             || line.contains("\"role\":\"assistant\"")
             || line.contains("\"user_message\"")
             || line.contains("\"agent_message\"")
-            || line.contains("\"type\":\"message\"");
+            || line.contains("\"type\":\"message\"")
+            || line.contains("\"function_call\"")
+            || line.contains("\"custom_tool_call\"");
         if !is_meta && !maybe_msg {
             continue;
         }
@@ -980,13 +987,23 @@ pub fn parse_codex_jsonl_with_archived(
 
         // Extract user/assistant text across both legacy Codex (`type=message`) and v2 (`response_item`/`event_msg`)
         let target = val.get("payload").unwrap_or(&val);
-        let role = target.get("role").and_then(Value::as_str).or_else(|| {
-            match target.get("type").and_then(Value::as_str) {
-                Some("user_message") => Some("user"),
-                Some("agent_message") => Some("assistant"),
-                _ => None,
+        let target_type = target.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(target_type, "function_call" | "custom_tool_call") {
+            if last_codex_role.as_deref() != Some("assistant") {
+                actual_turn_count += 1;
+                last_codex_role = Some("assistant".to_owned());
+                last_codex_role_text = None;
             }
-        });
+            continue;
+        }
+        let role = target
+            .get("role")
+            .and_then(Value::as_str)
+            .or(match target_type {
+                "user_message" => Some("user"),
+                "agent_message" => Some("assistant"),
+                _ => None,
+            });
         let Some(role) = role else { continue };
         if role != "user" && role != "assistant" {
             continue;
@@ -1023,6 +1040,7 @@ pub fn parse_codex_jsonl_with_archived(
         {
             continue;
         }
+        last_codex_role = Some(role.to_owned());
         last_codex_role_text = Some((role.to_owned(), clean.clone()));
         actual_turn_count += 1;
         collect_path_mentions(&clean, &mut files_touched);
@@ -1325,15 +1343,18 @@ fn parse_droid_or_pi_jsonl(
                 tokens.add_assign(&usage);
             }
         }
-        let (text, touched) = extract_anthropic_message_content(msg);
+        let (text, touched, has_tool_use) = extract_anthropic_message_content(msg);
         for f in touched {
             files_touched.insert(f);
         }
         let clean = clean_turn_text(&text);
-        if clean.is_empty() {
+        if clean.is_empty() && !has_tool_use {
             continue;
         }
         actual_turn_count += 1;
+        if clean.is_empty() {
+            continue;
+        }
         if role == "user" && title.is_empty() {
             title = truncate_chars(&clean, 140);
         }
@@ -1648,7 +1669,7 @@ pub fn parse_openclaw_legacy_jsonl(
         if role != "user" && role != "assistant" {
             continue;
         }
-        let (text, touched) = extract_anthropic_message_content(msg);
+        let (text, touched, _has_tool_use) = extract_anthropic_message_content(msg);
         if text.contains("[Subagent Context]") {
             is_subagent = true;
         }
@@ -2201,8 +2222,14 @@ ORDER BY t.thread_id, m.created_at;
         };
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
+        let tc_raw = row.get("tool_calls").and_then(Value::as_str).unwrap_or("");
+        let has_tool_calls = !tc_raw.is_empty()
+            && serde_json::from_str::<Value>(tc_raw)
+                .ok()
+                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                .unwrap_or(false);
         let clean = clean_turn_text(msg);
-        if clean.is_empty() {
+        if clean.is_empty() && !has_tool_calls {
             continue;
         }
         let acc = by_thread.entry(tid.to_owned()).or_insert_with(|| {
@@ -2580,6 +2607,12 @@ pub fn parse_hermes_sqlite_incremental(
         }
     }
 
+    let msg_cols = sqlite_table_columns(db_path, "messages");
+    let msg_tc_expr = if msg_cols.iter().any(|c| c == "tool_calls") {
+        "COALESCE(m.tool_calls, '')"
+    } else {
+        "''"
+    };
     let sid_filter = match &target_sids {
         Some(ids) => format!("AND s.id IN ({})", sql_in_list(ids)),
         None => String::new(),
@@ -2605,7 +2638,8 @@ SELECT
   {archived_expr} AS is_archived,
   {ended_null_expr} AS is_open,
   COALESCE(m.role, '') AS role,
-  COALESCE(m.content, '') AS msg_text
+  COALESCE(m.content, '') AS msg_text,
+  {msg_tc_expr} AS tool_calls
 FROM sessions s
 JOIN messages m ON m.session_id = s.id
 WHERE m.role IN ('user', 'assistant')
@@ -2651,8 +2685,14 @@ ORDER BY s.id, m.id;
         };
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let msg = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
+        let tc_raw = row.get("tool_calls").and_then(Value::as_str).unwrap_or("");
+        let has_tool_calls = !tc_raw.is_empty()
+            && serde_json::from_str::<Value>(tc_raw)
+                .ok()
+                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                .unwrap_or(false);
         let clean = clean_turn_text(msg);
-        if clean.is_empty() {
+        if clean.is_empty() && !has_tool_calls {
             continue;
         }
         let acc = by_session.entry(sid.to_owned()).or_insert_with(|| {
@@ -2757,15 +2797,17 @@ ORDER BY s.id, m.id;
             }
         });
         acc.actual_turn_count += 1;
-        if acc.title.is_empty() && role == "user" {
-            acc.title = truncate_chars(&clean, 140);
-        }
-        collect_path_mentions(&clean, &mut acc.files);
-        if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
-            let tag = if role == "user" { "U" } else { "A" };
-            let clipped = truncate_chars(&clean, 500);
-            acc.chars += clipped.len();
-            acc.turns.push(format!("{tag}: {clipped}"));
+        if !clean.is_empty() {
+            if acc.title.is_empty() && role == "user" {
+                acc.title = truncate_chars(&clean, 140);
+            }
+            collect_path_mentions(&clean, &mut acc.files);
+            if acc.turns.len() < MAX_TURNS_PER_SESSION && acc.chars < MAX_DISTILLED_CHARS {
+                let tag = if role == "user" { "U" } else { "A" };
+                let clipped = truncate_chars(&clean, 500);
+                acc.chars += clipped.len();
+                acc.turns.push(format!("{tag}: {clipped}"));
+            }
         }
     }
 
@@ -3293,7 +3335,7 @@ ORDER BY session_id, seq;
                     continue;
                 };
                 let msg_val = ev_val.get("message").unwrap_or(&ev_val);
-                let (text, touched) = extract_anthropic_message_content(msg_val);
+                let (text, touched, _has_tool_use) = extract_anthropic_message_content(msg_val);
                 let msg_is_subagent = text.contains("[Subagent Context]");
                 let clean = clean_turn_text(&text);
                 if clean.is_empty() {
@@ -4407,9 +4449,10 @@ fn query_sqlite(db_path: &Path, sql: &str) -> rusqlite::Result<Vec<Value>> {
     Ok(out)
 }
 
-fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>) {
+fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>, bool) {
     let mut text = String::new();
     let mut files = Vec::new();
+    let mut has_tool_use = false;
     match msg.get("content") {
         Some(Value::String(s)) => text.push_str(s),
         Some(Value::Array(blocks)) => {
@@ -4425,6 +4468,7 @@ fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>) {
                         }
                     }
                     "tool_use" => {
+                        has_tool_use = true;
                         if let Some(inp) = b.get("input") {
                             for key in ["file_path", "path", "Path", "target_file"] {
                                 if let Some(fp) = inp.get(key).and_then(Value::as_str) {
@@ -4441,7 +4485,7 @@ fn extract_anthropic_message_content(msg: &Value) -> (String, Vec<String>) {
         }
         _ => {}
     }
-    (text, files)
+    (text, files, has_tool_use)
 }
 
 /// Extract the Codex conversation UUID from a rollout filename like

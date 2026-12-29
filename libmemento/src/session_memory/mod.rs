@@ -742,7 +742,7 @@ impl SessionStore {
                         .ok()
                         .map(|wm| parsers::file_stamp(&wm))
                         .unwrap_or_default();
-                    let stamp = format!("v5|{}|{wal_stamp}", parsers::file_stamp(&m));
+                    let stamp = format!("v6|{}|{wal_stamp}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -931,7 +931,7 @@ impl SessionStore {
                     sources_scanned += 1;
                     let key = format!("claude::{}", p.display());
                     seen_keys.insert(key.clone());
-                    let stamp = format!("v6|{}", parsers::file_stamp(&m));
+                    let stamp = format!("v7|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -988,7 +988,7 @@ impl SessionStore {
                         || codex_arch_paths.contains(fname_no_zst)
                         || codex_arch_ids.iter().any(|id| fname_no_zst.contains(id));
                     let stamp = format!(
-                        "v5|{}:arch={}",
+                        "v6|{}:arch={}",
                         parsers::file_stamp(&m),
                         usize::from(is_archived)
                     );
@@ -1035,7 +1035,7 @@ impl SessionStore {
                     sources_scanned += 1;
                     let key = format!("{tag}::{}", p.display());
                     seen_keys.insert(key.clone());
-                    let stamp = parsers::file_stamp(&m);
+                    let stamp = format!("v6|{}", parsers::file_stamp(&m));
                     if prev_fp.get(&key).map(String::as_str) == Some(stamp.as_str()) {
                         sources_unchanged += 1;
                     } else {
@@ -1290,20 +1290,21 @@ impl SessionStore {
                 let prev_rs_ref = &prev_row_stamps;
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
-                    let db_since = |key: &str| -> (Option<i64>, Option<&HashMap<String, String>>) {
-                        if prev_fp_ref.get(key).is_some_and(|fp| fp.starts_with("v5|")) {
-                            (
-                                prev_wm_ref.get(key).copied().filter(|&w| w > 0),
-                                prev_rs_ref.get(key).filter(|m| !m.is_empty()),
-                            )
-                        } else {
-                            (None, None)
-                        }
-                    };
+                    let db_since =
+                        |key: &str, prefix: &str| -> (Option<i64>, Option<&HashMap<String, String>>) {
+                            if prev_fp_ref.get(key).is_some_and(|fp| fp.starts_with(prefix)) {
+                                (
+                                    prev_wm_ref.get(key).copied().filter(|&w| w > 0),
+                                    prev_rs_ref.get(key).filter(|m| !m.is_empty()),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        };
                     for job in chunk {
                         match job {
                             PendingJob::T3Sqlite { key, path, stamp } => {
-                                let (since_ts, prev_rs) = db_since(key);
+                                let (since_ts, prev_rs) = db_since(key, "v5|");
                                 let batch = parsers::parse_t3_sqlite_incremental(
                                     path, repos_ref, since_ts, prev_rs,
                                 )
@@ -1319,7 +1320,7 @@ impl SessionStore {
                                 });
                             }
                             PendingJob::AginusSqlite { key, path, stamp } => {
-                                let (since_ts, prev_rs) = db_since(key);
+                                let (since_ts, prev_rs) = db_since(key, "v5|");
                                 let batch = parsers::parse_aginus_sqlite_incremental(
                                     path, since_ts, prev_rs,
                                 )
@@ -1467,7 +1468,7 @@ impl SessionStore {
                                 path,
                                 stamp,
                             } => {
-                                let (since_ts, prev_rs) = db_since(key);
+                                let (since_ts, prev_rs) = db_since(key, "v5|");
                                 let batch = parsers::parse_openclaw_sqlite_incremental(
                                     path, agent, repos_ref, since_ts, prev_rs,
                                 )
@@ -1488,7 +1489,7 @@ impl SessionStore {
                                 path,
                                 stamp,
                             } => {
-                                let (since_ts, prev_rs) = db_since(key);
+                                let (since_ts, prev_rs) = db_since(key, "v6|");
                                 let batch = parsers::parse_hermes_sqlite_incremental(
                                     path,
                                     profile.as_deref(),
@@ -1508,7 +1509,7 @@ impl SessionStore {
                                 });
                             }
                             PendingJob::AntigravitySqlite { key, path, stamp } => {
-                                let (since_ts, prev_rs) = db_since(key);
+                                let (since_ts, prev_rs) = db_since(key, "v5|");
                                 let batch = parsers::parse_antigravity_sqlite_incremental(
                                     path, repos_ref, since_ts, prev_rs,
                                 )
@@ -6848,6 +6849,209 @@ mod tests {
         assert_eq!(p_new.turns.len(), 1);
         assert_eq!(p_new.turns[0].turn_index, 2401);
         assert_eq!(p_new.turns[0].text, "Brand new appended turn 2401");
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0436_turn_count_matches_show_total_turns_with_tool_only_turns() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_ts = chrono::Utc::now().timestamp();
+        let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // 1) Claude session with tool_use-only assistant turns (no prose text)
+        let claude_dir = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-tmp-toolproj");
+        fs::create_dir_all(&claude_dir)?;
+        let claude_lines = [
+            serde_json::json!({
+                "type": "user",
+                "cwd": "/tmp/toolproj",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Inspect config files" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "tu_1", "name": "Read", "input": { "file_path": "Cargo.toml" } }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "tu_1", "content": "ok" }]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "tu_2", "name": "Bash", "input": { "command": "ls" } }]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "All done checking config." }] }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            claude_dir.join("claude-tools.jsonl"),
+            format!("{claude_lines}\n"),
+        )?;
+
+        // 2) Droid session with tool_use-only assistant turn
+        let droid_dir = fake_home.join(".factory").join("sessions");
+        fs::create_dir_all(&droid_dir)?;
+        let droid_lines = [
+            serde_json::json!({
+                "type": "session_start",
+                "id": "droid-tools",
+                "cwd": "/tmp/toolproj",
+                "timestamp": now_iso
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "user", "content": "Run check" }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "tool_use", "id": "dt_1", "name": "Read", "input": { "file_path": "src/main.rs" } }]
+                }
+            }),
+            serde_json::json!({
+                "type": "message",
+                "timestamp": now_iso,
+                "message": { "role": "assistant", "content": "Check finished." }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            droid_dir.join("droid-tools.jsonl"),
+            format!("{droid_lines}\n"),
+        )?;
+
+        // 3) Codex session with function_call right after user turn (synthetic assistant turn)
+        let codex_dir = fake_home.join(".codex").join("sessions");
+        fs::create_dir_all(&codex_dir)?;
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": { "id": "codex-tools", "cwd": "/tmp/toolproj" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "user_message", "message": "Check tests" }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": "{\"cmd\":\"cargo test\"}" }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": { "type": "function_call_output", "call_id": "c1", "output": "ok" }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": { "type": "agent_message", "message": "Tests passed." }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            codex_dir.join("rollout-codex-tools.jsonl"),
+            format!("{codex_lines}\n"),
+        )?;
+
+        // 4) Hermes SQLite session with tool_calls-only assistant row
+        let hermes_dir = fake_home.join(".hermes");
+        fs::create_dir_all(&hermes_dir)?;
+        let hdb = hermes_dir.join("state.db");
+        let hconn = rusqlite::Connection::open(&hdb)?;
+        hconn.execute_batch(&format!(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT,
+                title TEXT,
+                cwd TEXT,
+                started_at INTEGER,
+                ended_at INTEGER
+             );
+             CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                tool_calls TEXT,
+                tool_call_id TEXT,
+                timestamp INTEGER
+             );
+             INSERT INTO sessions VALUES ('hermes-tools', 'cli', 'Check logs', '/tmp/toolproj', {now_ts}, {now_ts});
+             INSERT INTO messages (session_id, role, content, tool_calls, tool_call_id, timestamp) VALUES
+                ('hermes-tools', 'user', 'Check the logs please', '', '', {now_ts}),
+                ('hermes-tools', 'assistant', '', '[{{\"id\":\"hc1\",\"function\":{{\"name\":\"shell\",\"arguments\":\"ls\"}}}}]', '', {now_ts}),
+                ('hermes-tools', 'tool', 'done', '', 'hc1', {now_ts}),
+                ('hermes-tools', 'assistant', 'Logs look clean.', '', '', {now_ts});"
+        ))?;
+        drop(hconn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        for expected_id in [
+            "claude::claude-tools",
+            "droid::droid-tools",
+            "codex::codex-tools",
+            "hermes::hermes-tools",
+        ] {
+            let list = store.list_recent(&SessionListRequest {
+                limit: 20,
+                ..Default::default()
+            })?;
+            let hit = list
+                .iter()
+                .find(|h| h.id == expected_id)
+                .unwrap_or_else(|| panic!("session {expected_id} not indexed"));
+            let show = store
+                .show(&SessionShowRequest {
+                    id: expected_id.to_owned(),
+                    after_turn: None,
+                    limit: 20,
+                    max_chars: None,
+                })?
+                .unwrap_or_else(|| panic!("show failed for {expected_id}"));
+            assert_eq!(
+                hit.turn_count, show.total_turns,
+                "{expected_id}: list turn_count ({}) MUST match show total_turns ({})",
+                hit.turn_count, show.total_turns
+            );
+        }
         Ok(())
     }
 }

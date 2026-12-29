@@ -150,7 +150,8 @@ test -x "$memento_item12_prefix/bin/memento-mcp"
 test -x "$memento_item12_prefix/bin/memento-agent-install"
 
 # Item 9a (0.4.35): `--dry-run` executed outside the Memento repo tree (standalone copy with no
-# sibling SKILL.md yet) MUST exit 0 and print its dry-run plan cleanly.
+# sibling SKILL.md yet AND no pre-existing memento-agent-install on PATH) MUST exit 0 and print
+# its dry-run plan cleanly.
 memento_item9_dir="$memento_test_temp/item9-outside"
 memento_item9_home="$memento_test_temp/item9-home"
 memento_item9_prefix="$memento_test_temp/item9-prefix"
@@ -160,7 +161,7 @@ chmod 755 "$memento_item9_dir/memento-agent-install"
 (
   cd "$memento_item9_dir"
   env -u MEMENTO_SKILL_SOURCE \
-    PATH="$memento_item12_bin:$PATH" \
+    PATH="$memento_item12_bin:/usr/bin:/bin" \
     MEMENTO_INSTALL_HOME="$memento_item9_home" \
     MEMENTO_INSTALL_PREFIX="$memento_item9_prefix" \
     "$memento_item9_dir/memento-agent-install" \
