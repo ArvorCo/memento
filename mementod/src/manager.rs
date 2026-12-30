@@ -475,8 +475,9 @@ impl MementoManager {
         use libmemento::chunker::smart::SmartChunker;
 
         let _operation_guard = self.operation_lock.lock().await;
+        let (clean_text, _) = libmemento::ops_memory::redact_secrets_preserving_lines(text);
         let chunker = SmartChunker::new(512, 64);
-        let raw_chunks = chunker.chunk_document(text, source);
+        let raw_chunks = chunker.chunk_document(&clean_text, source);
         let documents = prepare_documents_from_chunks(raw_chunks);
 
         let mut state = self.state.write().await;

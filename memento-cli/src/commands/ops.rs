@@ -341,6 +341,9 @@ pub enum OpsSubcommand {
         /// Filter by repository name
         #[arg(long)]
         repo: Option<String>,
+        /// Zero-based pagination offset into matching memories
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         /// Max records to show
         #[arg(short, long, default_value_t = 25)]
         limit: usize,
@@ -763,6 +766,7 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
         OpsSubcommand::List {
             kind,
             repo,
+            offset,
             limit,
             json: as_json,
         } => {
@@ -770,6 +774,7 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
             let payload = json!({
                 "kind": norm_kind,
                 "repo": repo,
+                "offset": offset,
                 "limit": limit,
             });
             let raw = client::post("/ops/list", &payload.to_string()).await?;

@@ -12,7 +12,7 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 18;
+pub const REDACTION_RULE_VERSION: u32 = 19;
 
 /// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
 /// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
@@ -5053,7 +5053,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
     static DBT_VARS_PAIR: OnceLock<Regex> = OnceLock::new();
     let dbt_vars_pair = DBT_VARS_PAIR.get_or_init(|| {
         Regex::new(
-            r#"(?im)(?P<prefix>["']?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,40})["']?[ \t]*:[ \t]*)(?P<val>"(?:[^"\\\n]|\\.){3,}(?:"|$)|'(?:[^'\n]|'\\''|\\'){3,}(?:'|$)|[^'",;}{)(\]\[`\n]{3,})"#,
+            r#"(?im)(?P<prefix>["']?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,40})["']?[ \t]*:[ \t]*)(?P<val>"(?:[^"\\\n]|\\.){1,}(?:"|$)|'(?:[^'\n]|'\\''|\\'){1,}(?:'|$)|(?:\[REDACTED_SECRET\][ \t]*)+[^'",;}{)(\]\[`\n]+|[^'",;}{)(\]\[`\n]{2,})"#,
         )
         .expect("valid dbt --vars pair regex")
     });
@@ -10445,6 +10445,73 @@ create a report and alter layout without secrets.\n";
                 !did && clean == innocent,
                 "Item 1 false positive on innocent index expression: {innocent:?} -> {clean:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tdd_0440_item1_dbt_vars_yaml_multiword_escaped_depths_0_to_4() {
+        const {
+            assert!(
+                REDACTION_RULE_VERSION >= 19,
+                "Item 1 (0.4.40): REDACTION_RULE_VERSION must be bumped to >= 19"
+            );
+        }
+        fn quote_at_depth(depth: usize) -> String {
+            let slashes = (1usize << depth) - 1;
+            format!("{}\"", "\\".repeat(slashes))
+        }
+
+        // Exact reported case + depths 0..=4 + multi-word short and long values + trailing sibling keys
+        let cases = [
+            ("P1 P2 P3", &["P1", "P2", "P3"][..]),
+            (
+                "FakePartOne FakePartTwo FakePartThree",
+                &["FakePartOne", "FakePartTwo", "FakePartThree"][..],
+            ),
+        ];
+
+        for (val, needles) in cases {
+            for depth in 0..=4usize {
+                let q = quote_at_depth(depth);
+                for sample in [
+                    format!("dbt run --vars {q}{{db_password: {val}}}{q}"),
+                    format!("bash -lc \"dbt run --vars {q}{{db_password: {val}}}{q}\""),
+                    format!("dbt run --vars {q}{{db_password: {val}, env: staging}}{q}"),
+                ] {
+                    let (clean, did) = redact_secrets(&sample);
+                    assert!(
+                        did,
+                        "Item 1 dbt YAML depth={depth} not redacted: {sample:?}"
+                    );
+                    for needle in needles {
+                        assert!(
+                            !clean.contains(needle),
+                            "Item 1 dbt YAML depth={depth} leaked {needle:?}: {clean:?} (input: {sample:?})"
+                        );
+                    }
+                    if sample.contains("env: staging") {
+                        assert!(
+                            clean.contains("env: staging"),
+                            "Item 1 dbt YAML must stop at comma and preserve non-secret sibling key: {clean:?}"
+                        );
+                    }
+                    assert_eq!(redact_secrets(&clean).0, clean);
+                }
+            }
+
+            // Inside tool_calls[].input_summary (depth 0 command wrapped in JSON)
+            let raw_cmd = format!(r#"dbt run --vars "{{db_password: {val}}}""#);
+            let tool_in =
+                serde_json::to_string(&serde_json::json!({ "command": raw_cmd })).unwrap();
+            let (clean_in, did_in) = redact_secrets(&tool_in);
+            assert!(did_in, "Item 1 dbt YAML tool_in not redacted: {tool_in:?}");
+            for needle in needles {
+                assert!(
+                    !clean_in.contains(needle),
+                    "Item 1 dbt YAML tool_in leaked {needle:?}: {clean_in:?}"
+                );
+            }
+            assert_eq!(redact_secrets(&clean_in).0, clean_in);
         }
     }
 }

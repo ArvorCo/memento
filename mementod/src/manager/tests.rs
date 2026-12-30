@@ -1122,3 +1122,100 @@ async fn tdd_0433_item10_sync_and_import_enforce_allowed_roots_regular_file_and_
         "Item 10: symlink target outside allowed_roots must never be ingested during folder/obsidian sync"
     );
 }
+
+#[tokio::test]
+async fn tdd_0440_item2_chunked_note_with_350_command_lines_never_leaks_across_boundaries() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let vault_dir = dir.path().join("vault");
+    fs::create_dir_all(&vault_dir).unwrap();
+
+    // 350 lines of CLI commands (curl -u, docker login -p, mysql -p, sshpass -p) so chunk
+    // boundaries and overlap windows fall across dozens of different line positions.
+    let mut lines = Vec::with_capacity(350);
+    let mut needles = Vec::with_capacity(350);
+    for i in 0..350usize {
+        let tok = format!("ZkBoundaryVal{i:04}");
+        let line = match i % 4 {
+            0 => format!("curl -u \"demo:{tok}\" https://svc{i}.example.invalid/check"),
+            1 => format!("docker login -u demo -p \"{tok}\" reg{i}.example.invalid"),
+            2 => format!("sshpass -p \"{tok}\" ssh demo@node{i}.example.invalid id"),
+            _ => format!("mysql -u demo -p\"{tok}\" appdb_{i}"),
+        };
+        needles.push(tok);
+        lines.push(line);
+    }
+    let note_path = vault_dir.join("commands-runbook.md");
+    fs::write(&note_path, lines.join("\n")).unwrap();
+
+    let cfg_dir = data_dir.join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("daemon.toml"),
+        format!(
+            "[security]\nallowed_roots = [\"{}\"]\n",
+            vault_dir.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let mgr = MementoManager::new(&data_dir).unwrap();
+    let sync = mgr
+        .sync(&ImportRequest {
+            source: "obsidian".to_string(),
+            path: Some(vault_dir.to_string_lossy().to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(
+        sync.chunks_synced >= 5,
+        "expected note to split across multiple chunks, got {}",
+        sync.chunks_synced
+    );
+
+    // 1. Stored chunks + canonical_text themselves must already be redacted before chunking!
+    {
+        let state = mgr.state.read().await;
+        for doc in &state.documents {
+            for needle in &needles {
+                assert!(
+                    !doc.canonical_text.contains(needle),
+                    "Item 2: canonical_text leaked {needle} before/after chunking"
+                );
+            }
+        }
+        for chunk in &state.chunks {
+            for needle in &needles {
+                assert!(
+                    !chunk.content.contains(needle),
+                    "Item 2: stored chunk leaked {needle}"
+                );
+            }
+        }
+    }
+
+    // 2. Querying `memento query` / `memento_search_memory` across chunks must leak 0 secrets!
+    for qstr in [
+        "example.invalid",
+        "docker login",
+        "sshpass",
+        "mysql appdb",
+        "curl check",
+    ] {
+        let resp = mgr
+            .query(&QueryRequest {
+                query: qstr.to_string(),
+                top_k: 20,
+                reference_date: None,
+            })
+            .await
+            .unwrap();
+        let serialized = serde_json::to_string(&resp).unwrap();
+        for needle in &needles {
+            assert!(
+                !serialized.contains(needle),
+                "Item 2: query({qstr:?}) leaked secret {needle} across chunk boundary!"
+            );
+        }
+    }
+}

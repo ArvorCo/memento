@@ -727,7 +727,8 @@ impl TextIndex {
         }
 
         let index = self.open_for_writing()?;
-        let mut writer: IndexWriter = index.index.writer_with_num_threads(2, WRITER_HEAP_BYTES)?;
+        let mut writer: IndexWriter =
+            crate::ops_memory::open_tantivy_writer_with_retry(&index.index, 2, WRITER_HEAP_BYTES)?;
         writer.set_merge_policy(crate::ops_memory::compact_merge_policy());
         for path in &removed {
             writer.delete_term(Term::from_field_text(index.fields.path_exact, path));
@@ -892,7 +893,8 @@ impl TextIndex {
             .lock()
             .map_err(|_| anyhow!("text index writer lock poisoned"))?;
         let index = self.open_for_writing()?;
-        let mut writer: IndexWriter = index.index.writer_with_num_threads(1, 20_000_000)?;
+        let mut writer: IndexWriter =
+            crate::ops_memory::open_tantivy_writer_with_retry(&index.index, 1, 20_000_000)?;
         let path = format!("{repo}/{rel}");
         writer.delete_term(Term::from_field_text(index.fields.path_exact, &path));
         let item = PendingText {
@@ -910,6 +912,7 @@ impl TextIndex {
         };
         writer.add_document(passage_doc(&index, &item, &path, &passage))?;
         writer.commit()?;
+        writer.wait_merging_threads()?;
         index.reload()?;
         Ok(())
     }

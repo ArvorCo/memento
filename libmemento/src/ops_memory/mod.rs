@@ -124,18 +124,19 @@ pub fn release_os_memory() {
     }
 }
 
-/// Open a single-threaded Tantivy `IndexWriter`, absorbing Tantivy's brief (<5 ms) async
-/// `SegmentUpdater` thread lock-release tail after a previous writer's `wait_merging_threads()`.
-/// If another thread or process genuinely holds the index lock, still fails promptly (~40 ms).
+/// Open a Tantivy `IndexWriter`, absorbing Tantivy's brief async `SegmentUpdater` thread
+/// lock-release tail after a previous writer's `wait_merging_threads()` (which can stretch to a
+/// few tens of ms under heavy CPU contention). If another thread or process genuinely holds the
+/// index lock, still fails promptly (~80 ms).
 pub fn open_tantivy_writer_with_retry(
     index: &Index,
     num_threads: usize,
     heap_bytes: usize,
 ) -> tantivy::Result<tantivy::IndexWriter> {
-    for attempt in 0..8 {
+    for attempt in 0..16 {
         match index.writer_with_num_threads(num_threads, heap_bytes) {
             Ok(writer) => return Ok(writer),
-            Err(tantivy::TantivyError::LockFailure(kind, msg)) if attempt < 7 => {
+            Err(tantivy::TantivyError::LockFailure(kind, msg)) if attempt < 15 => {
                 let _ = (kind, msg);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -1018,6 +1019,16 @@ impl OpsStore {
         repo: Option<&str>,
         limit: usize,
     ) -> Result<Vec<OpsRecord>> {
+        self.list_offset(kind, repo, 0, limit)
+    }
+
+    pub fn list_offset(
+        &self,
+        kind: Option<OpsKind>,
+        repo: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<OpsRecord>> {
         let guard = self
             .inner
             .lock()
@@ -1039,8 +1050,12 @@ impl OpsStore {
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        out.truncate(limit.clamp(1, 200));
-        Ok(out)
+        let page = out
+            .into_iter()
+            .skip(offset)
+            .take(limit.clamp(1, 200))
+            .collect();
+        Ok(page)
     }
 
     /// Append a local, privacy-safe tool invocation event (NO query/question text is ever logged).
@@ -1803,6 +1818,41 @@ mod tests {
         })?;
         assert!(!rec.id.is_empty());
         assert!(rec_dir.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0440_item6c_ops_list_offset_paginates_deterministically() -> Result<()> {
+        let dir = tempdir()?;
+        let store = OpsStore::open_or_create(dir.path())?;
+        for idx in 0..5usize {
+            store.remember(RememberInput {
+                kind: OpsKind::Decision,
+                title: format!("Decision item {idx}"),
+                content: format!("Body for decision number {idx}."),
+                repo: Some("demo".to_owned()),
+                command: None,
+                error_signature: None,
+                file_path: None,
+                symbol: None,
+                decision_id: None,
+                tags: Vec::new(),
+                fingerprint: None,
+            })?;
+        }
+        let all = store.list(Some(OpsKind::Decision), Some("demo"), 20)?;
+        assert_eq!(all.len(), 5);
+        let p0 = store.list_offset(Some(OpsKind::Decision), Some("demo"), 0, 2)?;
+        let p1 = store.list_offset(Some(OpsKind::Decision), Some("demo"), 2, 2)?;
+        let p2 = store.list_offset(Some(OpsKind::Decision), Some("demo"), 4, 2)?;
+        let p3 = store.list_offset(Some(OpsKind::Decision), Some("demo"), 10, 2)?;
+        assert_eq!(p0.len(), 2);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p2.len(), 1);
+        assert!(p3.is_empty());
+        let combined: Vec<String> = p0.into_iter().chain(p1).chain(p2).map(|r| r.id).collect();
+        let all_ids: Vec<String> = all.into_iter().map(|r| r.id).collect();
+        assert_eq!(combined, all_ids);
         Ok(())
     }
 }

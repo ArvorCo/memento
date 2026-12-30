@@ -156,6 +156,8 @@ pub struct OpsListRequest {
     pub kind: Option<OpsKind>,
     #[serde(default)]
     pub repo: Option<String>,
+    #[serde(default)]
+    pub offset: usize,
     #[serde(default = "default_list_limit")]
     pub limit: usize,
 }
@@ -171,11 +173,13 @@ pub async fn list_post(
     let layer = require_layer(layer)?;
     req.repo = normalize_repo_opt(&layer.code, req.repo);
     let ops = Arc::clone(&layer.ops);
-    tokio::task::spawn_blocking(move || ops.list(req.kind, req.repo.as_deref(), req.limit))
-        .await
-        .map_err(|e| internal_err(e.into()))?
-        .map(Json)
-        .map_err(internal_err)
+    tokio::task::spawn_blocking(move || {
+        ops.list_offset(req.kind, req.repo.as_deref(), req.offset, req.limit)
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map(Json)
+    .map_err(internal_err)
 }
 
 pub async fn stats_get(

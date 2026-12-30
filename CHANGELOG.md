@@ -5,6 +5,62 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.40] - 2026-12-30
+
+### Fixed
+
+- **CI stability & web security audit**:
+  - isolated per-source test cache counters (`SHOW_CACHE_STATS_BY_SRC`) and raised
+    `SHOW_CACHE_MAX_ENTRIES` from `16` to `64` so parallel `cargo test` runs never contend on
+    process-global hit/miss counters or evict another test's cached session
+  - updated `memento-web/package-lock.json` via `npm audit fix` to clear the `minimatch`
+    advisory (`npm audit --audit-level=low` now reports 0 vulnerabilities)
+- **`dbt --vars` YAML multi-word redaction under escaped quotes (`REDACTION_RULE_VERSION = 19`)**:
+  - extended `DBT_VARS_PAIR` so multi-word unquoted YAML values (e.g.
+    `bash -lc "dbt run --vars \"{db_password: P1 P2 P3}\""`) are fully masked up to `,` or `}`
+    across escape depths 0–4 and inside `tool_calls[].input_summary`, including when an earlier
+    pass partially masks the first token
+- **Pre-chunk note redaction & line-aligned chunking**:
+  - redacted full document text via `redact_secrets_preserving_lines` before chunking in
+    `mementod` ingest/sync paths (`import_file`, `import_claude`, `import_codex`,
+    `load_chunks_for_files`, `ingest_text`) and expanded legacy stored spans to full enclosing
+    lines before read-time redaction in `bundle_content`
+  - updated `SmartChunker::sliding_window` to prefer newline boundaries and snap overlap starts
+    to line starts so CLI commands spanning hundreds of lines never split mid-command across
+    chunk boundaries
+- **Ambiguous keyless T3 ↔ native session fusion**:
+  - when a T3 thread lacks `provider_threads` `nativeThreadRef.nativeId`, time-proximity fusion
+    and state propagation now match ONLY when there is a single unique keyless T3 candidate in
+    the window (1-to-1); parallel ambiguous threads leave `parent_session_id` unset instead of
+    cross-linking
+- **Arbitrary-length JSONL lines (> 32 MiB)**:
+  - replaced the 32 MiB hard line ceiling with an O(1)-RAM streaming JSONL stripper
+    (`StreamingJsonlStripper`) for lines above 512 KiB, discarding oversized embedded image/binary
+    strings while preserving turn text and maintaining `sessions list` `turn_count == show
+    total_turns` parity even on 34+ MiB lines
+- **`scripts/install.sh` isolated-home environment isolation**:
+  - passed `MEMENTO_DATA_DIR=$(effective_data_dir)` alongside `HOME=$MEMENTO_INSTALL_HOME` in
+    `run_mcp_cli`, `run_mcp_remove_cmd`, and `verify_installation` so isolated runs never inherit
+    an external host `MEMENTO_DATA_DIR`
+
+### Added
+
+- **T3 `web_search` and `subagent` tool calls & assistant-turn attachment**:
+  - included `web_search` (`patterns`/`title` -> `input_summary`, `results` -> `output_summary`)
+    and `subagent` (`prompt`/`title` -> `input_summary`, `result` -> `output_summary`) in
+    `T3_TOOL_ITEM_TYPES_SQL` and `parse_raw_t3_item` with full secret redaction
+  - attached T3 tool items emitted before the first `assistant_message` of a run to the first
+    assistant turn instead of the preceding user turn (falling back to a user stub only when a
+    run has no assistant messages)
+- **`ops list --offset` pagination**:
+  - added `OpsStore::list_offset`, `offset` on `POST /ops/list`, `--offset` on
+    `memento ops list`, and updated `memento capabilities --json`
+- **Explicit truncation metadata on `sessions show` turns and tool calls**:
+  - added optional `text_chars` and `text_truncated` fields on `SessionTurn` (emitted only when
+    clipped by the 4,000-char turn limit or `--max-chars` budget) and optional `input_truncated`
+    and `output_truncated` fields on `SessionToolCall` (emitted only when clipped by the
+    400-char summary limit)
+
 ## [0.4.39] - 2026-12-30
 
 ### Fixed
@@ -469,484 +525,16 @@ All notable changes to Memento are documented here. The project follows
   timestamps take precedence over filesystem `mtime` instead of being overridden whenever a file
   copy or sync touches `mtime`
 
-## [0.4.25] - 2026-12-27
-
-### Fixed
-
-- made `scripts/test-target-guard.sh` portable across Linux (`dash` `/bin/sh`) and macOS (`zsh`/`bash`)
-  so the multi-platform release workflow and Homebrew tap publish all `0.4.24` disk, index, and
-  log-rotation optimizations cleanly
-
-## [0.4.24] - 2026-12-27
-
-### Added
-
-- added `scripts/target-guard.sh` (+ `make target-guard` / `make target-guard-test`, invoked at the
-  end of `make release-check`) to prevent unbounded Cargo `target/` growth by cleaning only when
-  size exceeds 30 GiB and no active `cargo`/`rustc` process is running
-- added informative per-project file counts, source byte totals, and Tantivy index storage
-  summaries to `/status` and `memento status` (`indexed_projects` and `index_storage`, additive
-  optional JSON fields; deduplicates files shared between code and text indexes)
-- added bounded log rotation (`3 × 20 MiB` by default, configurable via `MEMENTO_LOG_MAX_BYTES`
-  and `MEMENTO_LOG_BACKUPS`) and optional `--log-file` / `MEMENTO_LOG_FILE` output in `mementod`,
-  including safe in-place copy-truncate rotation for `launchd.log`
-
-### Changed
-
-- configured `[profile.dev]` with `debug = "line-tables-only"` and `[profile.dev.package."*"]`
-  with `debug = false`, and set `CARGO_INCREMENTAL ?= 0` in `Makefile` to curb dev build disk
-  growth while preserving file/line backtraces
-- changed the default `mementod` tracing filter from `info` to `info,lopdf=error,pdf_extract=error`
-  (preserving `RUST_LOG` as top priority) to eliminate multi-million-line PDF parser warning spam
-- switched `unfolded_copy` and `tags_text` in the vault and passage indexes to `WithFreqs` (zero
-  `.pos` overhead) and restricted `unfolded_copy` to non-ASCII tokens (avoiding ASCII duplication
-  with `body`), intersecting folded positional phrases with `unfolded_copy` terms to preserve exact
-  accent-sensitive ranking with zero retrieval loss; bumped `NOTES_VERSION` and passage
-  `FORMAT_VERSION` to `6` for automatic migration via `replace_older_layout`
-
-### Fixed
-
-- prevented `TextIndex::open()` (`code/texts`) from discarding existing project document indexes on
-  reads when `REDACTION_RULE_VERSION` advances; reads now keep serving all indexed projects with
-  full defense-in-depth redaction while targeted in-place migration rewrites only affected
-  documents and runs Tantivy orphan GC
-- applied `compact_merge_policy()` and post-migration orphan GC in `migrate_stale_redaction_repos`,
-  and logged background vault upgrade errors instead of silently ignoring them
-
-## [0.4.23] - 2026-12-27
-
-### Fixed
-
-- fixed a regression in `ldappasswd`, `keytool`, `jarsigner`, and `snmpwalk`/`snmp*` where a
-  stray quote in the outer command-span regex caused double-quoted credential arguments
-  (`-s "SECRET"`, `-storepass "SECRET"`, `-A "SECRET"`) to be skipped
-- eliminated first-call stale secret leaks on session upgrades with 60+ sessions (`sessions list`,
-  `sessions search`, and `preflight`) by re-parsing small JSONL/Markdown hits directly from disk
-  within an 80 ms budget while `is_redaction_outdated()` is active and withholding unverified
-  stale titles/summaries for any remaining hits until background refresh completes
-- supported quotes around only the password after `user:` or `user/` across CLI pair rules
-  (`secretsdump.py`, `wmiexec.py`, `impacket-*`, `http --auth`, `curl -u`, `etcdctl --user`,
-  `wfuzz --basic`, `sqlplus`, `smbclient -U`, `chpasswd`, `skopeo`, and `lftp`), plus direct
-  token arguments on `gh auth login --with-token` and quoted values in `"wifi: ..., senha \"...\""`
-- masked quoted secret values containing spaces across all named secret keys (`API_KEY_PROD="..."`,
-  `SECRET_KEY_2="..."`, `STRIPE_TOKEN="..."`, `JWT_SIGNING_KEY="..."`, `client_secret_v3: "..."`),
-  short truncated unclosed quotes at end-of-line (`DB_PASSWORD='ZxA…`), and multi-word unquoted
-  values inside `dbt --vars 'pw: ...'`
-
-### Security
-
-- expanded secret redaction to 13 additional formats (tested unquoted, single-quoted, and
-  double-quoted, with 3+ innocent controls, 4-separator repetition, and 0–240 char prefixes) and
-  bumped `REDACTION_RULE_VERSION` to `10`: `"troque a senha para ..."`, `"a senha voltou a ser ..."`,
-  `twine upload -p ...`, `skopeo copy --creds app:...`, `ansible-vault encrypt_string ...`,
-  `impacket-getTGT dom/app:...`, `GetNPUsers.py dom/app:...`, `lftp -u app,...`, `ncftp -p ...`,
-  `keepassxc-cli ... <<< ...`, `cryptsetup ... <<< ...`, `expect -c 'send "...\r"'`, and
-  `rsync --password-file=<(echo ...)` (plus Tcl `$env(VAR)` reference recognition)
-
-### Performance
-
-- added automatic Tantivy orphan-segment garbage collection (`gc_tantivy_index_dir`, reclaiming
-  both `.managed.json`-tracked and untracked orphaned segments safely under the exclusive writer
-  lock, including on no-op refreshes and startup) and tuned `LogMergePolicy`
-  (`min_num_segments = 6`, `del_docs_ratio_before_merge = 0.20`) across vault, code, passages, and
-  session indexes
-
-## [0.4.22] - 2026-12-27
-
-### Fixed
-
-- redacted code snippets, signatures, doc comments, and compact body digests in `code_memory`
-  BEFORE truncating lines with `…` or capping character counts so long lines (e.g. 100–240 chars
-  before a quoted credential) never lose their closing quote before redaction; also made quoted
-  credential rules mask through end-of-line when a quote is unclosed
-- upgraded `ldappasswd` redaction to a two-level quote-aware command span so multiple credential
-  flags (`-a`, `-s`, `-w`) on the same command line are all masked
-- added quote-position and escaping support across CLI secret rules: whole-option quotes
-  (`xfreerdp '/p:...'` and `xfreerdp "/p:..."`), backslash-escaped double quotes (`\"`) and
-  POSIX-escaped single quotes (`'\''`) inside `curl -u`, `http --auth`, and other quoted CLI
-  credentials, `@` inside `sqlplus` and Impacket passwords, and unquoted `printf %s` format
-  arguments in `--password-command`
-- eliminated 5 prose false positives (`mosquitto_passwd -b needs three values`,
-  `rabbitmqctl add_user creates the user`, `troquei a senha do banco, a nova é melhor`,
-  `htpasswd -b takes the password`, and `openssl enc -k means the key`) while preserving masking
-  of common-word passwords such as `ldapsearch -D cn=a -w primavera -b x`
-- refreshed matched stale vault notes directly from disk during the brief background upgrade
-  window (`outdated_refresh_plan`) so even prior-version escaped-quote artifacts never leak on
-  the very first `search` or `preflight` call
-
-### Security
-
-- expanded secret redaction to 18 additional formats (with 3+ innocent phrase controls, same-line
-  repetition across 4 separators, and 0–240 char prefix coverage) and bumped
-  `REDACTION_RULE_VERSION` to `9`: `SUPABASE_SERVICE_ROLE=...`, `mongodump` (and sibling MongoDB
-  tools) `-p`, `"a senha foi trocada, use ..."`, `psql -W`, `etcdctl --user app:...`,
-  `az sql server create ... -p`, `hydra`/`medusa`/`patator -p`, `ncrack --pass` (leaving `-P`
-  wordlist files intact), `wfuzz --basic`/`--ntlm`/`--digest app:...`, Impacket `.py` scripts
-  (`wmiexec.py`, `secretsdump.py`, etc.), `kinit`/`passwd`/`smbpasswd`/`vncpasswd ... <<< ...`,
-  `chpasswd <<< app:...`, `ipmitool -P`, `snmpwalk`/`snmp*` `-A` and `-X` (multi-flag same line),
-  and `dbt --vars 'pw: ...'`
-
-## [0.4.21] - 2026-12-27
-
-### Fixed
-
-- closed a first-call upgrade edge case where quoted credentials partially masked by older
-  versions (e.g. `curl -u 'admin:[REDACTED_SECRET];tail'`, `http --auth 'app:[REDACTED_SECRET] & tail'`,
-  or `restic --password-command 'echo [REDACTED_SECRET];tail'` stored by `0.4.19`) were skipped
-  during read-time re-redaction because `is_reference` matched any string starting with `[redacted`;
-  now only complete `[REDACTED...]` placeholders are treated as already masked
-
-## [0.4.20] - 2026-12-27
-
-### Fixed
-
-- made quote-bearing CLI credential redaction (`curl -u`, `http --auth`, `smbclient -U`,
-  `restic --password-command`, `impacket-*`, and `sqlplus`) quote-aware across single and double
-  quotes so passwords containing spaces, `;`, or `&` inside quotes (e.g.,
-  `curl -u 'admin:abc;def' url`, `restic --password-command 'echo abc & def'`) are masked all
-  the way to the closing quote instead of stopping at the first shell separator
-- prevented false redaction on CLI flag documentation prose (such as
-  `ldapsearch -w reads the password` or `evil-winrm -p accepts the password`) by detecting
-  unquoted documentation verbs followed by prose articles/prepositions
-
-### Security
-
-- expanded secret redaction to 18 additional credential formats (with 3+ innocent phrase controls
-  and same-line repetition coverage per format) and bumped `REDACTION_RULE_VERSION` to `8`:
-  `evil-winrm -p`, `crackmapexec`/`cme`/`nxc`/`netexec -p`, `rdesktop -p`, `cqlsh -p`,
-  `smbmap -p`, `useradd`/`usermod -p`, `security add-generic-password -w` (plus
-  `add-internet-password`/`unlock-keychain`/`set-keychain-password`, leaving
-  `find-generic-password -w` intact), `ldappasswd -s`/`-a`, `mosquitto_passwd -b`,
-  `rabbitmqctl add_user`/`change_password`, `op signin ... <<<` (and `echo ... | op signin`),
-  `networksetup -setairportnetwork`, `sqlplus app/...@db`, `xfreerdp /p:...`,
-  colon/comma-bridged change clauses (`a senha mudou: agora é ...`,
-  `troquei a senha do banco, a nova é ...`), `service_role do supabase: ...`, and `chave anon: ...`
-
-## [0.4.19] - 2026-12-26
-
-### Fixed
-
-- fixed greedy command/SQL regex spans across 15+ CLI and SQL redaction rules (`sqlcmd -P`,
-  `mysql -p`, `mongosh -p`, `docker login -p`, `redis-cli -a`, `curl -u`, `http --auth`,
-  `openssl -k`, `sshpass -p`, `ssh-keygen -N`, `zip -P`, `unzip -P`, `sudo -S <<<`,
-  `GRANT ... IDENTIFIED BY`, `7z -p`, `smbclient -U`, `echo ... | ...`) by switching inter-token
-  gaps to lazy quantifiers (`{0,N}?`), so repeated credentials on the same line separated by
-  ` e depois `, ` · `, ` && `, `, `, or `; ` are all redacted
-- prevented stale pre-upgrade leaks during the first moments after daemon startup: `OpsLayer::open`
-  now starts outdated session `REDACTION_RULE_VERSION` upgrades immediately on daemon boot,
-  on-read session masking covers repeated commands in `U: ... · A: ...` summaries, `VaultIndex::excerpts`
-  redacts full `title` and outdated `body` text *before* Tantivy slices fragments or injects
-  highlight markers (`\u{f}`/`\u{e}`), and `MementoManager::get_document` also redacts document
-  titles on read
-
-### Security
-
-- expanded secret redaction to 9 additional credential formats (with 3+ innocent phrase controls
-  and same-line repetition tests per format) and bumped `REDACTION_RULE_VERSION` to `7`:
-  `net user app ... /add`, `restic --password-command 'echo ...'` (and generic `--password-command`
-  with `echo`/`printf`), `htpasswd -b`/`-nb`, `mosquitto_pub`/`mosquitto_sub` `-P`/`--pw`,
-  `ldapsearch`/`ldap*` `-w`, `impacket-*` `[domain/]user:pass@host`, `gpg --passphrase ...`,
-  comma-bridged change clauses (`minha senha do banco mudou, agora é ...`), and extended key
-  modifiers (`anon key do supabase: ...`, `service role key do supabase: ...`)
-
-## [0.4.18] - 2026-12-26
-
-### Fixed
-
-- moved large-vault (> 500 notes) `REDACTION_RULE_VERSION` refreshes in `mementod`'s `Hybrid`
-  vault search layer to a coalesced background thread (while small vaults <= 500 notes still
-  refresh synchronously and all reads apply defense-in-depth redaction) so `mementod` binds its
-  Unix socket in under a second even after upgrading machines with 20,000+ vault notes
-
-## [0.4.17] - 2026-12-26
-
-### Fixed
-
-- moved large multi-repository `CodeStore` `REDACTION_RULE_VERSION` migrations (> 1,500 stale
-  symbols) off the `mementod` startup path into a low-memory per-repo / per-file background
-  thread (O(1) file RAM, 512 KB per-file cap) with defense-in-depth redaction on `CodeHit`
-  metadata reads so `mementod` binds its Unix socket immediately after upgrading machines with
-  dozens of indexed repositories
-
-## [0.4.16] - 2026-12-26
-
-### Fixed
-
-- added a shared monotonic `REDACTION_RULE_VERSION` across vault graph disk caches (bumping
-  magic to `MMVG0004`), vault search indexes (`vault_meta.json`), project text passage indexes
-  (`text_meta.json`), session metadata (`sessions_meta.json`), and code repository metadata
-  (`repo_meta.json`) so upgrading Memento automatically refreshes stale cached text, note
-  titles, and session summaries without recomputing dense embeddings or requiring `--no-cache`
-  or manual re-indexing
-- preserved UI guidance phrases like `passphrase: leave empty`, `passphrase: leave blank`, and
-  `frase secreta: deixe em branco` from false secret redaction while continuing to redact real
-  multi-word passphrases
-- expanded the short-query technical glossary (`excluir modelo baixado`, `validar formulário`,
-  `cola de trabajos`, plus post-noun adjective reordering) and shielded `downloads` plus
-  Romance software nouns (`fila`/`cola` -> `queue`, `pruebas` -> `tests`) before MarianMT so
-  longer queries like `onde a fila de downloads é limitada` translate accurately
-  (`Where is the queue of downloads limited?`)
-
-### Security
-
-- expanded secret redaction to 9 additional credential formats (with 3+ innocent phrase
-  controls per format): `LDAP_BIND_PW=...` (and contextual `*pw` variables), driver-qualified
-  database URLs (`mysql+pymysql://...`, `postgresql+asyncpg://...`), `keytool`/`jarsigner`
-  password flags (`-storepass`, `-keypass`, etc.), `sqlcmd`/`bcp` `-P`, `rclone obscure`,
-  Doppler tokens (`dp.st....`), Windows `net use` passwords (before and after `/user:`),
-  space-separated `senha <secret>` (`wifi: rede Casa, senha ...`), and physical/entry numeric
-  codes (`o código do alarme é 123456`, `código do portão`)
-- added redaction for edge-case Python credential literals: multi-argument secret constructors
-  (`Credential("app", "literal")`, preserving the 1st label argument), typed secret dictionary
-  values (`dict[str, Credential] = {"a": "literal"}`, preserving keys and non-secret dicts),
-  and Python f-string/byte-string constructor literals (`SecretStr(f"literal")`,
-  `SecretStr(b"literal")`, while preserving pure interpolations like `SecretStr(f"{env_secret}")`)
-
-## [0.4.15] - 2026-12-26
-
-### Fixed
-
-- eliminated false secret redaction regressions on ordinary text and Markdown tables
-  (`second pass: remove dead code`, `first pass: tokenize input`,
-  `new password -> confirm password`, `frase secreta: opcional`,
-  `| suite | pass | fail |` with `todas`, and `| tabela | chave |` with `id_pedido`) by
-  requiring credential-like entropy on ambiguous bare `pass`, `chave`, and `->` targets,
-  guarding ordinal/stage modifiers before `pass`, and joining session `summary` lines with
-  ` · ` instead of ` | ` so Markdown tables never bleed into adjacent reply turns
-- preserved Python forward-reference (`credential: "Credential" = load()`) and dotted
-  module-qualified (`credential: models.Credential = models.load()`) type annotations while
-  redacting hardcoded string literals inside typed forward-ref assignments, PascalCase
-  constructors (`Credential("...")`, `SecretStr("...")`), and container literals
-  (`list[Credential] = ["..."]`) without falsely masking lowercase env/config getters
-- added a fast deterministic short-query technical glossary before MarianMT so short PT/ES/FR
-  queries (`mover arquivo`, `limite de tokens`, `fila de jobs`, `erro de login`,
-  `tamanho do buffer`, `ejecutar pruebas`, `excluir sessão`, `validar token`) translate
-  faithfully without NMT hallucinations, shielded `login` and `buffer` for longer queries, and
-  kept English phrases (`social login`, `si units`) untranslated
-
-### Security
-
-- expanded secret redaction to 20 additional credential formats (with 3+ innocent phrase
-  controls per format): password-only URLs (`redis://:...@host`), broker/automation secrets
-  (`MQTT_PASS=...`, `RABBITMQ_DEFAULT_PASS=...`, `ansible_become_pass: ...`), CLI login and
-  archive/key/vault flags (`az login ... -p ...`, `npm config set //registry.../:_authToken ...`,
-  `unzip -P ...`, `7z x -p...`, `ssh-keygen -N ...`, `smbclient -U user%...`, `vault login ...`),
-  `.netrc` entries (`machine ... login ... password ...`), sensitive `Cookie:`/`Set-Cookie:`
-  session/auth values, SQL `CREATE/ALTER USER ... IDENTIFIED BY '...'`, Spanish
-  `la clave del wifi es ...`, `my pass is ...`, multi-word `passphrase: ...`, persistence
-  verbs (`a senha continua ...`), comma-separated chat credentials (`anota aí a senha, ...`),
-  `código 2FA: ...`, and multi-line XML `<setting name="..."><value>...</value></setting>`
-  inside `#`/`//` comments; bumped `NOTES_VERSION` and passage `FORMAT_VERSION` to `5`
-
-## [0.4.14] - 2026-12-26
-
-### Fixed
-
-- restored and expanded short Portuguese/Spanish query translation detection so queries with
-  Romance connectors (`de`, `da`, `del`, contextual `do`/`no`, `em`, `na`, `ao`), Romance
-  infinitive verbs (`abrir`, `mover`, `cancelar`, `ler`, `copiar`, `-ar`/`-ir` verbs), or
-  unambiguous Romance UI/code nouns (`arquivo`, `erro`, `tarefa`, `ajustes`, `rede`, `texto`,
-  `servidor`, `disco`, `fila`, `limite`, `formato`) translate cleanly via the local Romance
-  model (`opus-mt-ROMANCE-en`), while keeping English queries (`cancel download`, `open file`,
-  `network error`, `parse config`, `parse doc comment`, and English tech stacks) untranslated
-- prevented false secret redaction on single-word PascalCase type annotations (such as Python
-  `credential: Credential = load()`, `credential: Optional[Credential] = load()`, and
-  `credential: list[Credential] = []`) while still masking real literal values assigned to
-  typed credential declarations (`credential: Credential = "RealLiteralSecret99"`)
-
-### Security
-
-- expanded secret redaction across sessions, code snippets, notes, CSV/Markdown tables,
-  vault graphs, and preflight to cover `aws configure set <secret>`, `ftp://`/`sftp://` and
-  additional protocol URLs with embedded credentials, `<service>_AUTH=...` (such as
-  `REDIS_AUTH=...`), piped stdin credentials (`echo ... | docker login --password-stdin`),
-  here-string credentials (`sudo -S <<< ...`), nested XML `<setting name="..."><value>...</value></setting>`,
-  bare attribute pairs (`setting name="ApiKey" value="..."`), bare `pass: ...` (without
-  masking test counts/percentages), space-separated `psw ...`, arrow separators
-  (`senha do banco -> ...`, `new password -> ...`), modal copula linkers
-  (`the api key should be ...`), 4–12 digit PINs (`o pin do cofre é 123456`, `PIN: 1234`),
-  `código de acesso: ...`, `chave ssh: ...`, multi-word `frase secreta: ...`, and Markdown/CSV
-  table columns named `chave` (while preserving `chave | valor` lookup tables); bumped
-  `NOTES_VERSION` and passage `FORMAT_VERSION` to `4` so existing indexes refresh cleanly
-
-## [0.4.13] - 2026-12-25
-
-### Security
-
-- expanded secret redaction across sessions, code snippets, notes, and preflight to cover
-  bare backticked passwords without a verb (`senha \`...\``), compound secret variable names
-  (`PGPASSWORD=...`, `PIN_COFRE=...` including 4+ digit PINs), Windows `setx <SECRET> ...`,
-  `chave do wifi: ...`, `credencial: ...`, Portuguese/English password change sentences
-  (`a nova senha ficou ...`, `troquei a senha para ...`, `the password was changed to ...`),
-  `docker login -u ... -p ...`, `http --auth user:...`, `openssl enc -k ...`, and XML
-  key/value attributes (`<add key="DbPassword" value="..."/>`); bumped `NOTES_VERSION` and
-  Claude/Codex session parser stamps so existing indexes refresh cleanly
-- prevented false redaction on PascalCase type annotations and scoped code calls/paths
-  (`token: CancellationToken`, `password: PasswordField`,
-  `let token = CancellationToken::new()`, `let password = rpassword::read_password()?`)
-  across both named-secret and prose-secret redaction passes
-
-### Fixed
-
-- calibrated `low_confidence` dense similarity threshold smoothly for smaller repositories
-  (`<10k` symbols), checked lexical agreement across the top 3 candidates, and preserved
-  caller-requested large limits (`--limit 50`) while still emitting `low_confidence: true`
-  and keeping compact 3-hit capping for default/small limits (`<= 10`)
-- prevented English technical keyword queries (such as
-  `"kubernetes ingress nginx helm chart"`) from triggering local translation when pure ASCII
-  queries contain no non-English function words or morphological markers
-
-## [0.4.12] - 2026-12-25
-
-### Security
-
-- secret redaction now masks credentials across Markdown tables in sessions (before newline
-  flattening), numbered/commented and inline-escaped code snippets, suffixed secret variable
-  names (`MINHA_APP_SECRET_KEY_V2`, `client_secret_v3`, `PASSWORD_DB`, `SENHA_BANCO`,
-  `DATABASE_PASS`, `CHAVE_PRIVADA_APP`), Portuguese/English natural-language complements and
-  backtick-quoted values, CLI secret flags (`mysql -p`, `sshpass -p`, `curl -u`,
-  `redis-cli -a`), and XML/HTML secret tags (`<password>...</password>`), while bumping the
-  vault notes and Claude session stamps so existing indexes refresh cleanly
-- code declarations and UI validation text without real secrets (`let password: String`,
-  `pub password: Option<String>`, `api_key: Option<String>`, `password = getpass()`,
-  `"senha: obrigatória"`) are no longer falsely masked, and real assignments preserve the
-  variable name (`password = [REDACTED_SECRET]`)
-
-### Fixed
-
-- `is_test` path classification is now versioned (`test_rule_version`) on `RepoMeta` and
-  migrated in place across Tantivy and `vectors.bin` on open without re-embedding any
-  vectors; `scripts/contracts/*` reference clients remain searchable in Top-50 (with gentle
-  downranking instead of blanket test exclusion), while filename-based test/probe patterns
-  stay classified as tests
-- Portuguese code search on large (`>15k`-symbol) repositories now shields technical tokens,
-  acronyms, filenames, and software loanwords with non-colliding prime placeholders around
-  local MarianMT translation, formats Romance interrogatives cleanly for translation,
-  recognizes dotted filenames/members as identifiers, eliminates the dense-vector cliff via
-  targeted candidate `score_ids`, and balances dual-leg cosine alignment automatically
-- `low_confidence` is always emitted in `code search --json` responses (including `false`),
-  and Qwen3 out-of-domain threshold calibration flags unrelated queries with
-  `low_confidence: true` and caps results to 3 candidates
-- Claude session titles wrapped in `<pasted_content id="...">...</pasted_content ...>` are
-  unwrapped cleanly while preserving the prompt text
-- searches run immediately after `models download` skip cold query embedding while target
-  repositories still have zero dense vectors (while still triggering background vector
-  backfill), and background backfill yields immediately after cold model load when a live
-  query is waiting
-
-## [0.4.11] - 2026-12-25
-
-### Fixed
-
-- a daemon whose data directory was deleted stayed open forever, unreachable, beside the one
-  in use. It now closes itself within 30 seconds, also when another daemon took over a new
-  directory with the same name
-
-## [0.4.10] - 2026-12-25
-
-### Security
-
-- credentials in notes no longer reach a search: they are masked before a note enters the
-  index, and in the answers and documents that the daemon returns. The next
-  `memento search index` reads every note again and replaces the index at once; the notes
-  themselves are not changed
-- passwords are also masked in Markdown tables and in sentences ("the password is ...",
-  "a senha do wifi é ..."). The document index of the projects is built again on the next
-  `memento code index`
-- commands, fixes, and cached tool output stored under older rules are masked when loaded
-
-### Fixed
-
-- a vault index made by an older version kept its old layout forever, without the fields that
-  match inflected words and accents. It is now made anew in the current layout, while
-  searches keep using the old one
-
-## [0.4.9] - 2026-12-25
-
-### Security
-
-- credentials are now masked whatever surrounds their name (`STRIPE_SECRET_KEY`,
-  `dbPassword`, `AWS_SECRET_ACCESS_KEY`, `senha`), in the columns of a table and as
-  whole JSON values; Stripe, Supabase, GitLab, npm, SendGrid, and Telegram keys and
-  JSON Web Tokens are recognized without a name. The document index of the projects is
-  discarded and built again on the next `memento code index`, because it may hold
-  values that the previous rules let through
-- updated `rmcp`, `serde_json`, `url`, `zstd`, `tokio`, and `rustix` to versions without
-  known advisories
-- the document tools now require Pillow 13 and pypdf 7.2 or later: earlier versions had
-  critical flaws in how they read images and PDFs
-
-### Fixed
-
-- one broken document can no longer hold the index: text extraction stops after
-  120 seconds and character recognition after 600, along with every program they
-  started (`MEMENTO_DOC_TIMEOUT_SECS`)
-- agent sessions kept in SQLite are read without the `sqlite3` program, which Windows
-  and minimal Linux systems do not have; their sessions were silently missing there
-- `vs_corpus` and `vs_orphans` load on Windows, with a lock that works there too
-- the release check installs the published Homebrew formula through a local, trusted tap,
-  as Homebrew no longer accepts loose formula files
-
-## [0.4.8] - 2026-12-25
-
-### Added
-
-- layout-aware PDF reading (`pdf_visuals`, `extract-pdf`) that turns embedded
-  screenshots into cited quotes: X posts, news articles, videos, and other social
-  or official sources, classified from the picture itself and its hyperlink
-- on-device OCR through Apple Vision, with Tesseract as the cross-platform
-  engine and a content-addressed cache
-- publication date and time for each screenshot, decided by repeated readings,
-  URL and weekday evidence, and exact X status timestamps, with a confidence level
-- PDF backgrounds that an exporter cut into pieces are no longer read as pictures,
-  and no date later than the last dated link of a news document is accepted
-- detection and repair of hyperlinks that a PDF attaches to the wrong picture, and
-  of post links whose id does not match the clock printed in the screenshot
-- multi-format document extraction for indexed project directories (`txt`, `md`,
-  `csv`, `tsv`, `json`, `jsonl`, `ipynb`, `yaml`, `toml`, `html`, `xml`, `pdf`,
-  `docx`, `pptx`, `xlsx`, `odt`, `ods`, `odp`, `epub`, `rtf`, and legacy office
-  formats), searchable as multilingual prose beside the code (`memento code search`,
-  `memento_search_code`) or alone with `--kind text`
-- reading of pages merged into one bitmap: framed or linked pictures are told apart
-  from the surrounding prose, which is recovered column by column
-- automatic background dense-vector backfill (`POST /code/backfill` and on first
-  search after `memento models download`) so repos indexed before models were
-  downloaded gain hybrid vectors without manual re-indexing
-
-### Fixed
-
-- `sessions list`, `sessions search`, and `preflight` now respond immediately from
-  the existing index (<500 ms even with multi-GB SQLite databases) and refresh
-  changed session stores incrementally row-by-row in the background with a warning
-- `preflight` stays under 500 ms during initial repository indexing by bounding
-  background embedding micro-batches and launching code/session/pinned lookups in
-  parallel with semantic expansion
-- `sessions search` `low_confidence` now accepts clearly separated top-1 hits and
-  transcript matches while still flagging weak single-word generic overlaps
-- session title cleaning strips Codex `# Context from my IDE setup:` /
-  `<user_action>` wrappers and Claude `Original request` / complementary guidance
-  scaffolding
-- Portuguese code search on large (>15k-symbol) repositories fixes MarianMT
-  `unk_id` corruption, repeat loops, `"como ..."` -> `"as ..."` rewrites,
-  preserved English technical nouns, contract/e2e probe filtering, and demotion of
-  boilerplate constructors (`*.init`, short `default`/`new`, `__init__`,
-  `constructor`) on behavioral questions
-- macOS Intel (`x86_64-apple-darwin`) release binaries are now ad-hoc signed and
-  verified with `codesign --verify --strict`, and Windows `.zip` release archives
-  now emit POSIX `/` path separators
-- projects that hold only documents were written again on every `memento code index`
-  run, because their absent embeddings were taken for a pending backfill
-- a code search over all projects walked every one of them on disk before it
-  answered, which took seconds in a large workspace; projects that do not fit in
-  the 150 ms budget, or are known to be slow to walk, are now checked in the
-  background, at most once a minute
-
 ## Older Releases
 
+Releases `0.4.8` through `0.4.25` have been archived in
+[docs/changelog-archive-0.4.8-0.4.25.md](docs/changelog-archive-0.4.8-0.4.25.md).
 Releases `0.1.0` through `0.3.0` have been archived in
 [docs/changelog-archive-0.1-0.3.md](docs/changelog-archive-0.1-0.3.md).
 
-[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.38...HEAD
+[Unreleased]: https://github.com/ArvorCo/memento/compare/v0.4.40...HEAD
+[0.4.40]: https://github.com/ArvorCo/memento/compare/v0.4.39...v0.4.40
+[0.4.39]: https://github.com/ArvorCo/memento/compare/v0.4.38...v0.4.39
 [0.4.38]: https://github.com/ArvorCo/memento/compare/v0.4.37...v0.4.38
 [0.4.37]: https://github.com/ArvorCo/memento/compare/v0.4.36...v0.4.37
 [0.4.36]: https://github.com/ArvorCo/memento/compare/v0.4.35...v0.4.36

@@ -127,7 +127,30 @@ pub(super) fn bundle_content(
     let content = bundle
         .chunk_indices
         .iter()
-        .map(|idx| chunks[*idx].resolve_content(documents).to_string())
+        .map(|idx| {
+            let ch = &chunks[*idx];
+            // Defense-in-depth for pre-0.4.40 stores whose `canonical_text` was chunked before
+            // redaction: expand span slices to full enclosing lines before running redaction so
+            // CLI triggers (e.g. `curl -u`) at the start of a split line are never dropped.
+            if ch.content.is_empty() {
+                if let (Some(doc), Some(span)) = (documents.get(&ch.doc_id), ch.span) {
+                    if span.start <= span.end && span.end <= doc.canonical_text.len() {
+                        let line_start = doc.canonical_text[..span.start]
+                            .rfind('\n')
+                            .map_or(0, |p| p + 1);
+                        let line_end = doc.canonical_text[span.end..]
+                            .find('\n')
+                            .map_or(doc.canonical_text.len(), |rel| span.end + rel);
+                        if doc.canonical_text.is_char_boundary(line_start)
+                            && doc.canonical_text.is_char_boundary(line_end)
+                        {
+                            return redact_secrets(&doc.canonical_text[line_start..line_end]).0;
+                        }
+                    }
+                }
+            }
+            redact_secrets(ch.resolve_content(documents)).0
+        })
         .collect::<Vec<_>>()
         .join("\n\n");
     redact_secrets(&clean_retrieval_text(&content)).0

@@ -23,7 +23,7 @@ for command_name in memento mementod memento-mcp codex claude openclaw; do
   cat >"$command_path" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'HOME=%s %s' "${HOME:-UNSET}" "$(basename "$0")" >>"$MEMENTO_TEST_LOG"
+printf 'HOME=%s DATA_DIR=%s %s' "${HOME:-UNSET}" "${MEMENTO_DATA_DIR:-UNSET}" "$(basename "$0")" >>"$MEMENTO_TEST_LOG"
 printf ' %s' "$@" >>"$MEMENTO_TEST_LOG"
 printf '\n' >>"$MEMENTO_TEST_LOG"
 if [[ "${1:-}" == "--version" ]]; then
@@ -40,7 +40,13 @@ export MEMENTO_TEST_LOG="$memento_test_log"
 export OPENCLAW_STATE_DIR="$memento_test_temp/openclaw"
 export PATH="$memento_test_fake_bin:$PATH"
 
-"$memento_test_root/scripts/install.sh" \
+# Item 5 (0.4.40): Even when the caller's environment exports an outside MEMENTO_DATA_DIR,
+# isolated MEMENTO_INSTALL_HOME MUST pass MEMENTO_DATA_DIR=$MEMENTO_INSTALL_HOME/.memento
+# (never leaking the host's outside MEMENTO_DATA_DIR into codex/claude/openclaw env).
+memento_item5_outside_data="$memento_test_temp/outside-mcp-data"
+mkdir -p "$memento_item5_outside_data"
+MEMENTO_DATA_DIR="$memento_item5_outside_data" \
+  "$memento_test_root/scripts/install.sh" \
   --program skip \
   --agent all \
   --integration both \
@@ -50,16 +56,21 @@ export PATH="$memento_test_fake_bin:$PATH"
 test -f "$memento_test_home/.agents/skills/memento-runtime/SKILL.md"
 test -f "$memento_test_home/.claude/skills/memento-runtime/SKILL.md"
 test -f "$OPENCLAW_STATE_DIR/skills/memento-runtime/SKILL.md"
-# Item 7a (0.4.39): isolated MEMENTO_INSTALL_HOME must run agent MCP CLIs with
-# HOME=$MEMENTO_INSTALL_HOME (never real $HOME) and pass --env MEMENTO_DATA_DIR=...
-grep -F "HOME=$memento_test_home codex mcp remove memento" "$memento_test_log" >/dev/null
-grep -F "HOME=$memento_test_home codex mcp add --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
+if grep -F "DATA_DIR=$memento_item5_outside_data" "$memento_test_log" >/dev/null; then
+  printf 'FAIL (Item 5): isolated MCP CLI inherited outside MEMENTO_DATA_DIR:\n' >&2
+  cat "$memento_test_log" >&2
+  exit 1
+fi
+# Item 7a (0.4.39) + Item 5 (0.4.40): isolated MEMENTO_INSTALL_HOME must run agent MCP CLIs with
+# HOME=$MEMENTO_INSTALL_HOME and MEMENTO_DATA_DIR=$MEMENTO_INSTALL_HOME/.memento in env.
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento codex mcp remove memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento codex mcp add --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
   "$memento_test_log" >/dev/null
-grep -F "HOME=$memento_test_home claude mcp remove --scope user memento" "$memento_test_log" >/dev/null
-grep -F "HOME=$memento_test_home claude mcp add --transport stdio --scope user --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento claude mcp remove --scope user memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento claude mcp add --transport stdio --scope user --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
   "$memento_test_log" >/dev/null
-grep -F "HOME=$memento_test_home openclaw mcp unset memento" "$memento_test_log" >/dev/null
-grep -F "HOME=$memento_test_home openclaw mcp add memento --command $memento_test_fake_bin/memento-mcp --env MEMENTO_DATA_DIR=$memento_test_home/.memento --no-probe" \
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento openclaw mcp unset memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home DATA_DIR=$memento_test_home/.memento openclaw mcp add memento --command $memento_test_fake_bin/memento-mcp --env MEMENTO_DATA_DIR=$memento_test_home/.memento --no-probe" \
   "$memento_test_log" >/dev/null
 
 : >"$memento_test_log"

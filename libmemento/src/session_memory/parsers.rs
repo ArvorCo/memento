@@ -29,24 +29,306 @@ const MAX_DISTILLED_CHARS: usize = 12_000;
 /// Fast-path line length threshold (512 KiB). Lines up to this size parse directly without
 /// pre-stripping embedded images or giant strings.
 pub(super) const MAX_LINE_BYTES: usize = 512 * 1024;
-/// Hard OOM safety cap per JSONL line (32 MiB) so multi-megabyte pasted screenshots in
-/// `input_image` / `image` / `tool_result` lines are stripped and kept instead of dropping turns.
-pub(super) const MAX_JSONL_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on the *stripped* JSON output emitted by [`StreamingJsonlStripper`] (4 MiB) so
+/// arbitrarily large JSONL lines (34+ MiB pasted screenshots, giant tool outputs) stream through
+/// in O(1) RAM while pathological non-string structural garbage still cannot OOM the daemon.
+const MAX_STRIPPED_JSONL_BYTES: usize = 4 * 1024 * 1024;
 const OVERSIZED_JSON_BLOB_THRESHOLD: usize = 8 * 1024;
 const MAX_OVERSIZED_JSON_TEXT_BYTES: usize = 32 * 1024;
 const MAX_TURNS_PER_SESSION: usize = 60;
 
-/// Read the next line from `reader` into a reused `buf`, stopping growth at `MAX_JSONL_LINE_BYTES`
-/// and draining to `\n` if exceeded so corrupt gigabyte lines cannot OOM the daemon.
-/// Returns `Ok(None)` at EOF, `Ok(Some(false))` if the line exceeded `MAX_JSONL_LINE_BYTES`, or
-/// `Ok(Some(true))` when the line bytes (without trailing `\r\n`) are ready in `buf`.
+enum StreamStripState {
+    Outside,
+    /// Just closed a short JSON string; inspecting following bytes (after optional whitespace) to
+    /// see if `:` follows (meaning the string was an object key name).
+    AfterShortString {
+        key_candidate: String,
+    },
+    /// Inside a JSON string literal `"..."`.
+    InString {
+        escaped: bool,
+        captured: Vec<u8>,
+        total_bytes: usize,
+        discard_as_binary: bool,
+    },
+}
+
+/// Streaming single-pass JSON string-blob stripper that consumes raw JSONL line chunks of
+/// arbitrary size (34+ MiB pasted screenshots, 100+ MiB tool outputs) in O(1) memory, dropping
+/// oversized image/binary string values to `""` and safely clipping giant text strings to 32 KiB
+/// while preserving all surrounding JSON structure and small text fields intact.
+struct StreamingJsonlStripper {
+    out: Vec<u8>,
+    state: StreamStripState,
+    last_key: Option<String>,
+    in_key_array: bool,
+    overflowed: bool,
+}
+
+impl StreamingJsonlStripper {
+    fn new() -> Self {
+        Self {
+            out: Vec::with_capacity(64 * 1024),
+            state: StreamStripState::Outside,
+            last_key: None,
+            in_key_array: false,
+            overflowed: false,
+        }
+    }
+
+    fn emit_slice(&mut self, s: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        if self.out.len() + s.len() > MAX_STRIPPED_JSONL_BYTES {
+            self.overflowed = true;
+            self.out.clear();
+            return;
+        }
+        self.out.extend_from_slice(s);
+    }
+
+    fn emit_byte(&mut self, b: u8) {
+        if self.overflowed {
+            return;
+        }
+        if self.out.len() >= MAX_STRIPPED_JSONL_BYTES {
+            self.overflowed = true;
+            self.out.clear();
+            return;
+        }
+        self.out.push(b);
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.overflowed {
+            return;
+        }
+        let mut i = 0usize;
+        while i < chunk.len() && !self.overflowed {
+            match &mut self.state {
+                StreamStripState::Outside => {
+                    // Fast-copy structural bytes up to the next `"`, `[`, `]`, `{`, `}`, `,`
+                    let b = chunk[i];
+                    if b == b'"' {
+                        self.state = StreamStripState::InString {
+                            escaped: false,
+                            captured: Vec::with_capacity(256),
+                            total_bytes: 0,
+                            discard_as_binary: false,
+                        };
+                        i += 1;
+                    } else {
+                        match b {
+                            b'[' => {
+                                if self.last_key.is_some() {
+                                    self.in_key_array = true;
+                                }
+                            }
+                            b']' => {
+                                self.in_key_array = false;
+                                self.last_key = None;
+                            }
+                            b'{' | b'}' => {
+                                self.in_key_array = false;
+                                self.last_key = None;
+                            }
+                            b',' if !self.in_key_array => {
+                                self.last_key = None;
+                            }
+                            _ => {}
+                        }
+                        self.emit_byte(b);
+                        i += 1;
+                    }
+                }
+                StreamStripState::AfterShortString { .. } => {
+                    let b = chunk[i];
+                    if b.is_ascii_whitespace() {
+                        self.emit_byte(b);
+                        i += 1;
+                    } else {
+                        let prev = std::mem::replace(&mut self.state, StreamStripState::Outside);
+                        if let StreamStripState::AfterShortString { key_candidate } = prev {
+                            if b == b':' {
+                                self.last_key = Some(key_candidate);
+                                self.in_key_array = false;
+                                self.emit_byte(b);
+                                i += 1;
+                            }
+                            // Else leave `i` unchanged so `Outside` processes `b`
+                        }
+                    }
+                }
+                StreamStripState::InString {
+                    escaped,
+                    captured,
+                    total_bytes,
+                    discard_as_binary,
+                } => {
+                    // Fast inner scan for giant strings once we either discarded them as binary or
+                    // already captured our 32 KiB text prefix: scan at slice speed for `\` or `"`.
+                    if *discard_as_binary || *total_bytes >= MAX_OVERSIZED_JSON_TEXT_BYTES {
+                        if *escaped {
+                            *escaped = false;
+                            *total_bytes += 1;
+                            i += 1;
+                            continue;
+                        }
+                        let rest = &chunk[i..];
+                        if let Some(rel) = rest.iter().position(|&b| b == b'\\' || b == b'"') {
+                            *total_bytes += rel;
+                            i += rel;
+                            if chunk[i] == b'\\' {
+                                *escaped = true;
+                                *total_bytes += 1;
+                                i += 1;
+                                continue;
+                            }
+                            // Closing unescaped `"`!
+                            i += 1;
+                        } else {
+                            *total_bytes += rest.len();
+                            break;
+                        }
+                    } else {
+                        let mut closed = false;
+                        while i < chunk.len() {
+                            let b = chunk[i];
+                            i += 1;
+                            if *escaped {
+                                *escaped = false;
+                                *total_bytes += 1;
+                                if captured.len() < MAX_OVERSIZED_JSON_TEXT_BYTES {
+                                    captured.push(b);
+                                }
+                                continue;
+                            }
+                            if b == b'\\' {
+                                *escaped = true;
+                                *total_bytes += 1;
+                                if captured.len() < MAX_OVERSIZED_JSON_TEXT_BYTES {
+                                    captured.push(b);
+                                }
+                                continue;
+                            }
+                            if b == b'"' {
+                                closed = true;
+                                break;
+                            }
+                            *total_bytes += 1;
+                            if captured.len() < MAX_OVERSIZED_JSON_TEXT_BYTES {
+                                captured.push(b);
+                            }
+                            if *total_bytes == OVERSIZED_JSON_BLOB_THRESHOLD + 1 {
+                                let head =
+                                    String::from_utf8_lossy(&captured[..captured.len().min(64)]);
+                                if is_binary_or_image_json_blob(self.last_key.as_deref(), &head) {
+                                    *discard_as_binary = true;
+                                    captured.clear();
+                                    break;
+                                }
+                            }
+                            if *total_bytes >= MAX_OVERSIZED_JSON_TEXT_BYTES {
+                                break;
+                            }
+                        }
+                        if !closed {
+                            continue;
+                        }
+                    }
+
+                    // String literal closed — emit stripped representation!
+                    let done = std::mem::replace(&mut self.state, StreamStripState::Outside);
+                    if let StreamStripState::InString {
+                        captured,
+                        total_bytes,
+                        discard_as_binary,
+                        ..
+                    } = done
+                    {
+                        if discard_as_binary {
+                            self.emit_slice(b"\"\"");
+                        } else if total_bytes > MAX_OVERSIZED_JSON_TEXT_BYTES {
+                            let s = String::from_utf8_lossy(&captured);
+                            let safe = safe_json_string_prefix(&s, MAX_OVERSIZED_JSON_TEXT_BYTES);
+                            self.emit_byte(b'"');
+                            self.emit_slice(safe.as_bytes());
+                            self.emit_byte(b'"');
+                        } else if total_bytes <= OVERSIZED_JSON_BLOB_THRESHOLD {
+                            self.emit_byte(b'"');
+                            self.emit_slice(&captured);
+                            self.emit_byte(b'"');
+                            if captured.len() <= 64 {
+                                let key_candidate = String::from_utf8_lossy(&captured).into_owned();
+                                self.state = StreamStripState::AfterShortString { key_candidate };
+                            }
+                        } else {
+                            let head = String::from_utf8_lossy(&captured[..captured.len().min(64)]);
+                            if is_binary_or_image_json_blob(self.last_key.as_deref(), &head) {
+                                self.emit_slice(b"\"\"");
+                            } else {
+                                self.emit_byte(b'"');
+                                self.emit_slice(&captured);
+                                self.emit_byte(b'"');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_into(mut self, out_buf: &mut Vec<u8>) -> bool {
+        if self.overflowed {
+            out_buf.clear();
+            return false;
+        }
+        // Handle an unclosed trailing string gracefully if a file was truncated mid-write.
+        if let StreamStripState::InString {
+            captured,
+            discard_as_binary,
+            ..
+        } = std::mem::replace(&mut self.state, StreamStripState::Outside)
+        {
+            if discard_as_binary {
+                self.emit_slice(b"\"\"");
+            } else {
+                let s = String::from_utf8_lossy(&captured);
+                let safe = safe_json_string_prefix(&s, MAX_OVERSIZED_JSON_TEXT_BYTES);
+                self.emit_byte(b'"');
+                self.emit_slice(safe.as_bytes());
+                self.emit_byte(b'"');
+            }
+        }
+        if self.overflowed {
+            out_buf.clear();
+            return false;
+        }
+        if self.out.last() == Some(&b'\r') {
+            self.out.pop();
+        }
+        *out_buf = self.out;
+        true
+    }
+}
+
+/// Read the next line from `reader` into a reused `buf`.
+/// - Lines `<= MAX_LINE_BYTES` (512 KiB) take the zero-overhead fast path.
+/// - Lines above 512 KiB of **any size** (including 34+ MiB base64 screenshots or giant tool
+///   outputs) stream through [`StreamingJsonlStripper`] in O(1) RAM, discarding oversized image
+///   and binary fields while preserving all text turns and clipped tool outputs.
+///
+/// Returns `Ok(None)` at EOF, `Ok(Some(false))` if even stripped JSON exceeded the safety cap,
+/// or `Ok(Some(true))` when the line bytes (without trailing `\r\n`) are ready in `buf`.
 pub(super) fn read_bounded_jsonl_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> std::io::Result<Option<bool>> {
     buf.clear();
     let mut saw_any = false;
-    let mut exceeded = false;
+    let mut stripper: Option<StreamingJsonlStripper> = None;
+
     loop {
         let avail = match reader.fill_buf() {
             Ok(slice) => slice,
@@ -61,30 +343,38 @@ pub(super) fn read_bounded_jsonl_line<R: BufRead>(
         }
         saw_any = true;
         if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
-            if !exceeded {
-                if buf.len() + nl_pos <= MAX_JSONL_LINE_BYTES {
-                    buf.extend_from_slice(&avail[..nl_pos]);
-                } else {
-                    exceeded = true;
-                    buf.clear();
-                }
+            let chunk = &avail[..nl_pos];
+            if let Some(ref mut st) = stripper {
+                st.push(chunk);
+            } else if buf.len() + chunk.len() <= MAX_LINE_BYTES {
+                buf.extend_from_slice(chunk);
+            } else {
+                let mut st = StreamingJsonlStripper::new();
+                st.push(buf);
+                buf.clear();
+                st.push(chunk);
+                stripper = Some(st);
             }
             reader.consume(nl_pos + 1);
             break;
         }
         let n = avail.len();
-        if !exceeded {
-            if buf.len() + n <= MAX_JSONL_LINE_BYTES {
-                buf.extend_from_slice(avail);
-            } else {
-                exceeded = true;
-                buf.clear();
-            }
+        if let Some(ref mut st) = stripper {
+            st.push(avail);
+        } else if buf.len() + n <= MAX_LINE_BYTES {
+            buf.extend_from_slice(avail);
+        } else {
+            let mut st = StreamingJsonlStripper::new();
+            st.push(buf);
+            buf.clear();
+            st.push(avail);
+            stripper = Some(st);
         }
         reader.consume(n);
     }
-    if exceeded {
-        return Ok(Some(false));
+
+    if let Some(st) = stripper {
+        return Ok(Some(st.finish_into(buf)));
     }
     if buf.last() == Some(&b'\r') {
         buf.pop();
@@ -5086,7 +5376,7 @@ fn clean_turn_text(raw: &str) -> String {
 }
 
 pub(super) const T3_TOOL_ITEM_TYPES_SQL: &str =
-    "'command_execution', 'dynamic_tool', 'file_change', 'file_search', 'error'";
+    "'command_execution', 'dynamic_tool', 'file_change', 'file_search', 'web_search', 'subagent', 'error'";
 
 /// Single shared turn-keeping & run-tool-ownership predicate used by BOTH
 /// `parse_t3_sqlite_incremental` (`parsers.rs`) and `load_t3_stubs` (`turns.rs`) so

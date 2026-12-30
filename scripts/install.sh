@@ -500,16 +500,24 @@ install_missing_support_files() {
 }
 
 run_mcp_cli() {
+  local eff_data_dir
   if is_isolated_install_home; then
-    run_command env "HOME=$memento_user_home" "$@"
+    eff_data_dir="$(effective_data_dir)"
+    run_command env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" "$@"
+  elif [[ -n "$memento_data_dir" ]]; then
+    run_command env "MEMENTO_DATA_DIR=$memento_data_dir" "$@"
   else
     run_command "$@"
   fi
 }
 
 run_mcp_remove_cmd() {
+  local eff_data_dir
   if is_isolated_install_home; then
-    env "HOME=$memento_user_home" "$@" >/dev/null 2>&1 || true
+    eff_data_dir="$(effective_data_dir)"
+    env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" "$@" >/dev/null 2>&1 || true
+  elif [[ -n "$memento_data_dir" ]]; then
+    env "MEMENTO_DATA_DIR=$memento_data_dir" "$@" >/dev/null 2>&1 || true
   else
     "$@" >/dev/null 2>&1 || true
   fi
@@ -877,9 +885,17 @@ verify_installation() {
     return
   fi
   core_program_available || die "memento, mementod, and memento-mcp must all be on PATH"
-  memento --version
-  mementod --version
-  memento-mcp --version
+  if is_isolated_install_home; then
+    local eff_data_dir
+    eff_data_dir="$(effective_data_dir)"
+    env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" memento --version
+    env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" mementod --version
+    env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" memento-mcp --version
+  else
+    memento --version
+    mementod --version
+    memento-mcp --version
+  fi
 }
 
 resolve_agent_targets

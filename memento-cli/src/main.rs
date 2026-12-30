@@ -413,7 +413,8 @@ async fn main() -> Result<()> {
                         "options": ["--title", "--content", "--repo", "--tags", "--json"]
                     },
                     "ops": {
-                        "subcommands": ["list", "search", "stats"]
+                        "subcommands": ["list", "search", "stats"],
+                        "options": ["--kind", "--repo", "--offset", "--limit", "--json"]
                     },
                     "status": {
                         "options": ["--no-start", "--json"]

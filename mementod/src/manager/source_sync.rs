@@ -286,7 +286,9 @@ impl MementoManager {
                         let path = Path::new(&file.path);
                         match parser.parse_file(path) {
                             Ok(text) if !text.trim().is_empty() => {
-                                let chunks = chunker.chunk_document(&text, &file.path);
+                                let (clean_text, _) =
+                                    libmemento::ops_memory::redact_secrets_preserving_lines(&text);
+                                let chunks = chunker.chunk_document(&clean_text, &file.path);
                                 (!chunks.is_empty()).then(|| {
                                     prepare_document_from_grouped_chunks(file.path.clone(), chunks)
                                 })

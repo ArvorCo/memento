@@ -2760,7 +2760,13 @@ fn dedupe_t3_and_provider_sessions(
         return merged;
     }
 
-    let mut dropped: HashSet<usize> = HashSet::new();
+    // Pass 1: resolve all exact `nativeId` matches (100% unambiguous) and collect candidate
+    // keyless T3 matches (ONLY when native session explicitly declares T3 origin AND there is
+    // a single unique keyless T3 thread in the 10-minute window!).
+    let mut exact_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut keyless_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut keyless_t3_use_count: HashMap<usize, usize> = HashMap::new();
+
     for ci in 0..merged.len() {
         if t3_underlying_agent(&merged[ci].agent).is_some() {
             continue;
@@ -2769,89 +2775,102 @@ fn dedupe_t3_and_provider_sessions(
         if !matches!(c_base.as_str(), "claude" | "codex" | "antigravity") {
             continue;
         }
-        // 1. Exact nativeId match (unambiguous across parallel subagents and same-repo threads)
-        let exact_t3 = native_id_to_t3
-            .get(&(c_base.clone(), merged[ci].session_id.to_ascii_lowercase()))
-            .copied();
-
-        // 2. Fallback ONLY when native session explicitly declares T3 origin AND the T3 thread
-        //    has no `native_session_ids` recorded (e.g. legacy DB without `provider_threads`).
-        let matched_t3 = exact_t3.or_else(|| {
-            let c_orig = fusion_meta
-                .get(&merged[ci].id)
-                .and_then(|m| m.originator.as_deref());
-            if !is_t3_originator(c_orig) {
-                return None;
-            }
-            let mut best_t3: Option<(i64, usize)> = None;
-            for &ti in &t3_indices {
-                if t3_underlying_agent(&merged[ti].agent) != Some(c_base.as_str()) {
-                    continue;
-                }
-                let t3_has_nids = fusion_meta
-                    .get(&merged[ti].id)
-                    .is_some_and(|m| !m.native_session_ids.is_empty());
-                if t3_has_nids {
-                    continue;
-                }
-                if merged[ti].is_subagent != merged[ci].is_subagent {
-                    continue;
-                }
-                if !merged[ti].repo.eq_ignore_ascii_case(&merged[ci].repo) {
-                    continue;
-                }
-                let diff = (merged[ti].timestamp - merged[ci].timestamp).abs();
-                if diff <= 600 && best_t3.is_none_or(|(best_diff, _)| diff < best_diff) {
-                    best_t3 = Some((diff, ti));
-                }
-            }
-            best_t3.map(|(_, ti)| ti)
-        });
-
-        if let Some(ti) = matched_t3 {
-            let child = merged[ci].clone();
-            let parent = &mut merged[ti];
-            parent.working = parent.working || child.working;
-            parent.archived = parent.archived && child.archived;
-            if parent.cwd.is_none() {
-                parent.cwd = child.cwd;
-            }
-            if parent.worktree_path.is_none() {
-                parent.worktree_path = child.worktree_path;
-            }
-            if parent.branch.is_none() {
-                parent.branch = child.branch;
-            }
-            if parent.model.is_none() {
-                parent.model = child.model;
-            }
-            if parent.effort.is_none() {
-                parent.effort = child.effort;
-            }
-            if parent.tokens.is_none() {
-                parent.tokens = child.tokens;
-            }
-            if parent.status.is_none()
-                || (child.working && parent.status.as_deref() == Some("completed"))
-            {
-                parent.status = child.status;
-            }
-            if child.timestamp > parent.timestamp {
-                parent.timestamp = child.timestamp;
-                parent.timestamp_iso = child.timestamp_iso;
-            }
-            parent.turn_count = parent.turn_count.max(child.turn_count);
-            parent.score = parent.score.max(child.score);
-            if !parent.linked_session_ids.contains(&child.session_id) {
-                parent.linked_session_ids.push(child.session_id);
-            }
-            for f in child.files_touched {
-                if parent.files_touched.len() < 40 && !parent.files_touched.contains(&f) {
-                    parent.files_touched.push(f);
-                }
-            }
-            dropped.insert(ci);
+        if let Some(&ti) =
+            native_id_to_t3.get(&(c_base.clone(), merged[ci].session_id.to_ascii_lowercase()))
+        {
+            exact_pairs.push((ci, ti));
+            continue;
         }
+        let c_orig = fusion_meta
+            .get(&merged[ci].id)
+            .and_then(|m| m.originator.as_deref());
+        if !is_t3_originator(c_orig) {
+            continue;
+        }
+        let mut unique_cand: Option<usize> = None;
+        let mut ambig = false;
+        for &ti in &t3_indices {
+            if t3_underlying_agent(&merged[ti].agent) != Some(c_base.as_str()) {
+                continue;
+            }
+            let t3_has_nids = fusion_meta
+                .get(&merged[ti].id)
+                .is_some_and(|m| !m.native_session_ids.is_empty());
+            if t3_has_nids {
+                continue;
+            }
+            if merged[ti].is_subagent != merged[ci].is_subagent {
+                continue;
+            }
+            if !merged[ti].repo.eq_ignore_ascii_case(&merged[ci].repo) {
+                continue;
+            }
+            let diff = (merged[ti].timestamp - merged[ci].timestamp).abs();
+            if diff <= 600 {
+                if unique_cand.is_some() {
+                    ambig = true;
+                    break;
+                }
+                unique_cand = Some(ti);
+            }
+        }
+        if !ambig {
+            if let Some(ti) = unique_cand {
+                *keyless_t3_use_count.entry(ti).or_insert(0) += 1;
+                keyless_pairs.push((ci, ti));
+            }
+        }
+    }
+
+    let mut dropped: HashSet<usize> = HashSet::new();
+    let fuse_pairs = exact_pairs.into_iter().chain(
+        keyless_pairs
+            .into_iter()
+            .filter(|(_, ti)| keyless_t3_use_count.get(ti).copied() == Some(1)),
+    );
+    for (ci, ti) in fuse_pairs {
+        let child = merged[ci].clone();
+        let parent = &mut merged[ti];
+        parent.working = parent.working || child.working;
+        parent.archived = parent.archived && child.archived;
+        if parent.cwd.is_none() {
+            parent.cwd = child.cwd;
+        }
+        if parent.worktree_path.is_none() {
+            parent.worktree_path = child.worktree_path;
+        }
+        if parent.branch.is_none() {
+            parent.branch = child.branch;
+        }
+        if parent.model.is_none() {
+            parent.model = child.model;
+        }
+        if parent.effort.is_none() {
+            parent.effort = child.effort;
+        }
+        if parent.tokens.is_none() {
+            parent.tokens = child.tokens;
+        }
+        if parent.status.is_none()
+            || (child.working && parent.status.as_deref() == Some("completed"))
+        {
+            parent.status = child.status;
+        }
+        if child.timestamp > parent.timestamp {
+            parent.timestamp = child.timestamp;
+            parent.timestamp_iso = child.timestamp_iso;
+        }
+        parent.turn_count = parent.turn_count.max(child.turn_count);
+        parent.score = parent.score.max(child.score);
+        if !parent.linked_session_ids.contains(&child.session_id) {
+            parent.linked_session_ids.push(child.session_id);
+        }
+        for f in child.files_touched {
+            if parent.files_touched.len() < 40 && !parent.files_touched.contains(&f) {
+                parent.files_touched.push(f);
+            }
+        }
+        dropped.insert(ci);
     }
 
     if dropped.is_empty() {
@@ -2920,15 +2939,16 @@ fn propagate_t3_state_to_filtered(
             .get(&hit.session_id.to_ascii_lowercase())
             .map(|&idx| &t3_recs[idx])
             .or_else(|| {
-                // 2. Fallback ONLY if native file explicitly declares T3 origin and T3 thread
-                //    has no recorded `native_session_ids`.
+                // 2. Fallback ONLY if native file explicitly declares T3 origin, T3 thread has no
+                //    recorded `native_session_ids`, AND there is a SINGLE unique candidate T3
+                //    thread in the 10-minute window (never cross-link parallel keyless threads).
                 let orig = fusion_meta
                     .get(&hit.id)
                     .and_then(|m| m.originator.as_deref());
                 if !is_t3_originator(orig) {
                     return None;
                 }
-                let mut best: Option<(i64, &SessionRecord)> = None;
+                let mut unique_cand: Option<&SessionRecord> = None;
                 for t3 in &t3_recs {
                     if !t3.native_session_ids.is_empty()
                         || t3.id == hit.id
@@ -2939,11 +2959,14 @@ fn propagate_t3_state_to_filtered(
                         continue;
                     }
                     let diff = (t3.timestamp - hit.timestamp).abs();
-                    if diff <= 600 && best.is_none_or(|(bd, _)| diff < bd) {
-                        best = Some((diff, t3));
+                    if diff <= 600 {
+                        if unique_cand.is_some() {
+                            return None;
+                        }
+                        unique_cand = Some(t3);
                     }
                 }
-                best.map(|(_, r)| r)
+                unique_cand
             });
         if let Some(t3) = matched {
             hit.working = hit.working || t3.working;
@@ -6970,7 +6993,8 @@ mod tests {
         let store = SessionStore::open_or_create(&data_dir)?;
         store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
 
-        let (hits_before, misses_before) = turns::show_cache_stats_for_test();
+        let log_src = log_path.display().to_string();
+        let (hits_before, misses_before) = turns::show_cache_stats_for_source_for_test(&log_src);
         let p1 = store
             .show(&SessionShowRequest {
                 id: "claude::claude-2400".to_owned(),
@@ -7011,7 +7035,7 @@ mod tests {
             })?
             .expect("last page");
         let cached_elapsed = t0.elapsed();
-        let (hits_after, misses_after) = turns::show_cache_stats_for_test();
+        let (hits_after, misses_after) = turns::show_cache_stats_for_source_for_test(&log_src);
 
         assert_eq!(p2.turns[0].turn_index, 21);
         assert_eq!(p50.turns[0].turn_index, 1001);
@@ -7773,7 +7797,8 @@ mod tests {
             end_p1.turns.iter().all(|t| t.tool_calls.is_empty()),
             "Item 3: run-big-1's tool calls belong only to its owning turn, not repeated on page 120"
         );
-        let (hits_before, _) = turns::show_cache_stats_for_test();
+        let long_src = format!("{}#thread:t3-long-2420", t3_db.display());
+        let (hits_before, _) = turns::show_cache_stats_for_source_for_test(&long_src);
         let t0 = Instant::now();
         let end_p2 = store
             .show(&SessionShowRequest {
@@ -7784,7 +7809,7 @@ mod tests {
             })?
             .expect("end page 2");
         let elapsed_repeat = t0.elapsed();
-        let (hits_after, _) = turns::show_cache_stats_for_test();
+        let (hits_after, _) = turns::show_cache_stats_for_source_for_test(&long_src);
         assert_eq!(end_p2.turns.len(), 20);
         assert!(
             hits_after > hits_before,
@@ -7803,7 +7828,7 @@ mod tests {
                 [],
             )?;
         }
-        let (hits_b2, misses_b2) = turns::show_cache_stats_for_test();
+        let (hits_b2, misses_b2) = turns::show_cache_stats_for_source_for_test(&long_src);
         let end_p3 = store
             .show(&SessionShowRequest {
                 id: "t3::t3-long-2420".to_owned(),
@@ -7812,7 +7837,7 @@ mod tests {
                 max_chars: None,
             })?
             .expect("end page 3 after unrelated thread edit");
-        let (hits_a2, misses_a2) = turns::show_cache_stats_for_test();
+        let (hits_a2, misses_a2) = turns::show_cache_stats_for_source_for_test(&long_src);
         assert_eq!(end_p3.total_turns, 2420);
         assert!(
             hits_a2 > hits_b2 && misses_a2 == misses_b2,
@@ -8237,7 +8262,8 @@ mod tests {
                 [],
             )?;
         }
-        let (hits_before, misses_before) = turns::show_cache_stats_for_test();
+        let live_src = format!("{}#thread:thr-live", t3_db.display());
+        let (hits_before, misses_before) = turns::show_cache_stats_for_source_for_test(&live_src);
         let show_live_3 = store
             .show(&SessionShowRequest {
                 id: "t3::thr-live".to_owned(),
@@ -8246,7 +8272,7 @@ mod tests {
                 max_chars: None,
             })?
             .expect("thr-live show 3");
-        let (hits_after, misses_after) = turns::show_cache_stats_for_test();
+        let (hits_after, misses_after) = turns::show_cache_stats_for_source_for_test(&live_src);
         assert_eq!(
             show_live_3.turns[1].tool_calls[0].output_summary.as_deref(),
             Some("FAILED 1 test")
@@ -8877,6 +8903,490 @@ mod tests {
             "Item 5: codex-owned-b must stay working=false from t3-thr-b"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0440_item3_keyless_ambiguous_parallel_t3_threads_never_cross_link() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_ts = chrono::Utc::now().timestamp();
+        let iso = |delta: i64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts - delta, 0)
+                .unwrap()
+                .to_rfc3339()
+        };
+
+        let t3_dir = fake_home.join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+                payload_json TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT,
+                streaming INTEGER, created_at TEXT, updated_at TEXT, payload_json TEXT, search_text TEXT
+             );
+             INSERT INTO projection_projects VALUES ('pa', 'ambig-repo', '/tmp/ambig-repo');
+             INSERT INTO projection_projects VALUES ('pu', 'unique-repo', '/tmp/unique-repo');",
+        )?;
+        // Two parallel keyless T3 threads in `ambig-repo` (NO provider_threads table!)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-amb-1', 'pa', 'Parallel 1', 'codex', '{}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![iso(40)],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('ra1', 't3-amb-1', 'running')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ma1', 't3-amb-1', 'ra1', 'user', 0, ?1, ?1, '{\"text\":\"Work 1\"}', 'Work 1')",
+            rusqlite::params![iso(40)],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-amb-2', 'pa', 'Parallel 2', 'codex', '{}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![iso(20)],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('ra2', 't3-amb-2', 'completed')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ma2', 't3-amb-2', 'ra2', 'user', 0, ?1, ?1, '{\"text\":\"Work 2\"}', 'Work 2')",
+            rusqlite::params![iso(20)],
+        )?;
+        // Single unique keyless T3 thread in `unique-repo`
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-uniq-1', 'pu', 'Unique 1', 'codex', '{}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![iso(30)],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('ru1', 't3-uniq-1', 'running')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('mu1', 't3-uniq-1', 'ru1', 'user', 0, ?1, ?1, '{\"text\":\"Solo work\"}', 'Solo work')",
+            rusqlite::params![iso(30)],
+        )?;
+        drop(conn);
+
+        let codex_dir = fake_home.join(".codex/sessions");
+        fs::create_dir_all(&codex_dir)?;
+        // Two T3-origin Codex sessions with crossed timestamps in `ambig-repo`
+        fs::write(
+            codex_dir.join("rollout-amb-x.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{}\",\"payload\":{{\"id\":\"codex-amb-x\",\"cwd\":\"/tmp/ambig-repo\",\"originator\":\"T3 Code\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Work 1\"}}}}\n",
+                iso(22),
+                iso(22)
+            ),
+        )?;
+        fs::write(
+            codex_dir.join("rollout-amb-y.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{}\",\"payload\":{{\"id\":\"codex-amb-y\",\"cwd\":\"/tmp/ambig-repo\",\"originator\":\"T3 Code\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Work 2\"}}}}\n",
+                iso(38),
+                iso(38)
+            ),
+        )?;
+        // Single T3-origin Codex session in `unique-repo` (unambiguous single candidate!)
+        fs::write(
+            codex_dir.join("rollout-uniq-1.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{}\",\"payload\":{{\"id\":\"codex-uniq-1\",\"cwd\":\"/tmp/unique-repo\",\"originator\":\"T3 Code\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Solo work\"}}}}\n",
+                iso(28),
+                iso(28)
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // Ambiguous keyless parallel threads MUST NOT fuse or swap!
+        let amb_combined = store.list_recent(&SessionListRequest {
+            repo: Some("ambig-repo".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert!(
+            amb_combined.iter().any(|s| s.session_id == "codex-amb-x")
+                && amb_combined.iter().any(|s| s.session_id == "codex-amb-y"),
+            "Item 3: ambiguous parallel keyless T3 sessions must NOT be fused by time proximity: {:?}",
+            amb_combined.iter().map(|s| (&s.id, &s.linked_session_ids)).collect::<Vec<_>>()
+        );
+        let amb_codex = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            repo: Some("ambig-repo".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        for sid in ["codex-amb-x", "codex-amb-y"] {
+            let hit = amb_codex.iter().find(|s| s.session_id == sid).expect(sid);
+            assert_eq!(
+                hit.parent_session_id, None,
+                "Item 3: ambiguous keyless {sid} must stay without parent_session_id"
+            );
+            assert!(!hit.working);
+        }
+
+        // Single unambiguous keyless T3 candidate in `unique-repo` STILL fuses cleanly!
+        let uniq_combined = store.list_recent(&SessionListRequest {
+            repo: Some("unique-repo".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(uniq_combined.len(), 1);
+        assert_eq!(uniq_combined[0].session_id, "t3-uniq-1");
+        assert!(uniq_combined[0]
+            .linked_session_ids
+            .contains(&"codex-uniq-1".to_owned()));
+        let uniq_codex = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            repo: Some("unique-repo".to_owned()),
+            limit: 20,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            uniq_codex[0].parent_session_id.as_deref(),
+            Some("t3-uniq-1")
+        );
+        assert!(uniq_codex[0].working);
+
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0440_item4_streaming_34mib_jsonl_line_preserves_turn_and_list_show_parity() -> Result<()>
+    {
+        use std::io::Write;
+
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let codex_dir = fake_home.join(".codex/sessions");
+        fs::create_dir_all(&codex_dir)?;
+
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let file_path = codex_dir.join("rollout-codex-34mb.jsonl");
+        {
+            let mut w = std::io::BufWriter::new(fs::File::create(&file_path)?);
+            writeln!(
+                w,
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"codex-34mb\",\"cwd\":\"/tmp/big-img\"}}}}"
+            )?;
+            // Write a >34 MiB single JSONL line with input_image BEFORE input_text!
+            write!(
+                w,
+                "{{\"type\":\"response_item\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,"
+            )?;
+            let chunk = vec![b'A'; 1024 * 1024];
+            for _ in 0..34 {
+                w.write_all(&chunk)?;
+            }
+            writeln!(
+                w,
+                "\"}},{{\"type\":\"input_text\",\"text\":\"Inspect this 34MiB pasted screenshot\"}}]}}}}"
+            )?;
+            writeln!(
+                w,
+                "{{\"type\":\"response_item\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Screenshot analyzed cleanly.\"}}]}}}}"
+            )?;
+            w.flush()?;
+        }
+        assert!(fs::metadata(&file_path)?.len() > 34 * 1024 * 1024);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let list = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let hit = list
+            .iter()
+            .find(|h| h.session_id == "codex-34mb")
+            .expect("Item 4: 34 MiB line session must be indexed");
+        let show = store
+            .show(&SessionShowRequest {
+                id: hit.id.clone(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("Item 4: 34 MiB session show");
+        assert_eq!(
+            hit.turn_count, 2,
+            "Item 4: 34 MiB user turn must be counted in list"
+        );
+        assert_eq!(
+            hit.turn_count, show.total_turns,
+            "Item 4: list turn_count ({}) must match show total_turns ({})",
+            hit.turn_count, show.total_turns
+        );
+        assert!(
+            show.turns[0]
+                .text
+                .contains("Inspect this 34MiB pasted screenshot"),
+            "Item 4: user text after 34 MiB image must be preserved: {:?}",
+            show.turns[0].text
+        );
+        assert!(show.turns[1].text.contains("Screenshot analyzed cleanly"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0440_item6_t3_web_search_subagent_pre_assistant_tools_and_truncation_markers(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let t3_dir = fake_home.join(".t3").join("userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                payload_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                archived_at TEXT,
+                deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                role TEXT NOT NULL,
+                streaming INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                search_text TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );
+             INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp/t3ux');",
+        )?;
+
+        // Build a T3 thread with:
+        //  - user_message at ordinal 1
+        //  - pre-reply command_execution + web_search + subagent at ordinals 2..4 (BEFORE first assistant message!)
+        //  - assistant_message at ordinal 5 with >4,500 chars of text (triggering text_truncated + text_chars)
+        //  - second run with empty-text assistant_message + only a web_search item (must keep turn_count == total_turns)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-ux', 'p1', 'UX polish thread', 'codex', '{\"branch\":\"main\"}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ux-u1', 'thr-ux', 'run-1', 'user', 0, '2026-12-30T08:00:00Z', '2026-12-30T08:00:00Z', '{\"text\":\"Check web docs and delegate research\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('turn-item:message:ux-u1', 'thr-ux', 'run-1', 1, 'user_message', 'completed', '2026-12-30T08:00:00Z', '{}')",
+            [],
+        )?;
+        let long_cmd = format!("echo {}", "a".repeat(520));
+        let long_out = "b".repeat(520);
+        let cmd_payload = serde_json::json!({ "input": long_cmd, "output": long_out }).to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-cmd-pre', 'thr-ux', 'run-1', 2, 'command_execution', 'completed', '2026-12-30T08:00:01Z', ?1)",
+            rusqlite::params![&cmd_payload],
+        )?;
+        let ws_payload = serde_json::json!({
+            "title": "Search RFC docs",
+            "patterns": ["rust tantivy segment merge"],
+            "results": ["https://example.invalid/tantivy-docs"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-web-pre', 'thr-ux', 'run-1', 3, 'web_search', 'completed', '2026-12-30T08:00:02Z', ?1)",
+            rusqlite::params![&ws_payload],
+        )?;
+        let sub_payload = serde_json::json!({
+            "title": "Codebase Researcher",
+            "prompt": "Audit parser invariants with DB_PASSWORD=FakeSubSecret99",
+            "result": "Found 2 candidate files"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-sub-pre', 'thr-ux', 'run-1', 4, 'subagent', 'completed', '2026-12-30T08:00:03Z', ?1)",
+            rusqlite::params![&sub_payload],
+        )?;
+        let long_assistant = format!("Summary: {}", "word ".repeat(900)); // > 4,500 chars
+        let a1_payload = serde_json::json!({ "text": long_assistant }).to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ux-a1', 'thr-ux', 'run-1', 'assistant', 0, '2026-12-30T08:00:05Z', '2026-12-30T08:00:05Z', ?1, NULL)",
+            rusqlite::params![&a1_payload],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('turn-item:message:ux-a1', 'thr-ux', 'run-1', 5, 'assistant_message', 'completed', '2026-12-30T08:00:05Z', '{}')",
+            [],
+        )?;
+
+        // Run 2: assistant message with empty text + only a web_search item
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ux-a2', 'thr-ux', 'run-2', 'assistant', 0, '2026-12-30T08:01:00Z', '2026-12-30T08:01:00Z', '{\"text\":\"\"}', NULL)",
+            [],
+        )?;
+        let ws2_payload = serde_json::json!({
+            "patterns": ["follow-up lookup"],
+            "results": ["hit"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-web-r2', 'thr-ux', 'run-2', 6, 'web_search', 'completed', '2026-12-30T08:01:01Z', ?1)",
+            rusqlite::params![&ws2_payload],
+        )?;
+        drop(conn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let list = store.list_recent(&SessionListRequest {
+            agent: Some("t3".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })?;
+        let hit = list
+            .iter()
+            .find(|h| h.session_id == "thr-ux")
+            .expect("thr-ux indexed");
+        let show = store
+            .show(&SessionShowRequest {
+                id: hit.id.clone(),
+                after_turn: None,
+                limit: 10,
+                max_chars: None,
+            })?
+            .expect("thr-ux show");
+
+        assert_eq!(
+            hit.turn_count, show.total_turns,
+            "Item 6a: list turn_count ({}) must match show total_turns ({}) with web_search-only turn",
+            hit.turn_count, show.total_turns
+        );
+        assert_eq!(
+            show.total_turns, 3,
+            "user + assistant1 + web_search-only assistant2"
+        );
+
+        // Item 6b: user turn must have ZERO tool_calls; all 3 pre-reply tools belong on assistant turn 1!
+        assert!(
+            show.turns[0].tool_calls.is_empty(),
+            "Item 6b: pre-assistant tools must NOT attach to user turn: {:?}",
+            show.turns[0].tool_calls
+        );
+        let a1_tools = &show.turns[1].tool_calls;
+        let tool_names: Vec<&str> = a1_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            tool_names,
+            vec!["command_execution", "web_search", "subagent"],
+            "Item 6a+6b: assistant turn 1 must hold command_execution, web_search, and subagent"
+        );
+        assert!(a1_tools[1]
+            .input_summary
+            .as_deref()
+            .is_some_and(|s| s.contains("tantivy segment merge")));
+        assert!(
+            a1_tools[2]
+                .input_summary
+                .as_deref()
+                .is_some_and(|s| !s.contains("FakeSubSecret99") && s.contains("[REDACTED_SECRET]")),
+            "Item 6a: subagent prompt secrets must be redacted: {:?}",
+            a1_tools[2].input_summary
+        );
+        assert_eq!(show.turns[2].tool_calls.len(), 1);
+        assert_eq!(show.turns[2].tool_calls[0].name, "web_search");
+
+        // Item 6d: truncation markers on turn text (>4000 chars) and tool summaries (>400 chars),
+        // omitted on non-truncated turns/tools!
+        let show_json = serde_json::to_value(&show)?;
+        assert!(
+            show_json["turns"][0].get("text_truncated").is_none(),
+            "short user turn must omit text_truncated"
+        );
+        assert!(
+            show_json["turns"][0].get("text_chars").is_none(),
+            "short user turn must omit text_chars"
+        );
+        assert_eq!(
+            show_json["turns"][1]["text_truncated"],
+            serde_json::json!(true),
+            "long assistant turn must emit text_truncated: true"
+        );
+        assert!(
+            show_json["turns"][1]["text_chars"]
+                .as_u64()
+                .is_some_and(|n| n > 4_000),
+            "long assistant turn must emit text_chars > 4000: {:?}",
+            show_json["turns"][1]["text_chars"]
+        );
+        assert_eq!(
+            show_json["turns"][1]["tool_calls"][0]["input_truncated"],
+            serde_json::json!(true),
+            ">400-char tool input must emit input_truncated: true"
+        );
+        assert_eq!(
+            show_json["turns"][1]["tool_calls"][0]["output_truncated"],
+            serde_json::json!(true),
+            ">400-char tool output must emit output_truncated: true"
+        );
+        assert!(
+            show_json["turns"][1]["tool_calls"][1]
+                .get("input_truncated")
+                .is_none(),
+            "short tool input must omit input_truncated"
+        );
+        assert!(
+            show_json["turns"][1]["tool_calls"][1]
+                .get("output_truncated")
+                .is_none(),
+            "short tool output must omit output_truncated"
+        );
+
+        // Also test single-turn max_chars clipping marks text_truncated + text_chars
+        let clipped = store
+            .show(&SessionShowRequest {
+                id: hit.id.clone(),
+                after_turn: Some(1),
+                limit: 1,
+                max_chars: Some(2_000),
+            })?
+            .expect("clipped page");
+        let clipped_json = serde_json::to_value(&clipped)?;
+        assert_eq!(
+            clipped_json["turns"][0]["text_truncated"],
+            serde_json::json!(true)
+        );
+        assert!(clipped_json["turns"][0]["text_chars"]
+            .as_u64()
+            .is_some_and(|n| n > 4_000));
         Ok(())
     }
 }

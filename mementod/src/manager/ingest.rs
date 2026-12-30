@@ -121,7 +121,10 @@ impl MementoManager {
         let chunker = SmartChunker::new(512, 64);
         let mut all_chunks = Vec::new();
         for session in &sessions {
-            all_chunks.extend(chunker.chunk_claude_session(session));
+            for mut ch in chunker.chunk_claude_session(session) {
+                ch.content = libmemento::ops_memory::redact_secrets_preserving_lines(&ch.content).0;
+                all_chunks.push(ch);
+            }
         }
         Ok(all_chunks)
     }
@@ -140,7 +143,10 @@ impl MementoManager {
         let chunker = SmartChunker::new(512, 64);
         let mut all_chunks = Vec::new();
         for session in &sessions {
-            all_chunks.extend(chunker.chunk_codex_session(session));
+            for mut ch in chunker.chunk_codex_session(session) {
+                ch.content = libmemento::ops_memory::redact_secrets_preserving_lines(&ch.content).0;
+                all_chunks.push(ch);
+            }
         }
         Ok(all_chunks)
     }
@@ -318,11 +324,13 @@ impl MementoManager {
         let normalized_path = normalize_path(path);
         let parser = libmemento::parser::document::DocumentParser::new();
         let text = parser.parse_file(&canon_path)?;
+        let (clean_text, _) = libmemento::ops_memory::redact_secrets_preserving_lines(&text);
         let (max_tokens, overlap_tokens) = chunker_profile_for_file_size(size);
         let chunker = SmartChunker::new(max_tokens, overlap_tokens);
-        Ok(prepare_documents_from_chunks(
-            chunker.chunk_document(&text, &normalized_path.to_string_lossy()),
-        ))
+        Ok(prepare_documents_from_chunks(chunker.chunk_document(
+            &clean_text,
+            &normalized_path.to_string_lossy(),
+        )))
     }
 
     async fn import_folder(&self, path: &str) -> Result<Vec<PreparedDocument>> {

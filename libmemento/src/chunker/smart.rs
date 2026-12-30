@@ -311,14 +311,19 @@ impl SmartChunker {
             start = ceil_char_boundary(text, start);
             let end = floor_char_boundary(text, (start + window_chars).min(text.len()));
 
-            // Find a good split point (end of sentence/word)
-            let split_at = if end >= text.len() {
-                text.len()
+            // Prefer line boundaries (`\n`) so multi-line notes and CLI command lists are never
+            // split mid-line; fall back to sentence punctuation only when a single line exceeds
+            // the full chunk window.
+            let (split_at, split_on_newline) = if end >= text.len() {
+                (text.len(), false)
+            } else if let Some(pos) = text[start..end].rfind('\n') {
+                (start + pos + 1, true)
             } else {
-                text[start..end]
-                    .rfind(['.', '\n', '!', '?'])
+                let at = text[start..end]
+                    .rfind(['.', '!', '?'])
                     .map(|pos| start + pos + 1)
-                    .unwrap_or(end)
+                    .unwrap_or(end);
+                (at, false)
             };
 
             let chunk_text = text[start..split_at].trim().to_string();
@@ -341,9 +346,20 @@ impl SmartChunker {
                 break;
             }
 
-            // Move forward by step (minus overlap)
-            let next_start = ceil_char_boundary(text, (start + step_chars).min(text.len()));
-            if next_start >= split_at {
+            // Move forward by step (minus overlap), snapping to a line boundary when the chunk
+            // split on `\n` so the next overlapping chunk never begins in the middle of a line.
+            let mut next_start = ceil_char_boundary(text, (start + step_chars).min(text.len()));
+            if split_on_newline
+                && next_start > start
+                && next_start < split_at
+                && text.as_bytes().get(next_start - 1) != Some(&b'\n')
+            {
+                next_start = text[next_start..split_at]
+                    .find('\n')
+                    .map(|rel| next_start + rel + 1)
+                    .unwrap_or(split_at);
+            }
+            if next_start >= split_at || next_start <= start {
                 start = split_at;
             } else {
                 start = next_start;
@@ -534,5 +550,35 @@ mod tests {
 
         assert!(!chunks.is_empty());
         assert!(chunks.iter().all(|chunk| !chunk.content.is_empty()));
+    }
+
+    #[test]
+    fn tdd_0440_item2_sliding_window_never_splits_mid_line_on_command_notes() {
+        let chunker = SmartChunker::new(128, 32);
+        let mut lines = Vec::new();
+        for i in 0..200 {
+            lines.push(format!(
+                "curl -u \"demo:FakeChunkTok{i:04}\" https://host{i}.example.invalid/api/v1"
+            ));
+        }
+        let doc = lines.join("\n");
+        let chunks = chunker.chunk_document(&doc, "/tmp/cmds.md");
+        assert!(
+            chunks.len() >= 10,
+            "expected many chunk boundaries across 200 lines, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            for line in chunk.content.lines() {
+                assert!(
+                    line.starts_with("curl -u "),
+                    "Item 2: chunk split inside a line (trigger flag lost!): {line:?}"
+                );
+                assert!(
+                    line.ends_with("/api/v1"),
+                    "Item 2: chunk cut before end of line: {line:?}"
+                );
+            }
+        }
     }
 }
