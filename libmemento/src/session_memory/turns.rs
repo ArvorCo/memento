@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,9 +19,9 @@ use serde_json::Value;
 use crate::ops_memory::redact_secrets;
 
 use super::parsers::{
-    clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, query_sqlite_json_pub,
-    sqlite_table_columns_pub, t3_keep_message_turn, CodexTurnEvent, CodexTurnReducer,
-    SessionRecord, SessionTokens, MAX_LINE_BYTES, T3_TOOL_ITEM_TYPES_SQL,
+    clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, parse_jsonl_line,
+    query_sqlite_json_pub, read_bounded_jsonl_line, sqlite_table_columns_pub, t3_keep_message_turn,
+    CodexTurnEvent, CodexTurnReducer, SessionRecord, SessionTokens, T3_TOOL_ITEM_TYPES_SQL,
 };
 use super::SessionHit;
 
@@ -32,9 +32,10 @@ const MIN_SHOW_MAX_CHARS: usize = 2_000;
 const MAX_SHOW_MAX_CHARS: usize = 128_000;
 const MAX_TURN_TEXT_CHARS: usize = 4_000;
 const MAX_TOOL_SUMMARY_CHARS: usize = 400;
-/// Bound per-run T3 tool items fetched for `sessions show` (a single giant run can hold 10,000+
-/// items / 45+ MB of JSON, far above the 32–128 KB page budget).
-const MAX_T3_TOOLS_PER_RUN: usize = 64;
+/// Bound per-turn T3 tool items materialized in a single `SessionTurn` (tools are distributed
+/// across turns by ordinal/timestamp and loaded per page, NOT capped per run). If a single turn
+/// exceeds this cap, `tool_calls_total` and `tool_calls_truncated: true` are emitted on that turn.
+const MAX_T3_TOOLS_PER_TURN: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionToolCall {
@@ -56,6 +57,10 @@ pub struct SessionTurn {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<SessionToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_touched: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,22 +131,21 @@ struct T3MsgStub {
     run_id: String,
     clean: String,
     ts: Option<i64>,
-    owns_run_tools: bool,
+    created_at_ms: Option<i64>,
+    owns_run_tokens: bool,
+    tool_item_ids: Vec<String>,
 }
-
-type T3SanitizedRunValue = (
-    Arc<Vec<SessionToolCall>>,
-    Arc<Vec<String>>,
-    Option<SessionTokens>,
-);
 
 struct T3CachedSession {
     db_path: PathBuf,
     thread_id: String,
     thread_stamp: String,
     has_items_table: bool,
+    has_items_updated_at: bool,
+    has_turn_item_id: bool,
+    has_provider_turns_tables: bool,
     stubs: Vec<T3MsgStub>,
-    run_cache: Mutex<HashMap<String, T3SanitizedRunValue>>,
+    run_tokens_cache: Mutex<HashMap<String, Option<SessionTokens>>>,
     turn_cache: Mutex<HashMap<usize, SessionTurn>>,
 }
 
@@ -293,6 +297,11 @@ fn parse_rfc3339_secs(raw: Option<&str>) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
+fn parse_rfc3339_millis(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp_millis())
+}
+
 fn normalize_unix_secs(raw: i64) -> Option<i64> {
     if raw <= 0 {
         None
@@ -395,6 +404,8 @@ fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
         role: raw.role,
         text,
         tool_calls,
+        tool_calls_total: None,
+        tool_calls_truncated: None,
         files_touched,
         timestamp: raw.timestamp,
         timestamp_iso: format_iso(raw.timestamp),
@@ -504,8 +515,12 @@ fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
         // For T3 SQLite, the shared WAL changes whenever ANY other T3 thread runs; validate this
         // thread's own indexed message/item stamp (<0.5 ms) before invalidating its cached turns.
         if let CachedTurnsEntry::T3(ref t3) = entry {
-            let live_thread_stamp =
-                compute_t3_thread_stamp(&t3.db_path, &t3.thread_id, t3.has_items_table);
+            let live_thread_stamp = compute_t3_thread_stamp(
+                &t3.db_path,
+                &t3.thread_id,
+                t3.has_items_table,
+                t3.has_items_updated_at,
+            );
             if !live_thread_stamp.is_empty() && live_thread_stamp == t3.thread_stamp {
                 if let Ok(mut guard) = cache.lock() {
                     guard.update_stamp(&src, stamp);
@@ -585,16 +600,17 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut turns: Vec<RawTurn> = Vec::new();
     // tool_use_id -> (turn_idx, tool_call_idx) for pairing tool_result blocks
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
+        let line = String::from_utf8_lossy(&line_buf);
         if !is_droid
             && !line.contains("\"type\":\"user\"")
             && !line.contains("\"type\":\"assistant\"")
@@ -603,7 +619,7 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
         {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         if !is_droid && val.get("isMeta").and_then(Value::as_bool).unwrap_or(false) {
@@ -823,17 +839,18 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
     } else {
         Box::new(file)
     };
-    let reader = BufReader::with_capacity(64 * 1024, boxed);
+    let mut reader = BufReader::with_capacity(64 * 1024, boxed);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut turns: Vec<RawTurn> = Vec::new();
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
     let mut reducer = CodexTurnReducer::default();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let line = String::from_utf8_lossy(&line_buf);
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -943,7 +960,15 @@ fn sql_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn compute_t3_thread_stamp(db_path: &Path, thread_id: &str, has_items_table: bool) -> String {
+/// Fast per-thread freshness fingerprint (`msg_count|max_msg_ts|item_count|max_item_updated_at`)
+/// using indexed lookups so edits to OTHER threads in the same SQLite WAL never evict this thread's
+/// cache, while in-place tool item updates (`running` -> `completed`) invalidate immediately.
+fn compute_t3_thread_stamp(
+    db_path: &Path,
+    thread_id: &str,
+    has_items_table: bool,
+    has_items_updated_at: bool,
+) -> String {
     let tid_q = sql_quote(thread_id);
     let msg_sql = format!(
         "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), MAX(created_at), '') AS max_ts \
@@ -963,20 +988,36 @@ fn compute_t3_thread_stamp(db_path: &Path, thread_id: &str, has_items_table: boo
             (c, t)
         })
         .unwrap_or((0, String::new()));
-    let icnt = if has_items_table {
-        let item_sql = format!(
-            "SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_turn_items WHERE thread_id = {tid_q};"
-        );
+    let (icnt, imax_ts) = if has_items_table {
+        let item_sql = if has_items_updated_at {
+            format!(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), '') AS max_ts \
+                 FROM orchestration_v2_projection_turn_items WHERE thread_id = {tid_q};"
+            )
+        } else {
+            format!(
+                "SELECT COUNT(*) AS cnt, '' AS max_ts \
+                 FROM orchestration_v2_projection_turn_items WHERE thread_id = {tid_q};"
+            )
+        };
         query_sqlite_json_pub(db_path, &item_sql)
             .ok()
             .flatten()
             .and_then(|rows| rows.into_iter().next())
-            .and_then(|r| r.get("cnt").and_then(Value::as_i64))
-            .unwrap_or(0)
+            .map(|r| {
+                let c = r.get("cnt").and_then(Value::as_i64).unwrap_or(0);
+                let t = r
+                    .get("max_ts")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (c, t)
+            })
+            .unwrap_or((0, String::new()))
     } else {
-        0
+        (0, String::new())
     };
-    format!("{mcnt}|{mts}|{icnt}")
+    format!("{mcnt}|{mts}|{icnt}|{imax_ts}")
 }
 
 fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
@@ -992,8 +1033,14 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
     } else {
         "''"
     };
+    let msg_id_expr = if msg_cols.iter().any(|c| c == "message_id") {
+        "COALESCE(message_id, '')"
+    } else {
+        "''"
+    };
     let msg_sql = format!(
-        "SELECT {run_id_expr} AS run_id, role, COALESCE(created_at, '') AS created_at, \
+        "SELECT {msg_id_expr} AS message_id, {run_id_expr} AS run_id, role, \
+         COALESCE(created_at, '') AS created_at, \
          COALESCE(search_text, json_extract(payload_json, '$.text'), '') AS msg_text \
          FROM orchestration_v2_projection_messages \
          WHERE thread_id = {tid_q} {streaming_filter} AND role IN ('user', 'assistant') \
@@ -1003,24 +1050,86 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
         return None;
     };
 
-    // Lightweight check of which run_ids have tool items (NO payload_json scanned!) using the
-    // EXACT same SQL predicate and turn-keeping helper as `parse_t3_sqlite_incremental`.
+    // Lightweight metadata pass over `orchestration_v2_projection_turn_items` (NO payload_json!).
+    // Serves two purposes in one scan:
+    //  1) builds `runs_with_items` using the exact predicate as `parse_t3_sqlite_incremental`
+    //     so `turn_count == total_turns` stays 100% invariant;
+    //  2) distributes each tool item to the turn that preceded it by `ordinal` (matching
+    //     `user_message`/`assistant_message` rows) or `updated_at` vs `created_at` fallback.
     let item_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_turn_items");
     let has_items_table = !item_cols.is_empty();
+    let has_items_updated_at = item_cols.iter().any(|c| c == "updated_at");
+    let has_turn_item_id = item_cols.iter().any(|c| c == "turn_item_id");
+    let pt_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_provider_turns");
+    let ra_cols = sqlite_table_columns_pub(db_path, "orchestration_v2_projection_run_attempts");
+    let has_provider_turns_tables = !pt_cols.is_empty() && !ra_cols.is_empty();
+
+    struct ItemMeta {
+        item_id: String,
+        run_id: String,
+        item_type: String,
+        updated_at_ms: Option<i64>,
+    }
+
     let mut runs_with_items: HashSet<String> = HashSet::new();
+    let mut item_metas: Vec<ItemMeta> = Vec::new();
     if has_items_table {
-        let distinct_sql = format!(
-            "SELECT DISTINCT COALESCE(run_id, '') AS run_id \
+        let id_expr = if has_turn_item_id {
+            "COALESCE(turn_item_id, CAST(rowid AS TEXT))"
+        } else {
+            "CAST(rowid AS TEXT)"
+        };
+        let upd_expr = if has_items_updated_at {
+            "COALESCE(updated_at, '')"
+        } else {
+            "''"
+        };
+        let ord_expr = if item_cols.iter().any(|c| c == "ordinal") {
+            "ordinal, rowid"
+        } else {
+            "rowid"
+        };
+        let meta_sql = format!(
+            "SELECT {id_expr} AS item_id, COALESCE(run_id, '') AS run_id, \
+             COALESCE(type, '') AS item_type, {upd_expr} AS updated_at \
              FROM orchestration_v2_projection_turn_items \
              WHERE thread_id = {tid_q} \
-               AND type IN ({T3_TOOL_ITEM_TYPES_SQL});"
+               AND type IN ({T3_TOOL_ITEM_TYPES_SQL}, 'user_message', 'assistant_message') \
+             ORDER BY {ord_expr};"
         );
-        if let Ok(Some(rows)) = query_sqlite_json_pub(db_path, &distinct_sql) {
+        if let Ok(Some(rows)) = query_sqlite_json_pub(db_path, &meta_sql) {
+            item_metas.reserve(rows.len());
             for r in rows {
-                if let Some(rid) = r.get("run_id").and_then(Value::as_str) {
-                    if !rid.is_empty() {
-                        runs_with_items.insert(rid.to_owned());
-                    }
+                let item_id = r
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let run_id = r
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let item_type = r
+                    .get("item_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let updated_at_ms =
+                    parse_rfc3339_millis(r.get("updated_at").and_then(Value::as_str));
+                if item_type != "user_message"
+                    && item_type != "assistant_message"
+                    && !run_id.is_empty()
+                {
+                    runs_with_items.insert(run_id.clone());
+                }
+                if !item_id.is_empty() {
+                    item_metas.push(ItemMeta {
+                        item_id,
+                        run_id,
+                        item_type,
+                        updated_at_ms,
+                    });
                 }
             }
         }
@@ -1028,12 +1137,19 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
 
     let mut stubs: Vec<T3MsgStub> = Vec::with_capacity(msg_rows.len());
     let mut seen_tool_runs: HashSet<String> = HashSet::new();
+    let mut msg_id_to_stub: HashMap<String, usize> = HashMap::with_capacity(msg_rows.len() * 2);
+    let mut run_stubs: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut run_first_assistant: HashMap<String, usize> = HashMap::new();
+
     for row in msg_rows {
+        let msg_id = row.get("message_id").and_then(Value::as_str).unwrap_or("");
         let role = row.get("role").and_then(Value::as_str).unwrap_or("");
         let run_id = row.get("run_id").and_then(Value::as_str).unwrap_or("");
         let msg_text = row.get("msg_text").and_then(Value::as_str).unwrap_or("");
-        let ts = parse_rfc3339_secs(row.get("created_at").and_then(Value::as_str));
-        let Some((clean, owns_run_tools)) = t3_keep_message_turn(
+        let created_raw = row.get("created_at").and_then(Value::as_str);
+        let ts = parse_rfc3339_secs(created_raw);
+        let created_at_ms = parse_rfc3339_millis(created_raw);
+        let Some((clean, owns_run_tokens)) = t3_keep_message_turn(
             role,
             run_id,
             msg_text,
@@ -1042,202 +1158,284 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
         ) else {
             continue;
         };
+        let stub_idx = stubs.len();
+        if !msg_id.is_empty() {
+            msg_id_to_stub.insert(msg_id.to_owned(), stub_idx);
+            if let Some(stripped) = msg_id.strip_prefix("message:") {
+                msg_id_to_stub.insert(stripped.to_owned(), stub_idx);
+            }
+        }
+        if !run_id.is_empty() {
+            run_stubs
+                .entry(run_id.to_owned())
+                .or_default()
+                .push(stub_idx);
+            if role == "assistant" {
+                run_first_assistant
+                    .entry(run_id.to_owned())
+                    .or_insert(stub_idx);
+            }
+        }
         stubs.push(T3MsgStub {
             role: role.to_owned(),
             run_id: run_id.to_owned(),
             clean,
             ts,
-            owns_run_tools,
+            created_at_ms,
+            owns_run_tokens,
+            tool_item_ids: Vec::new(),
         });
     }
     if stubs.is_empty() {
         return None;
     }
-    let thread_stamp = compute_t3_thread_stamp(db_path, thread_id, has_items_table);
+
+    // Distribute tool items across message stubs in ordinal order so each tool appears after the
+    // message that preceded it (exact `*_message` ordinal tracking first, then `created_at <=
+    // updated_at` timestamp fallback, then first assistant message of the run).
+    let mut current_stub_by_run: HashMap<String, usize> = HashMap::new();
+    let mut last_matched_stub: Option<usize> = None;
+
+    for meta in item_metas {
+        if meta.item_type == "user_message" || meta.item_type == "assistant_message" {
+            let matched = msg_id_to_stub
+                .get(&meta.item_id)
+                .copied()
+                .or_else(|| {
+                    meta.item_id
+                        .strip_prefix("turn-item:message:")
+                        .and_then(|k| msg_id_to_stub.get(k).copied())
+                })
+                .or_else(|| {
+                    meta.item_id
+                        .strip_prefix("turn-item:")
+                        .and_then(|k| msg_id_to_stub.get(k).copied())
+                });
+            if let Some(sidx) = matched {
+                if !meta.run_id.is_empty() {
+                    current_stub_by_run.insert(meta.run_id, sidx);
+                }
+                last_matched_stub = Some(sidx);
+            }
+            continue;
+        }
+
+        let target_stub = current_stub_by_run
+            .get(&meta.run_id)
+            .copied()
+            .or(if meta.run_id.is_empty() {
+                last_matched_stub
+            } else {
+                None
+            })
+            .or_else(|| {
+                let item_ms = meta.updated_at_ms?;
+                if !meta.run_id.is_empty() {
+                    if let Some(candidates) = run_stubs.get(&meta.run_id) {
+                        let by_ts = candidates
+                            .iter()
+                            .copied()
+                            .rfind(|&idx| stubs[idx].created_at_ms.is_some_and(|m| m <= item_ms));
+                        if by_ts.is_some() {
+                            return by_ts;
+                        }
+                    }
+                } else {
+                    let by_ts = stubs
+                        .iter()
+                        .enumerate()
+                        .rfind(|(_, s)| s.created_at_ms.is_some_and(|m| m <= item_ms))
+                        .map(|(i, _)| i);
+                    if by_ts.is_some() {
+                        return by_ts;
+                    }
+                }
+                None
+            })
+            .or_else(|| run_first_assistant.get(&meta.run_id).copied())
+            .or_else(|| run_stubs.get(&meta.run_id).and_then(|v| v.first().copied()))
+            .or(last_matched_stub)
+            .unwrap_or(0);
+
+        stubs[target_stub].tool_item_ids.push(meta.item_id);
+    }
+
+    let thread_stamp =
+        compute_t3_thread_stamp(db_path, thread_id, has_items_table, has_items_updated_at);
     Some(T3CachedSession {
         db_path: db_path.to_path_buf(),
         thread_id: thread_id.to_owned(),
         thread_stamp,
         has_items_table,
+        has_items_updated_at,
+        has_turn_item_id,
+        has_provider_turns_tables,
         stubs,
-        run_cache: Mutex::new(HashMap::new()),
+        run_tokens_cache: Mutex::new(HashMap::new()),
         turn_cache: Mutex::new(HashMap::new()),
     })
 }
 
-fn fetch_and_sanitize_t3_run(t3: &T3CachedSession, run_id: &str) -> T3SanitizedRunValue {
+fn parse_raw_t3_item(item: &Value, raw_files: &mut BTreeSet<String>) -> Option<SessionToolCall> {
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+    let payload_str = item
+        .get("payload_json")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
+    let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
+    match item_type {
+        "command_execution" => {
+            if payload
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+            {
+                is_error = true;
+            }
+            if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
+                collect_path_mentions_pub(cmd, raw_files);
+            }
+            Some(SessionToolCall {
+                name: "command_execution".to_owned(),
+                input_summary: payload.get("input").and_then(raw_json_value),
+                output_summary: payload.get("output").and_then(raw_json_value),
+                is_error,
+            })
+        }
+        "dynamic_tool" => {
+            let name = payload
+                .get("toolName")
+                .or_else(|| payload.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            if let Some(inp) = payload.get("input") {
+                extract_paths_from_tool_input_raw(inp, raw_files);
+            }
+            Some(SessionToolCall {
+                name,
+                input_summary: payload.get("input").and_then(raw_json_value),
+                output_summary: payload.get("output").and_then(raw_json_value),
+                is_error,
+            })
+        }
+        "file_change" => {
+            if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
+                let trimmed = fname.trim();
+                if !trimmed.is_empty() && !trimmed.contains("://") && !trimmed.contains('@') {
+                    raw_files.insert(trimmed.to_owned());
+                }
+            }
+            Some(SessionToolCall {
+                name: "file_change".to_owned(),
+                input_summary: payload.get("fileName").and_then(raw_json_value),
+                output_summary: None,
+                is_error,
+            })
+        }
+        "file_search" => Some(SessionToolCall {
+            name: "file_search".to_owned(),
+            input_summary: payload
+                .get("title")
+                .or_else(|| payload.get("input"))
+                .and_then(raw_json_value),
+            output_summary: None,
+            is_error,
+        }),
+        "error" => Some(SessionToolCall {
+            name: "error".to_owned(),
+            input_summary: None,
+            output_summary: payload
+                .get("text")
+                .or_else(|| payload.get("title"))
+                .and_then(raw_json_value),
+            is_error: true,
+        }),
+        _ => None,
+    }
+}
+
+fn fetch_t3_items_batch(t3: &T3CachedSession, ids: &[String]) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    if !t3.has_items_table || ids.is_empty() {
+        return out;
+    }
+    let tid_q = sql_quote(&t3.thread_id);
+    for chunk in ids.chunks(250) {
+        let sql = if t3.has_turn_item_id {
+            let in_list = chunk
+                .iter()
+                .map(|id| sql_quote(id))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "SELECT turn_item_id AS item_id, type, status, payload_json \
+                 FROM orchestration_v2_projection_turn_items \
+                 WHERE thread_id = {tid_q} AND turn_item_id IN ({in_list});"
+            )
+        } else {
+            let in_list = chunk
+                .iter()
+                .filter_map(|id| id.parse::<i64>().ok().map(|n| n.to_string()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if in_list.is_empty() {
+                continue;
+            }
+            format!(
+                "SELECT CAST(rowid AS TEXT) AS item_id, type, status, payload_json \
+                 FROM orchestration_v2_projection_turn_items \
+                 WHERE thread_id = {tid_q} AND rowid IN ({in_list});"
+            )
+        };
+        if let Ok(Some(rows)) = query_sqlite_json_pub(&t3.db_path, &sql) {
+            for r in rows {
+                if let Some(id) = r.get("item_id").and_then(Value::as_str) {
+                    out.insert(id.to_owned(), r);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fetch_t3_run_tokens(t3: &T3CachedSession, run_id: &str) -> Option<SessionTokens> {
+    if !t3.has_provider_turns_tables || run_id.is_empty() {
+        return None;
+    }
+    if let Ok(guard) = t3.run_tokens_cache.lock() {
+        if let Some(hit) = guard.get(run_id) {
+            return hit.clone();
+        }
+    }
     let tid_q = sql_quote(&t3.thread_id);
     let rid_q = sql_quote(run_id);
-    let mut raw_tcs: Vec<SessionToolCall> = Vec::new();
-    let mut raw_files: BTreeSet<String> = BTreeSet::new();
-    let mut tokens: Option<SessionTokens> = None;
-
-    if t3.has_items_table {
-        let item_sql = format!(
-            "SELECT type, status, payload_json \
-             FROM orchestration_v2_projection_turn_items \
-             WHERE thread_id = {tid_q} \
-               AND run_id = {rid_q} \
-               AND type IN ({T3_TOOL_ITEM_TYPES_SQL}) \
-             ORDER BY ordinal \
-             LIMIT {MAX_T3_TOOLS_PER_RUN};"
-        );
-        if let Ok(Some(items)) = query_sqlite_json_pub(&t3.db_path, &item_sql) {
-            for item in items {
-                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                let payload_str = item
-                    .get("payload_json")
-                    .and_then(Value::as_str)
-                    .unwrap_or("{}");
-                let payload: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
-                let mut is_error = matches!(status, "failed" | "error") || item_type == "error";
-                match item_type {
-                    "command_execution" => {
-                        if payload
-                            .get("exitCode")
-                            .and_then(Value::as_i64)
-                            .is_some_and(|c| c != 0)
-                        {
-                            is_error = true;
-                        }
-                        if let Some(cmd) = payload.get("input").and_then(Value::as_str) {
-                            collect_path_mentions_pub(cmd, &mut raw_files);
-                        }
-                        raw_tcs.push(SessionToolCall {
-                            name: "command_execution".to_owned(),
-                            input_summary: payload.get("input").and_then(raw_json_value),
-                            output_summary: payload.get("output").and_then(raw_json_value),
-                            is_error,
-                        });
-                    }
-                    "dynamic_tool" => {
-                        let name = payload
-                            .get("toolName")
-                            .or_else(|| payload.get("title"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("tool")
-                            .to_owned();
-                        if let Some(inp) = payload.get("input") {
-                            extract_paths_from_tool_input_raw(inp, &mut raw_files);
-                        }
-                        raw_tcs.push(SessionToolCall {
-                            name,
-                            input_summary: payload.get("input").and_then(raw_json_value),
-                            output_summary: payload.get("output").and_then(raw_json_value),
-                            is_error,
-                        });
-                    }
-                    "file_change" => {
-                        if let Some(fname) = payload.get("fileName").and_then(Value::as_str) {
-                            let trimmed = fname.trim();
-                            if !trimmed.is_empty()
-                                && !trimmed.contains("://")
-                                && !trimmed.contains('@')
-                            {
-                                raw_files.insert(trimmed.to_owned());
-                            }
-                        }
-                        raw_tcs.push(SessionToolCall {
-                            name: "file_change".to_owned(),
-                            input_summary: payload.get("fileName").and_then(raw_json_value),
-                            output_summary: None,
-                            is_error,
-                        });
-                    }
-                    "file_search" => {
-                        raw_tcs.push(SessionToolCall {
-                            name: "file_search".to_owned(),
-                            input_summary: payload
-                                .get("title")
-                                .or_else(|| payload.get("input"))
-                                .and_then(raw_json_value),
-                            output_summary: None,
-                            is_error,
-                        });
-                    }
-                    "error" => {
-                        raw_tcs.push(SessionToolCall {
-                            name: "error".to_owned(),
-                            input_summary: None,
-                            output_summary: payload
-                                .get("text")
-                                .or_else(|| payload.get("title"))
-                                .and_then(raw_json_value),
-                            is_error: true,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let pt_cols =
-        sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_provider_turns");
-    let ra_cols = sqlite_table_columns_pub(&t3.db_path, "orchestration_v2_projection_run_attempts");
-    if !pt_cols.is_empty() && !ra_cols.is_empty() {
-        let tok_sql = format!(
-            "SELECT COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
-             FROM orchestration_v2_projection_provider_turns pt \
-             INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
-             WHERE pt.thread_id = {tid_q} AND ra.run_id = {rid_q};"
-        );
-        if let Ok(Some(trows)) = query_sqlite_json_pub(&t3.db_path, &tok_sql) {
-            let mut acc = SessionTokens::default();
-            for r in trows {
-                let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
-                if !tj.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(tj) {
-                        if let Some(tok) = extract_usage_tokens(&v) {
-                            acc.add_assign(&tok);
-                        }
+    let tok_sql = format!(
+        "SELECT COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage'), '') AS tok_json \
+         FROM orchestration_v2_projection_provider_turns pt \
+         INNER JOIN orchestration_v2_projection_run_attempts ra ON ra.attempt_id = pt.run_attempt_id \
+         WHERE pt.thread_id = {tid_q} AND ra.run_id = {rid_q};"
+    );
+    let mut acc = SessionTokens::default();
+    if let Ok(Some(trows)) = query_sqlite_json_pub(&t3.db_path, &tok_sql) {
+        for r in trows {
+            let tj = r.get("tok_json").and_then(Value::as_str).unwrap_or("");
+            if !tj.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(tj) {
+                    if let Some(tok) = extract_usage_tokens(&v) {
+                        acc.add_assign(&tok);
                     }
                 }
             }
-            if !acc.is_empty() {
-                tokens = Some(acc);
-            }
         }
     }
-
-    // Sanitize (redact & clip) ONCE before caching so repeat pages pay ZERO regex overhead!
-    let mut sanitized_files = BTreeSet::new();
-    for rf in raw_files {
-        let (masked, _) = redact_secrets(&rf);
-        if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
-            sanitized_files.insert(masked);
-        }
+    let built = (!acc.is_empty()).then_some(acc);
+    if let Ok(mut guard) = t3.run_tokens_cache.lock() {
+        guard.insert(run_id.to_owned(), built.clone());
     }
-    let sanitized_tcs: Vec<SessionToolCall> = raw_tcs
-        .into_iter()
-        .map(|tc| {
-            let input_summary = tc
-                .input_summary
-                .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
-                .filter(|s| !s.is_empty());
-            if let Some(ref inp) = input_summary {
-                collect_path_mentions_pub(inp, &mut sanitized_files);
-            }
-            SessionToolCall {
-                name: redact_and_clip(&tc.name, 120),
-                input_summary,
-                output_summary: tc
-                    .output_summary
-                    .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
-                    .filter(|s| !s.is_empty()),
-                is_error: tc.is_error,
-            }
-        })
-        .collect();
-    let files_vec: Vec<String> = sanitized_files
-        .into_iter()
-        .filter(|p| !p.contains("://") && !p.contains('@'))
-        .map(|p| redact_secrets(&p).0)
-        .filter(|p| !p.is_empty())
-        .take(30)
-        .collect();
-    (Arc::new(sanitized_tcs), Arc::new(files_vec), tokens)
+    built
 }
 
 fn materialize_t3_page_sanitized(
@@ -1247,80 +1445,140 @@ fn materialize_t3_page_sanitized(
     eff_max_chars: usize,
 ) -> (Vec<SessionTurn>, usize, bool, Option<usize>, bool) {
     let total_turns = t3.stubs.len();
+    let page_end = (cursor + eff_limit).min(total_turns);
     let mut selected: Vec<SessionTurn> = Vec::with_capacity(eff_limit.min(32));
     let mut used_chars = 0usize;
     let mut truncated = false;
 
-    for (idx, stub) in t3.stubs.iter().enumerate().skip(cursor).take(eff_limit) {
-        let turn_index = idx + 1;
-        let cached_turn = t3
-            .turn_cache
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&turn_index).cloned());
-        let mut turn = if let Some(hit) = cached_turn {
-            hit
-        } else {
-            let text = redact_collapse_and_clip(&stub.clean, MAX_TURN_TEXT_CHARS);
-            let mut files = BTreeSet::new();
-            collect_path_mentions_pub(&text, &mut files);
-            let (tool_calls, run_files, tokens) = if stub.owns_run_tools && !stub.run_id.is_empty()
-            {
-                let cached_run = t3
-                    .run_cache
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.get(&stub.run_id).cloned());
-                let (tcs, rfiles, rtok) = match cached_run {
-                    Some(hit) => hit,
-                    None => {
-                        let built = fetch_and_sanitize_t3_run(t3, &stub.run_id);
-                        if let Ok(mut guard) = t3.run_cache.lock() {
-                            guard.insert(stub.run_id.clone(), built.clone());
-                        }
-                        built
-                    }
-                };
-                ((*tcs).clone(), Some(rfiles), rtok)
-            } else {
-                (Vec::new(), None, None)
-            };
-            if let Some(rfiles) = run_files {
-                for f in rfiles.iter() {
-                    files.insert(f.clone());
+    // Fetch uncached tool payloads in small turn windows (<= 20 turns per SQL batch) so pages
+    // that fill `eff_max_chars` early never waste SQLite I/O on turns beyond the budget.
+    let mut win_start = cursor;
+    while win_start < page_end {
+        let win_end = (win_start + 20).min(page_end);
+        let mut needed_ids: Vec<String> = Vec::new();
+        {
+            let cache_guard = t3.turn_cache.lock().ok();
+            for (idx, stub) in t3.stubs.iter().enumerate().take(win_end).skip(win_start) {
+                let turn_index = idx + 1;
+                if cache_guard
+                    .as_ref()
+                    .is_some_and(|g| g.contains_key(&turn_index))
+                {
+                    continue;
+                }
+                for id in stub.tool_item_ids.iter().take(MAX_T3_TOOLS_PER_TURN) {
+                    needed_ids.push(id.clone());
                 }
             }
-            let built_turn = SessionTurn {
-                turn_index,
-                role: stub.role.clone(),
-                text,
-                tool_calls,
-                files_touched: files.into_iter().take(30).collect(),
-                timestamp: stub.ts,
-                timestamp_iso: format_iso(stub.ts),
-                tokens: tokens.filter(|t| !t.is_empty()),
-            };
-            if let Ok(mut guard) = t3.turn_cache.lock() {
-                // Keep per-thread sanitized turn cache bounded to avoid unbounded memory on huge threads
-                if guard.len() >= 400 {
-                    guard.clear();
-                }
-                guard.insert(turn_index, built_turn.clone());
-            }
-            built_turn
-        };
+        }
+        let fetched_items = fetch_t3_items_batch(t3, &needed_ids);
 
-        let cost = estimate_turn_chars(&turn);
-        if !selected.is_empty() && used_chars + cost > eff_max_chars {
-            truncated = true;
+        let mut budget_hit = false;
+        for idx in win_start..win_end {
+            let stub = &t3.stubs[idx];
+            let turn_index = idx + 1;
+            let cached_turn = t3
+                .turn_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.get(&turn_index).cloned());
+            let mut turn = if let Some(hit) = cached_turn {
+                hit
+            } else {
+                let text = redact_collapse_and_clip(&stub.clean, MAX_TURN_TEXT_CHARS);
+                let mut files = BTreeSet::new();
+                collect_path_mentions_pub(&text, &mut files);
+
+                let total_turn_tools = stub.tool_item_ids.len();
+                let cap_truncated = total_turn_tools > MAX_T3_TOOLS_PER_TURN;
+                let mut raw_files = BTreeSet::new();
+                let mut tool_calls: Vec<SessionToolCall> =
+                    Vec::with_capacity(total_turn_tools.min(MAX_T3_TOOLS_PER_TURN));
+                for id in stub.tool_item_ids.iter().take(MAX_T3_TOOLS_PER_TURN) {
+                    if let Some(item_row) = fetched_items.get(id) {
+                        if let Some(tc) = parse_raw_t3_item(item_row, &mut raw_files) {
+                            let input_summary = tc
+                                .input_summary
+                                .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
+                                .filter(|s| !s.is_empty());
+                            if let Some(ref inp) = input_summary {
+                                collect_path_mentions_pub(inp, &mut files);
+                            }
+                            tool_calls.push(SessionToolCall {
+                                name: redact_and_clip(&tc.name, 120),
+                                input_summary,
+                                output_summary: tc
+                                    .output_summary
+                                    .map(|s| redact_and_clip(&s, MAX_TOOL_SUMMARY_CHARS))
+                                    .filter(|s| !s.is_empty()),
+                                is_error: tc.is_error,
+                            });
+                        }
+                    }
+                }
+                for rf in raw_files {
+                    let (masked, _) = redact_secrets(&rf);
+                    if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
+                        files.insert(masked);
+                    }
+                }
+                let tokens = if stub.owns_run_tokens && !stub.run_id.is_empty() {
+                    fetch_t3_run_tokens(t3, &stub.run_id)
+                } else {
+                    None
+                };
+                let built_turn = SessionTurn {
+                    turn_index,
+                    role: stub.role.clone(),
+                    text,
+                    tool_calls,
+                    tool_calls_total: cap_truncated.then_some(total_turn_tools),
+                    tool_calls_truncated: cap_truncated.then_some(true),
+                    files_touched: files
+                        .into_iter()
+                        .filter(|p| !p.contains("://") && !p.contains('@'))
+                        .map(|p| redact_secrets(&p).0)
+                        .filter(|p| !p.is_empty())
+                        .take(30)
+                        .collect(),
+                    timestamp: stub.ts,
+                    timestamp_iso: format_iso(stub.ts),
+                    tokens: tokens.filter(|t| !t.is_empty()),
+                };
+                if let Ok(mut guard) = t3.turn_cache.lock() {
+                    if guard.len() >= 400 {
+                        guard.clear();
+                    }
+                    guard.insert(turn_index, built_turn.clone());
+                }
+                built_turn
+            };
+
+            let cost = estimate_turn_chars(&turn);
+            if !selected.is_empty() && used_chars + cost > eff_max_chars {
+                truncated = true;
+                budget_hit = true;
+                break;
+            }
+            if selected.is_empty() && cost > eff_max_chars {
+                turn.text = clip_chars(&turn.text, eff_max_chars.saturating_sub(256).max(256));
+                if estimate_turn_chars(&turn) > eff_max_chars && turn.tool_calls.len() > 1 {
+                    let orig_total = turn.tool_calls_total.unwrap_or(turn.tool_calls.len());
+                    while turn.tool_calls.len() > 1 && estimate_turn_chars(&turn) > eff_max_chars {
+                        turn.tool_calls.pop();
+                    }
+                    turn.tool_calls_total = Some(orig_total);
+                    turn.tool_calls_truncated = Some(true);
+                }
+                truncated = true;
+            }
+            used_chars += estimate_turn_chars(&turn);
+            selected.push(turn);
+        }
+        if budget_hit {
             break;
         }
-        if selected.is_empty() && cost > eff_max_chars {
-            turn.text = clip_chars(&turn.text, eff_max_chars.saturating_sub(256).max(256));
-            truncated = true;
-        }
-        used_chars += estimate_turn_chars(&turn);
-        selected.push(turn);
+        win_start = win_end;
     }
 
     let last_returned = selected.last().map(|t| t.turn_index);
@@ -1600,14 +1858,15 @@ fn read_openclaw_legacy_turns(path: &Path) -> Vec<RawTurn> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::with_capacity(32 * 1024, file);
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut turns = Vec::new();
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let line = String::from_utf8_lossy(&line_buf);
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         let msg = val.get("message").unwrap_or(&val);
@@ -1724,18 +1983,19 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
     let Ok(file) = File::open(tr_path) else {
         return Vec::new();
     };
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
     let mut turns: Vec<RawTurn> = Vec::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty()
-            || line.len() > MAX_LINE_BYTES
-            || (!line.contains("USER_INPUT") && !line.contains("PLANNER_RESPONSE"))
-        {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let line = String::from_utf8_lossy(&line_buf);
+        if !line.contains("USER_INPUT") && !line.contains("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");

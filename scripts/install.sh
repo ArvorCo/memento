@@ -417,7 +417,7 @@ install_program() {
     release) install_from_release ;;
     source) install_from_source ;;
     auto)
-      if command_exists brew; then
+      if ! is_isolated_install_home && command_exists brew; then
         install_with_homebrew
       elif command_exists curl; then
         install_from_release
@@ -499,65 +499,84 @@ install_missing_support_files() {
   fi
 }
 
+run_mcp_cli() {
+  if is_isolated_install_home; then
+    run_command env "HOME=$memento_user_home" "$@"
+  else
+    run_command "$@"
+  fi
+}
+
+run_mcp_remove_cmd() {
+  if is_isolated_install_home; then
+    env "HOME=$memento_user_home" "$@" >/dev/null 2>&1 || true
+  else
+    "$@" >/dev/null 2>&1 || true
+  fi
+}
+
 remove_existing_mcp() {
   local target="$1"
   [[ "$memento_dry_run" -eq 0 ]] || return 0
   case "$target" in
-    codex) codex mcp remove memento >/dev/null 2>&1 || true ;;
+    codex) run_mcp_remove_cmd codex mcp remove memento ;;
     claude-code)
       if [[ "$memento_scope" == "project" ]]; then
-        (cd "$memento_project_dir" && claude mcp remove --scope project memento >/dev/null 2>&1) || true
+        (cd "$memento_project_dir" && run_mcp_remove_cmd claude mcp remove --scope project memento) || true
       else
-        claude mcp remove --scope user memento >/dev/null 2>&1 || true
+        run_mcp_remove_cmd claude mcp remove --scope user memento
       fi
       ;;
-    openclaw) openclaw mcp unset memento >/dev/null 2>&1 || true ;;
+    openclaw) run_mcp_remove_cmd openclaw mcp unset memento ;;
   esac
 }
 
 configure_codex_mcp() {
-  local mcp_binary="$1"
+  local mcp_binary="$1" eff_data_dir
   local arguments=(codex mcp add)
   command_exists codex || {
     warn "Codex CLI is not installed; skill is available but MCP registration was skipped"
     return
   }
-  [[ -z "$memento_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$memento_data_dir")
+  eff_data_dir="$(effective_data_dir)"
+  [[ -z "$eff_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$eff_data_dir")
   arguments+=(memento -- "$mcp_binary")
   remove_existing_mcp codex
-  run_command "${arguments[@]}"
+  run_mcp_cli "${arguments[@]}"
 }
 
 configure_claude_mcp() {
-  local mcp_binary="$1"
+  local mcp_binary="$1" eff_data_dir
   local arguments=(claude mcp add --transport stdio --scope "$memento_scope")
   command_exists claude || {
     warn "Claude Code is not installed; skill is available but MCP registration was skipped"
     return
   }
-  [[ -z "$memento_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$memento_data_dir")
+  eff_data_dir="$(effective_data_dir)"
+  [[ -z "$eff_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$eff_data_dir")
   arguments+=(memento -- "$mcp_binary")
   remove_existing_mcp claude-code
   if [[ "$memento_scope" == "project" && "$memento_dry_run" -eq 0 ]]; then
-    (cd "$memento_project_dir" && run_command "${arguments[@]}")
+    (cd "$memento_project_dir" && run_mcp_cli "${arguments[@]}")
   else
-    run_command "${arguments[@]}"
+    run_mcp_cli "${arguments[@]}"
   fi
 }
 
 configure_openclaw_mcp() {
-  local mcp_binary="$1"
+  local mcp_binary="$1" eff_data_dir
   local arguments=(openclaw mcp add memento --command "$mcp_binary")
   command_exists openclaw || {
     warn "OpenClaw is not installed; skill is available but MCP registration was skipped"
     return
   }
-  [[ -z "$memento_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$memento_data_dir")
+  eff_data_dir="$(effective_data_dir)"
+  [[ -z "$eff_data_dir" ]] || arguments+=(--env "MEMENTO_DATA_DIR=$eff_data_dir")
   if [[ "$memento_skip_init" -eq 1 || -z "$memento_vault_root" ]]; then
     arguments+=(--no-probe)
   fi
   remove_existing_mcp openclaw
-  run_command "${arguments[@]}"
+  run_mcp_cli "${arguments[@]}"
 }
 
 target_wants_mcp() {
@@ -594,11 +613,22 @@ configure_integrations() {
   done
 }
 
+path_within_dir() {
+  local candidate="${1%/}" base="${2%/}"
+  [[ "$candidate" == "$base" || "$candidate" == "$base/"* ]]
+}
+
 effective_data_dir() {
   if [[ -n "$memento_data_dir" ]]; then
     printf '%s\n' "$memento_data_dir"
   elif is_isolated_install_home; then
-    printf '%s\n' "${MEMENTO_DATA_DIR:-$memento_user_home/.memento}"
+    # Ignore an inherited MEMENTO_DATA_DIR pointing outside the isolated home so isolated
+    # installs never write daemon.toml or start daemons in the host user's real ~/.memento.
+    if [[ -n "${MEMENTO_DATA_DIR:-}" ]] && path_within_dir "$MEMENTO_DATA_DIR" "$memento_user_home"; then
+      printf '%s\n' "$MEMENTO_DATA_DIR"
+    else
+      printf '%s\n' "$memento_user_home/.memento"
+    fi
   elif [[ -n "${MEMENTO_DATA_DIR:-}" ]]; then
     printf '%s\n' "$MEMENTO_DATA_DIR"
   fi
@@ -607,10 +637,39 @@ effective_data_dir() {
 run_memento() {
   local eff_data_dir
   eff_data_dir="$(effective_data_dir)"
-  if [[ -n "$eff_data_dir" ]]; then
+  if is_isolated_install_home; then
+    run_command env "HOME=$memento_user_home" "MEMENTO_DATA_DIR=$eff_data_dir" "$@"
+  elif [[ -n "$eff_data_dir" ]]; then
     run_command env "MEMENTO_DATA_DIR=$eff_data_dir" "$@"
   else
     run_command "$@"
+  fi
+}
+
+stop_isolated_daemon() {
+  local data_dir="$1" pid_file pid cmd attempt=0
+  pid_file="$data_dir/mementod.pid"
+  if [[ -f "$pid_file" ]]; then
+    pid="$(tr -d '[:space:]' <"$pid_file" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+      if [[ -z "$cmd" || "$cmd" == *mementod* ]]; then
+        kill -TERM "$pid" 2>/dev/null || true
+        while kill -0 "$pid" 2>/dev/null && [[ "$attempt" -lt 30 ]]; do
+          sleep 0.1
+          ((attempt += 1))
+        done
+        if ! kill -0 "$pid" 2>/dev/null; then
+          log "stopped temporary isolated mementod (pid $pid) in $data_dir"
+          return 0
+        fi
+        warn "temporary isolated mementod (pid $pid) is still running in $data_dir; stop it with: kill $pid"
+        return 0
+      fi
+    fi
+  fi
+  if run_memento memento status --no-start --json >/dev/null 2>&1; then
+    warn "an unmanaged isolated mementod is still running for $data_dir; stop it via $pid_file"
   fi
 }
 
@@ -746,11 +805,20 @@ initialize_runtime() {
     return
   fi
 
-  local init_args=() configured_now=0
+  local init_args=() configured_now=0 eff_data_dir iso_had_daemon=0
+  eff_data_dir="$(effective_data_dir)"
+  [[ -n "$eff_data_dir" ]] || eff_data_dir="$memento_user_home/.memento"
+
+  if is_isolated_install_home && [[ "$memento_dry_run" -eq 0 ]]; then
+    if run_memento memento status --no-start --json >/dev/null 2>&1; then
+      iso_had_daemon=1
+    fi
+  fi
+
   if [[ -n "$memento_vault_root" ]]; then
     init_args=(--vault-root "$memento_vault_root")
     if [[ -n "$memento_schedule" ]]; then init_args+=(--schedule "$memento_schedule"); fi
-    if [[ ! -e "${memento_data_dir:-${MEMENTO_DATA_DIR:-$memento_user_home/.memento}}/config/daemon.toml" ]]; then
+    if [[ ! -e "$eff_data_dir/config/daemon.toml" ]]; then
       configured_now=1
     fi
     run_memento memento init "${init_args[@]}" --configure-only
@@ -792,8 +860,13 @@ initialize_runtime() {
     run_memento memento doctor
     if ! is_isolated_install_home; then
       run_memento memento status --no-start
-    elif [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
-      run_memento memento status --no-start
+    else
+      if [[ "$memento_dry_run" -eq 0 ]] && run_memento memento status --no-start --json >/dev/null 2>&1; then
+        run_memento memento status --no-start
+      fi
+      if [[ "$memento_dry_run" -eq 0 && "$iso_had_daemon" -eq 0 ]]; then
+        stop_isolated_daemon "$eff_data_dir"
+      fi
     fi
   fi
 }

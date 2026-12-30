@@ -5,6 +5,56 @@ All notable changes to Memento are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.39] - 2026-12-30
+
+### Fixed
+
+- **CLI flag redaction under nested escapes & index assignment (`REDACTION_RULE_VERSION = 18`)**:
+  - added `cli_markup_triggers()` to the multi-layer escape-decoding fast gate and deferred all
+    unquoted CLI/markup value rules when a value begins with escaped quotes (`\"`, `\\\"`,
+    `\\\\\\\"`, up to 6 layers) so backslashes are never masked in place of the secret across
+    `docker login -p`, `curl -u`, `sshpass -p`, `mysql -p`, `redis-cli -a`, `gh auth login --with-token <<<`,
+    `--password` / `--token` / `--api-key`, `dbt --vars`, `sops --set`, and XML/CLI commands in
+    text, `tool_calls[].input_summary`, and `output_summary`
+  - extended `named_secret()` to mask bracket-index credential assignments such as
+    `os.environ["OPENAI_API_KEY"] = "..."` and `process.env["API_TOKEN"] = "..."` across escape
+    depths 0–4 while preserving innocent lookups and references
+- **T3 `sessions show` tool distribution, pagination, truncation markers, and cache freshness**:
+  - removed the silent `MAX_T3_TOOLS_PER_RUN = 64` cut; distributed tool items across the turns of
+    each run in `ordinal` order (matching `user_message`/`assistant_message` items, with
+    `created_at <= updated_at` fallback) and batch-loaded `payload_json` only for the turns on the
+    requested page
+  - added optional `tool_calls_total` and `tool_calls_truncated` fields on `SessionTurn` whenever
+    a single turn exceeds the per-turn cap or page character budget
+  - included `MAX(updated_at)` from `orchestration_v2_projection_turn_items` in the per-thread
+    cache stamp so in-place `running -> completed` tool updates invalidate immediately without
+    evicting cached turns when other threads write to the same SQLite database
+- **Oversized JSONL lines (> 512 KiB) no longer drop turns**:
+  - replaced the 512 KiB hard line skip in both `parsers.rs` and `turns.rs` with a shared bounded
+    JSONL reader (32 MiB hard safety cap) that strips oversized embedded image/binary payloads
+    (`input_image`, `image_url`, base64 `source.data`) and safely clips oversized text/tool strings
+    before JSON parsing, keeping user turns, assistant replies, clipped tool outputs, and
+    `turn_count == total_turns` parity intact
+- **Unique session IDs across all sources**:
+  - derived distinct IDs for Claude Desktop `local-agent-mode-sessions/.../local_<id>/audit.jsonl`
+    files from inner `session_id` (falling back to `local_<id>`) instead of colliding on `claude::audit`
+  - deduplicated identical session IDs at both index-write time and list/search/show read time
+    (preferring highest `turn_count`, then newest `timestamp`) so duplicate Claude `subagents/`
+    files and multi-root Antigravity conversations appear once with the most complete copy
+- **Exact T3 ↔ native session fusion**:
+  - matched T3 threads to underlying Claude/Codex/Antigravity sessions via exact
+    `orchestration_v2_projection_provider_threads.payload_json` `$.nativeThreadRef.nativeId`,
+    falling back to repo/time proximity only when `nativeId` is absent and the native file
+    explicitly declares T3 origin (`entrypoint: "t3-code"` or `originator: "T3 Code"`);
+    independent CLI sessions are never fused or assigned false `parent_session_id` / `working`
+- **`scripts/install.sh` isolated-home hardening (`MEMENTO_INSTALL_HOME != HOME`)**:
+  - ran `codex`/`claude`/`openclaw` MCP remove/add commands with `HOME=$MEMENTO_INSTALL_HOME` and
+    `--env MEMENTO_DATA_DIR=...`, ignored inherited host `MEMENTO_DATA_DIR` outside the isolated
+    home, stopped unmanaged isolated `mementod` processes spawned by `memento doctor`, and skipped
+    `brew install` under `--program auto` when isolated; extended `scripts/test-install.sh`
+- **Offline glossary additions**: added multi-word phrase translations `tentar novamente` → `retry`
+  and `mot de passe` → `password`
+
 ## [0.4.38] - 2026-12-29
 
 ### Fixed

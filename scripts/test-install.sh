@@ -23,7 +23,7 @@ for command_name in memento mementod memento-mcp codex claude openclaw; do
   cat >"$command_path" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s' "$(basename "$0")" >>"$MEMENTO_TEST_LOG"
+printf 'HOME=%s %s' "${HOME:-UNSET}" "$(basename "$0")" >>"$MEMENTO_TEST_LOG"
 printf ' %s' "$@" >>"$MEMENTO_TEST_LOG"
 printf '\n' >>"$MEMENTO_TEST_LOG"
 if [[ "${1:-}" == "--version" ]]; then
@@ -50,10 +50,16 @@ export PATH="$memento_test_fake_bin:$PATH"
 test -f "$memento_test_home/.agents/skills/memento-runtime/SKILL.md"
 test -f "$memento_test_home/.claude/skills/memento-runtime/SKILL.md"
 test -f "$OPENCLAW_STATE_DIR/skills/memento-runtime/SKILL.md"
-grep -F "codex mcp add memento -- $memento_test_fake_bin/memento-mcp" "$memento_test_log" >/dev/null
-grep -F "claude mcp add --transport stdio --scope user memento -- $memento_test_fake_bin/memento-mcp" \
+# Item 7a (0.4.39): isolated MEMENTO_INSTALL_HOME must run agent MCP CLIs with
+# HOME=$MEMENTO_INSTALL_HOME (never real $HOME) and pass --env MEMENTO_DATA_DIR=...
+grep -F "HOME=$memento_test_home codex mcp remove memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home codex mcp add --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
   "$memento_test_log" >/dev/null
-grep -F "openclaw mcp add memento --command $memento_test_fake_bin/memento-mcp --no-probe" \
+grep -F "HOME=$memento_test_home claude mcp remove --scope user memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home claude mcp add --transport stdio --scope user --env MEMENTO_DATA_DIR=$memento_test_home/.memento memento -- $memento_test_fake_bin/memento-mcp" \
+  "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home openclaw mcp unset memento" "$memento_test_log" >/dev/null
+grep -F "HOME=$memento_test_home openclaw mcp add memento --command $memento_test_fake_bin/memento-mcp --env MEMENTO_DATA_DIR=$memento_test_home/.memento --no-probe" \
   "$memento_test_log" >/dev/null
 
 : >"$memento_test_log"
@@ -284,5 +290,146 @@ if grep -q 'DATA_DIR=UNSET' "$memento_item7_env_log"; then
   exit 1
 fi
 grep -q "DATA_DIR=$memento_item7_home/.memento ARGS=init --vault-root $memento_item7_vault --configure-only" "$memento_item7_env_log"
+
+# Item 7b (0.4.39): isolated MEMENTO_INSTALL_HOME MUST ignore an inherited MEMENTO_DATA_DIR
+# pointing outside $MEMENTO_INSTALL_HOME (e.g. $HOME/.memento) when --data-dir was not passed.
+memento_item7b_home="$memento_test_temp/item7b-home"
+memento_item7b_prefix="$memento_test_temp/item7b-prefix"
+memento_item7b_vault="$memento_test_temp/item7b-vault"
+memento_item7b_outside="$memento_test_temp/outside-host-data"
+memento_item7b_env_log="$memento_test_temp/item7b-env.log"
+mkdir -p "$memento_item7b_home" "$memento_item7b_prefix/bin" "$memento_item7b_vault" "$memento_item7b_outside"
+cp "$memento_test_root/scripts/install.sh" "$memento_item7b_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item7b_prefix/bin/memento-agent-install"
+memento_item7b_stub="$memento_test_temp/item7b-stub"
+mkdir -p "$memento_item7b_stub"
+cat >"$memento_item7b_stub/memento" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then
+  printf 'memento 0.1.0\n'
+  exit 0
+fi
+printf 'HOME=%s DATA_DIR=%s ARGS=%s\n' "\${HOME:-UNSET}" "\${MEMENTO_DATA_DIR:-UNSET}" "\$*" >>"$memento_item7b_env_log"
+if [[ "\${1:-}" == "status" && "\$*" == *"--no-start"* ]]; then
+  exit 1
+fi
+exit 0
+EOF
+cp "$memento_item7_stub/mementod" "$memento_item7_stub/memento-mcp" "$memento_item7b_stub/"
+chmod 755 "$memento_item7b_stub/memento" "$memento_item7b_stub/mementod" "$memento_item7b_stub/memento-mcp"
+
+MEMENTO_DATA_DIR="$memento_item7b_outside" \
+  PATH="$memento_item7b_stub:/usr/bin:/bin" \
+  MEMENTO_INSTALL_HOME="$memento_item7b_home" \
+  MEMENTO_INSTALL_PREFIX="$memento_item7b_prefix" \
+  MEMENTO_SKILL_SOURCE="$memento_test_root/.agents/skills/memento-runtime" \
+  "$memento_item7b_prefix/bin/memento-agent-install" \
+  --program skip \
+  --agent generic \
+  --integration cli \
+  --vault "$memento_item7b_vault"
+
+if grep -F "DATA_DIR=$memento_item7b_outside" "$memento_item7b_env_log" >/dev/null; then
+  printf 'FAIL (Item 7b): isolated install inherited outside MEMENTO_DATA_DIR:\n' >&2
+  cat "$memento_item7b_env_log" >&2
+  exit 1
+fi
+grep -F "DATA_DIR=$memento_item7b_home/.memento ARGS=init --vault-root $memento_item7b_vault --configure-only" "$memento_item7b_env_log" >/dev/null
+
+# Item 7c (0.4.39): isolated MEMENTO_INSTALL_HOME MUST stop an unmanaged mementod spawned during
+# `memento doctor` (recorded in $data_dir/mementod.pid) before exiting.
+memento_item7c_home="$memento_test_temp/item7c-home"
+memento_item7c_prefix="$memento_test_temp/item7c-prefix"
+memento_item7c_vault="$memento_test_temp/item7c-vault"
+memento_item7c_stub="$memento_test_temp/item7c-stub"
+memento_item7c_pid_record="$memento_test_temp/item7c-spawned.pid"
+mkdir -p "$memento_item7c_home" "$memento_item7c_prefix/bin" "$memento_item7c_vault" "$memento_item7c_stub"
+cp "$memento_test_root/scripts/install.sh" "$memento_item7c_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item7c_prefix/bin/memento-agent-install"
+cat >"$memento_item7c_stub/fake-mementod" <<'EOF'
+#!/usr/bin/env bash
+trap 'exit 0' TERM INT
+sleep 30 &
+wait $!
+EOF
+cat >"$memento_item7c_stub/memento" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "--version" ]]; then
+  printf 'memento 0.1.0\n'
+  exit 0
+fi
+if [[ "\${1:-}" == "doctor" ]]; then
+  mkdir -p "\$MEMENTO_DATA_DIR"
+  "$memento_item7c_stub/fake-mementod" </dev/null >/dev/null 2>&1 &
+  dpid=\$!
+  printf '%s\n' "\$dpid" >"\$MEMENTO_DATA_DIR/mementod.pid"
+  printf '%s\n' "\$dpid" >"$memento_item7c_pid_record"
+  exit 0
+fi
+if [[ "\${1:-}" == "status" && "\$*" == *"--no-start"* ]]; then
+  if [[ -f "\${MEMENTO_DATA_DIR:-}/mementod.pid" ]]; then
+    dpid="\$(cat "\$MEMENTO_DATA_DIR/mementod.pid")"
+    if kill -0 "\$dpid" 2>/dev/null; then
+      exit 0
+    fi
+  fi
+  exit 1
+fi
+exit 0
+EOF
+cp "$memento_item7_stub/mementod" "$memento_item7_stub/memento-mcp" "$memento_item7c_stub/"
+chmod 755 "$memento_item7c_stub/fake-mementod" "$memento_item7c_stub/memento" "$memento_item7c_stub/mementod" "$memento_item7c_stub/memento-mcp"
+
+env -u MEMENTO_DATA_DIR \
+  PATH="$memento_item7c_stub:/usr/bin:/bin" \
+  MEMENTO_INSTALL_HOME="$memento_item7c_home" \
+  MEMENTO_INSTALL_PREFIX="$memento_item7c_prefix" \
+  MEMENTO_SKILL_SOURCE="$memento_test_root/.agents/skills/memento-runtime" \
+  "$memento_item7c_prefix/bin/memento-agent-install" \
+  --program skip \
+  --agent generic \
+  --integration cli \
+  --vault "$memento_item7c_vault"
+
+item7c_pid="$(cat "$memento_item7c_pid_record")"
+if kill -0 "$item7c_pid" 2>/dev/null; then
+  kill -TERM "$item7c_pid" 2>/dev/null || true
+  printf 'FAIL (Item 7c): isolated install left doctor-spawned mementod (pid %s) running\n' "$item7c_pid" >&2
+  exit 1
+fi
+
+# Item 7d (0.4.39): `--program auto` under isolated MEMENTO_INSTALL_HOME MUST NOT call `brew install`,
+# falling back to release install into MEMENTO_INSTALL_PREFIX instead.
+memento_item7d_home="$memento_test_temp/item7d-home"
+memento_item7d_prefix="$memento_test_temp/item7d-prefix"
+memento_item7d_stub="$memento_test_temp/item7d-stub"
+memento_item7d_brew_log="$memento_test_temp/item7d-brew.log"
+mkdir -p "$memento_item7d_home" "$memento_item7d_prefix/bin" "$memento_item7d_stub"
+cp "$memento_test_root/scripts/install.sh" "$memento_item7d_prefix/bin/memento-agent-install"
+chmod 755 "$memento_item7d_prefix/bin/memento-agent-install"
+cat >"$memento_item7d_stub/brew" <<EOF
+#!/usr/bin/env bash
+printf 'brew %s\n' "\$*" >>"$memento_item7d_brew_log"
+exit 1
+EOF
+chmod 755 "$memento_item7d_stub/brew"
+
+env -u MEMENTO_DATA_DIR \
+  PATH="$memento_item7d_stub:$memento_item12_bin:/usr/bin:/bin" \
+  MEMENTO_INSTALL_HOME="$memento_item7d_home" \
+  MEMENTO_INSTALL_PREFIX="$memento_item7d_prefix" \
+  "$memento_item7d_prefix/bin/memento-agent-install" \
+  --program auto \
+  --version 0.9.9 \
+  --agent generic \
+  --integration cli \
+  --skip-init
+
+if [[ -s "$memento_item7d_brew_log" ]]; then
+  printf 'FAIL (Item 7d): isolated --program auto called brew:\n' >&2
+  cat "$memento_item7d_brew_log" >&2
+  exit 1
+fi
+test -x "$memento_item7d_prefix/bin/memento"
 
 printf 'Agent installer tests passed.\n'

@@ -26,8 +26,219 @@ use serde_json::Value;
 use crate::ops_memory::redact_secrets;
 
 const MAX_DISTILLED_CHARS: usize = 12_000;
+/// Fast-path line length threshold (512 KiB). Lines up to this size parse directly without
+/// pre-stripping embedded images or giant strings.
 pub(super) const MAX_LINE_BYTES: usize = 512 * 1024;
+/// Hard OOM safety cap per JSONL line (32 MiB) so multi-megabyte pasted screenshots in
+/// `input_image` / `image` / `tool_result` lines are stripped and kept instead of dropping turns.
+pub(super) const MAX_JSONL_LINE_BYTES: usize = 32 * 1024 * 1024;
+const OVERSIZED_JSON_BLOB_THRESHOLD: usize = 8 * 1024;
+const MAX_OVERSIZED_JSON_TEXT_BYTES: usize = 32 * 1024;
 const MAX_TURNS_PER_SESSION: usize = 60;
+
+/// Read the next line from `reader` into a reused `buf`, stopping growth at `MAX_JSONL_LINE_BYTES`
+/// and draining to `\n` if exceeded so corrupt gigabyte lines cannot OOM the daemon.
+/// Returns `Ok(None)` at EOF, `Ok(Some(false))` if the line exceeded `MAX_JSONL_LINE_BYTES`, or
+/// `Ok(Some(true))` when the line bytes (without trailing `\r\n`) are ready in `buf`.
+pub(super) fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut exceeded = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + nl_pos <= MAX_JSONL_LINE_BYTES {
+                    buf.extend_from_slice(&avail[..nl_pos]);
+                } else {
+                    exceeded = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        let n = avail.len();
+        if !exceeded {
+            if buf.len() + n <= MAX_JSONL_LINE_BYTES {
+                buf.extend_from_slice(avail);
+            } else {
+                exceeded = true;
+                buf.clear();
+            }
+        }
+        reader.consume(n);
+    }
+    if exceeded {
+        return Ok(Some(false));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(true))
+}
+
+fn is_binary_or_image_json_blob(key_hint: Option<&str>, inner: &str) -> bool {
+    let mut head_end = inner.len().min(64);
+    while head_end > 0 && !inner.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = &inner[..head_end];
+    let head_lower = head.to_ascii_lowercase();
+    if head_lower.starts_with("data:image/")
+        || head_lower.starts_with("data:audio/")
+        || head_lower.starts_with("data:video/")
+        || head_lower.starts_with("data:application/")
+        || head.starts_with("iVBORw0KGgo")
+        || head.starts_with("/9j/")
+        || head.starts_with("R0lGOD")
+        || head.starts_with("UklGR")
+        || head.starts_with("JVBERi0")
+        || head.starts_with("UEsDB")
+    {
+        return true;
+    }
+    matches!(
+        key_hint,
+        Some(
+            "image_url"
+                | "images"
+                | "image_data"
+                | "inline_data"
+                | "data"
+                | "b64_json"
+                | "base64"
+                | "bytes"
+                | "image"
+                | "thumbnail"
+                | "screenshot"
+                | "audio"
+        )
+    )
+}
+
+fn safe_json_string_prefix(inner: &str, max_bytes: usize) -> &str {
+    if inner.len() <= max_bytes {
+        return inner;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !inner.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bytes = inner.as_bytes();
+    let scan_from = end.saturating_sub(5);
+    for pos in (scan_from..end).rev() {
+        if bytes[pos] == b'\\' {
+            let mut bs = 0usize;
+            let mut k = pos;
+            loop {
+                bs += 1;
+                if k == 0 || bytes[k - 1] != b'\\' {
+                    break;
+                }
+                k -= 1;
+            }
+            if bs % 2 == 1
+                && (pos + 1 == end || (bytes.get(pos + 1) == Some(&b'u') && pos + 6 > end))
+            {
+                end = pos;
+            }
+            break;
+        }
+    }
+    &inner[..end]
+}
+
+fn strip_oversized_json_string_blobs(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len().min(64 * 1024));
+    let mut i = 0usize;
+    let mut last_key: Option<&str> = None;
+
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            let next_q = bytes[i..]
+                .iter()
+                .position(|&b| b == b'"')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&line[i..next_q]);
+            i = next_q;
+            continue;
+        }
+        let str_start = i + 1;
+        let mut j = str_start;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(bytes.len());
+            } else if bytes[j] == b'"' {
+                break;
+            } else {
+                j += 1;
+            }
+        }
+        if j >= bytes.len() {
+            out.push_str(&line[i..]);
+            break;
+        }
+        let inner = &line[str_start..j];
+        let mut la = j + 1;
+        while la < bytes.len() && bytes[la].is_ascii_whitespace() {
+            la += 1;
+        }
+        let is_object_key = bytes.get(la) == Some(&b':');
+        if is_object_key {
+            last_key = Some(inner);
+            out.push_str(&line[i..=j]);
+        } else {
+            let key_hint = last_key.take();
+            if inner.len() <= OVERSIZED_JSON_BLOB_THRESHOLD {
+                out.push_str(&line[i..=j]);
+            } else if is_binary_or_image_json_blob(key_hint, inner) {
+                out.push_str("\"\"");
+            } else if inner.len() > MAX_OVERSIZED_JSON_TEXT_BYTES {
+                out.push('"');
+                out.push_str(safe_json_string_prefix(
+                    inner,
+                    MAX_OVERSIZED_JSON_TEXT_BYTES,
+                ));
+                out.push('"');
+            } else {
+                out.push_str(&line[i..=j]);
+            }
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// Parse one JSONL line into a `serde_json::Value`. Lines above `MAX_LINE_BYTES` (e.g. user
+/// prompts with pasted base64 screenshots or giant tool outputs) strip embedded binary/image
+/// blobs and clip oversized string payloads before parsing so the turn text is preserved.
+pub(super) fn parse_jsonl_line(line: &str) -> Option<Value> {
+    if line.is_empty() {
+        return None;
+    }
+    if line.len() <= MAX_LINE_BYTES {
+        serde_json::from_str::<Value>(line).ok()
+    } else {
+        let stripped = strip_oversized_json_string_blobs(line);
+        serde_json::from_str::<Value>(&stripped).ok()
+    }
+}
 /// How long to wait for the program that owns a database to finish writing to it.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -238,6 +449,15 @@ pub struct SessionRecord {
     /// Cumulative token usage across the session when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<SessionTokens>,
+    /// Native provider session IDs recorded by an orchestrator (e.g. T3 Code's
+    /// `orchestration_v2_projection_provider_threads.payload_json $.nativeThreadRef.nativeId`)
+    /// for exact 1-to-1 fusion with the underlying provider session file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_session_ids: Vec<String>,
+    /// Declared session originator / entrypoint recorded in the native session file
+    /// (e.g. Claude `entrypoint: "t3-code"`, Codex `session_meta.payload.originator: "T3 Code"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originator: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -496,23 +716,37 @@ pub fn parse_claude_jsonl(
 ) -> Result<Option<SessionRecord>> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
 
-    let session_id = path
+    let file_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("claude-session")
-        .to_owned();
+        .unwrap_or("claude-session");
     let parent_dir = path
         .parent()
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let mut repo = infer_repo_from_path(parent_dir, known_repos);
+    // Claude Desktop local-agent-mode-sessions store each session in `local_<id>/audit.jsonl`;
+    // never collapse distinct sessions into generic `claude::audit`.
+    let is_audit_file = file_stem.eq_ignore_ascii_case("audit");
+    let mut session_id = if is_audit_file && !parent_dir.is_empty() {
+        parent_dir.to_owned()
+    } else {
+        file_stem.to_owned()
+    };
+    let mut resolved_audit_sid = false;
+    let mut repo = if is_audit_file {
+        "global".to_owned()
+    } else {
+        infer_repo_from_path(parent_dir, known_repos)
+    };
     let mut cwd_val: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
+    let mut originator: Option<String> = None;
     let mut tokens = SessionTokens::default();
     let mut last_stop_reason: Option<String> = None;
     let mut had_error = false;
@@ -540,22 +774,52 @@ pub fn parse_claude_jsonl(
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
+        let line = String::from_utf8_lossy(&line_buf);
         // Fast byte prefilter: skip 90%+ of progress/snapshot/hook noise before JSON parsing!
         let maybe_turn = line.contains("\"type\":\"user\"")
             || line.contains("\"type\":\"assistant\"")
             || line.contains("\"type\": \"user\"")
             || line.contains("\"type\": \"assistant\"");
+        let need_audit_sid = is_audit_file
+            && !resolved_audit_sid
+            && (line.contains("\"session_id\"") || line.contains("\"sessionId\""));
+        let need_originator = originator.is_none() && line.contains("\"entrypoint\"");
+        if !maybe_turn && !need_audit_sid && !need_originator {
+            continue;
+        }
+        let Some(val) = parse_jsonl_line(&line) else {
+            continue;
+        };
+        if originator.is_none() {
+            if let Some(ep) = val
+                .get("entrypoint")
+                .or_else(|| val.get("originator"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                originator = Some(ep.to_owned());
+            }
+        }
+        if is_audit_file && !resolved_audit_sid && !is_subagent {
+            if let Some(inner_sid) = val
+                .get("session_id")
+                .or_else(|| val.get("sessionId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("audit"))
+            {
+                session_id = inner_sid.to_owned();
+                resolved_audit_sid = true;
+            }
+        }
         if !maybe_turn {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
         if val
             .get("isSidechain")
             .and_then(Value::as_bool)
@@ -697,6 +961,7 @@ pub fn parse_claude_jsonl(
     rec.cwd = cwd_val.map(|c| redact_secrets(&c).0);
     rec.model = model.map(|m| redact_secrets(&m).0);
     rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
+    rec.originator = originator;
     rec.tokens = (!tokens.is_empty()).then_some(tokens);
     enrich_record_from_cwd(&mut rec, known_repos);
     Ok(Some(rec))
@@ -788,7 +1053,8 @@ pub fn parse_codex_jsonl_with_archived(
     } else {
         Box::new(file)
     };
-    let reader = BufReader::with_capacity(64 * 1024, boxed_read);
+    let mut reader = BufReader::with_capacity(64 * 1024, boxed_read);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
 
     let mut session_id = extract_codex_conversation_id_from_filename(path).unwrap_or_else(|| {
         path.file_name()
@@ -805,6 +1071,7 @@ pub fn parse_codex_jsonl_with_archived(
     let mut branch: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
+    let mut originator: Option<String> = None;
     let mut total_tokens: Option<SessionTokens> = None;
     let mut summed_tokens = SessionTokens::default();
     let mut seen_session_meta = false;
@@ -817,12 +1084,15 @@ pub fn parse_codex_jsonl_with_archived(
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    let mut line_idx = 0usize;
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        let cur_idx = line_idx;
+        line_idx += 1;
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let is_meta = line_idx < 5
+        let line = String::from_utf8_lossy(&line_buf);
+        let is_meta = cur_idx < 5
             || line.contains("\"session_meta\"")
             || line.contains("\"turn_context\"")
             || line.contains("\"token_usage_record\"")
@@ -838,11 +1108,11 @@ pub fn parse_codex_jsonl_with_archived(
         if !is_meta && !maybe_msg {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        if line_idx == 0 && top_type != "response_item" {
+        if cur_idx == 0 && top_type != "response_item" {
             if let Some(id) = val.get("id").and_then(Value::as_str) {
                 if !id.is_empty() && !id.starts_with("msg_") {
                     session_id = id.to_owned();
@@ -891,6 +1161,14 @@ pub fn parse_codex_jsonl_with_archived(
                     if !id.is_empty() && !id.starts_with("msg_") {
                         session_id = id.to_owned();
                     }
+                }
+                if let Some(orig) = payload
+                    .get("originator")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    originator = Some(orig.to_owned());
                 }
                 if payload.get("parent_thread_id").is_some()
                     || payload.get("parent_session_id").is_some()
@@ -1066,6 +1344,7 @@ pub fn parse_codex_jsonl_with_archived(
     rec.cwd = cwd_val.map(|c| redact_secrets(&c).0);
     rec.model = model.map(|m| redact_secrets(&m).0);
     rec.effort = effort.or_else(|| rec.model.as_deref().and_then(derive_effort_from_model));
+    rec.originator = originator;
     rec.tokens = total_tokens.or_else(|| (!summed_tokens.is_empty()).then_some(summed_tokens));
     enrich_record_from_cwd(&mut rec, known_repos);
     Ok(Some(rec))
@@ -1094,7 +1373,8 @@ fn parse_droid_or_pi_jsonl(
 ) -> Result<Option<SessionRecord>> {
     let file = File::open(path)?;
     let meta = file.metadata()?;
-    let reader = BufReader::with_capacity(32 * 1024, file);
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
 
     let default_sid = format!("{agent_kind}-session");
     let mut session_id = path
@@ -1187,12 +1467,12 @@ fn parse_droid_or_pi_jsonl(
         }
     }
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let line = String::from_utf8_lossy(&line_buf);
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1558,7 +1838,8 @@ pub fn parse_openclaw_legacy_jsonl(
     }
     let file = File::open(path)?;
     let fmeta = file.metadata()?;
-    let reader = BufReader::with_capacity(32 * 1024, file);
+    let mut reader = BufReader::with_capacity(32 * 1024, file);
+    let mut line_buf = Vec::with_capacity(8 * 1024);
 
     let mut session_id = path
         .file_stem()
@@ -1574,12 +1855,12 @@ pub fn parse_openclaw_legacy_jsonl(
     let mut parsed_ts: Option<i64> = None;
     let mut total_chars = 0usize;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { continue };
-        if line.is_empty() || line.len() > MAX_LINE_BYTES {
+    while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+        if !ok_len || line_buf.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let line = String::from_utf8_lossy(&line_buf);
+        let Some(val) = parse_jsonl_line(&line) else {
             continue;
         };
         // Defense in depth: if the JSONL itself carries a `:whatsapp:` key or `whatsapp` channel, skip it!
@@ -2165,6 +2446,41 @@ pub fn parse_t3_sqlite_incremental(
         }
     }
 
+    // Pre-fetch exact native provider session IDs from `orchestration_v2_projection_provider_threads`
+    // (`$.nativeThreadRef.nativeId`) so T3 <-> native session fusion uses exact keys instead of
+    // time proximity heuristics.
+    let mut t3_native_ids_by_thread: HashMap<String, Vec<String>> = HashMap::new();
+    let pth_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_provider_threads");
+    if pth_cols.iter().any(|c| c == "thread_id") && pth_cols.iter().any(|c| c == "payload_json") {
+        let pth_filter = match &target_thread_ids {
+            Some(ids) => format!("WHERE thread_id IN ({})", sql_in_list(ids)),
+            None => String::new(),
+        };
+        let pth_sql = format!(
+            "SELECT thread_id, \
+             COALESCE(json_extract(payload_json, '$.nativeThreadRef.nativeId'), '') AS native_id \
+             FROM orchestration_v2_projection_provider_threads {pth_filter};"
+        );
+        if let Ok(Some(pth_rows)) = run_sqlite_json(db_path, &pth_sql) {
+            for r in pth_rows {
+                let Some(tid) = r.get("thread_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let nid = r
+                    .get("native_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !nid.is_empty() {
+                    let list = t3_native_ids_by_thread.entry(tid.to_owned()).or_default();
+                    if !list.iter().any(|x| x == nid) {
+                        list.push(nid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     let msg_cols = sqlite_table_columns(db_path, "orchestration_v2_projection_messages");
     let msg_run_id_expr = if msg_cols.iter().any(|c| c == "run_id") {
         "COALESCE(m.run_id, '')"
@@ -2458,6 +2774,7 @@ ORDER BY t.thread_id, m.created_at, m.rowid;
         rec.model = acc.model.map(|m| redact_secrets(&m).0);
         rec.effort = acc.effort;
         rec.tokens = t3_tokens_by_thread.remove(&tid).filter(|t| !t.is_empty());
+        rec.native_session_ids = t3_native_ids_by_thread.remove(&tid).unwrap_or_default();
         enrich_record_from_cwd(&mut rec, known_repos);
         out.push(rec);
     }
@@ -4216,13 +4533,14 @@ pub fn parse_antigravity_sqlite_incremental(
 
         if tr_path.is_file() {
             if let Ok(file) = File::open(&tr_path) {
-                let reader = BufReader::with_capacity(32 * 1024, file);
-                for line_res in reader.lines() {
-                    let Ok(line) = line_res else { continue };
-                    if line.is_empty() || line.len() > MAX_LINE_BYTES {
+                let mut reader = BufReader::with_capacity(32 * 1024, file);
+                let mut line_buf = Vec::with_capacity(8 * 1024);
+                while let Ok(Some(ok_len)) = read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+                    if !ok_len || line_buf.is_empty() {
                         continue;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let Some(v) = parse_jsonl_line(&line) else {
                         continue;
                     };
                     if let Some(ts_s) = v.get("created_at").and_then(Value::as_str) {
@@ -5001,6 +5319,8 @@ fn finalize_record(
         effort: None,
         status: None,
         tokens: None,
+        native_session_ids: Vec::new(),
+        originator: None,
     }
 }
 

@@ -1573,6 +1573,7 @@ fn short_glossary_lookup(folded: &str) -> Option<(&'static str, bool)> {
         "ocultar" | "esconder" | "cacher" => ("hide", true),
         "mostrar" | "exibir" | "afficher" => ("show", true),
         "retomar" | "continuar" | "reprendre" => ("resume", true),
+        "retentar" | "reintentar" | "reessayer" => ("retry", true),
         "trocar" | "mudar" | "alterar" | "cambiar" => ("change", true),
         "redefinir" | "resetar" | "restaurar" | "restablecer" | "reinitialiser" => ("reset", true),
         "criptografar" | "cifrar" | "chiffrer" => ("encrypt", true),
@@ -1748,12 +1749,36 @@ fn translate_single_technical_word(word: &str) -> Option<&'static str> {
     Some(en)
 }
 
+/// Match multi-word Romance technical idioms that cannot be translated word-by-word
+/// (e.g. `tentar novamente` / `tentar de novo` -> `retry`, `mot de passe` -> `password`).
+/// Returns `(consumed_words, english_term, is_verb)`.
+fn match_glossary_phrase(folded_words: &[String]) -> Option<(usize, &'static str, bool)> {
+    match folded_words {
+        [a, b, c, ..]
+            if matches!(a.as_str(), "tentar" | "tente" | "tentando" | "intentar")
+                && b == "de"
+                && matches!(c.as_str(), "novo" | "nuevo") =>
+        {
+            Some((3, "retry", true))
+        }
+        [a, b, ..]
+            if matches!(a.as_str(), "tentar" | "tente" | "tentando" | "intentar")
+                && matches!(b.as_str(), "novamente" | "nuevamente") =>
+        {
+            Some((2, "retry", true))
+        }
+        [a, b, c, ..] if a == "mot" && b == "de" && c == "passe" => Some((3, "password", false)),
+        [a, b, c, ..] if a == "mots" && b == "de" && c == "passe" => Some((3, "passwords", false)),
+        _ => None,
+    }
+}
+
 /// Fast deterministic technical glossary for short (1-5 word) non-English software queries
 /// (`senha` -> `password`, `mover arquivo` -> `move file`, `limite de tokens` -> `token limit`,
 /// `fila de jobs` -> `job queue`, `erro de login` -> `login error`, `tamanho do buffer` ->
 /// `buffer size`, `ejecutar pruebas` -> `run tests`, `excluir sessão` -> `delete session`,
-/// `validar token` -> `validate token`). Returns `None` for full sentences or words outside
-/// the glossary so MarianMT handles rich natural prose.
+/// `validar token` -> `validate token`, `tentar novamente` -> `retry`, `mot de passe` -> `password`).
+/// Returns `None` for full sentences or words outside the glossary so MarianMT handles rich prose.
 pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
     let raw_words: Vec<&str> = query
         .split_whitespace()
@@ -1766,9 +1791,10 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
     if raw_words.len() == 1 {
         return translate_single_technical_word(raw_words[0]).map(str::to_owned);
     }
-    let first_folded = fold_romance_word(raw_words[0]);
+    let folded_words: Vec<String> = raw_words.iter().map(|w| fold_romance_word(w)).collect();
+    let first_folded = folded_words[0].as_str();
     if matches!(
-        first_folded.as_str(),
+        first_folded,
         "como"
             | "qual"
             | "quais"
@@ -1794,12 +1820,18 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
     let mut connector_between: Option<usize> = None;
     let mut translated_count = 0usize;
 
-    for raw in &raw_words {
-        let folded = fold_romance_word(raw);
-        if matches!(
-            folded.as_str(),
-            "de" | "do" | "da" | "dos" | "das" | "del" | "al"
-        ) {
+    let mut idx = 0usize;
+    while idx < raw_words.len() {
+        if let Some((consumed, en, is_verb)) = match_glossary_phrase(&folded_words[idx..]) {
+            translated_count += 1;
+            content.push((en.to_owned(), is_verb));
+            idx += consumed;
+            continue;
+        }
+        let raw = raw_words[idx];
+        let folded = folded_words[idx].as_str();
+        idx += 1;
+        if matches!(folded, "de" | "do" | "da" | "dos" | "das" | "del" | "al") {
             if content.len() == 1 && connector_between.is_none() {
                 connector_between = Some(1);
                 translated_count += 1;
@@ -1808,12 +1840,12 @@ pub(crate) fn translate_short_technical_query(query: &str) -> Option<String> {
             return None;
         }
         if matches!(
-            folded.as_str(),
+            folded,
             "a" | "o" | "os" | "as" | "el" | "la" | "los" | "las" | "um" | "uma" | "un" | "una"
         ) {
             continue;
         }
-        if let Some((en, is_verb)) = short_glossary_lookup(&folded) {
+        if let Some((en, is_verb)) = short_glossary_lookup(folded) {
             if !raw.eq_ignore_ascii_case(en) {
                 translated_count += 1;
             }
@@ -1877,9 +1909,20 @@ pub(crate) fn translate_partial_technical_query(query: &str) -> Option<String> {
     if raw_words.is_empty() || raw_words.len() > 8 {
         return None;
     }
+    let folded_words: Vec<String> = raw_words.iter().map(|w| fold_romance_word(w)).collect();
     let mut out: Vec<String> = Vec::with_capacity(raw_words.len());
     let mut translated_count = 0usize;
-    for raw in &raw_words {
+    let mut idx = 0usize;
+    while idx < raw_words.len() {
+        if let Some((consumed, en, _)) = match_glossary_phrase(&folded_words[idx..]) {
+            translated_count += 1;
+            out.push(en.to_owned());
+            idx += consumed;
+            continue;
+        }
+        let raw = raw_words[idx];
+        let folded = folded_words[idx].as_str();
+        idx += 1;
         if is_code_like_token(raw)
             || is_common_english_word(raw)
             || is_preserved_english_tech_term(raw)
@@ -1887,9 +1930,8 @@ pub(crate) fn translate_partial_technical_query(query: &str) -> Option<String> {
             out.push(raw.to_ascii_lowercase());
             continue;
         }
-        let folded = fold_romance_word(raw);
         if matches!(
-            folded.as_str(),
+            folded,
             "a" | "o"
                 | "os"
                 | "as"
@@ -1910,13 +1952,13 @@ pub(crate) fn translate_partial_technical_query(query: &str) -> Option<String> {
         ) {
             continue;
         }
-        if let Some((en, _)) = short_glossary_lookup(&folded) {
+        if let Some((en, _)) = short_glossary_lookup(folded) {
             if !raw.eq_ignore_ascii_case(en) {
                 translated_count += 1;
             }
             out.push(en.to_owned());
         } else {
-            out.push(folded);
+            out.push(folded.to_owned());
         }
     }
     if translated_count == 0 || out.is_empty() {
@@ -3380,5 +3422,33 @@ mod tests {
                 "English single word {en:?} must NOT be translated by glossary"
             );
         }
+    }
+
+    #[test]
+    fn tdd_0439_item8_glossary_retry_and_french_password_phrases() {
+        for (query, expected) in [
+            ("tentar novamente", "retry"),
+            ("mot de passe", "password"),
+            ("redefinir mot de passe", "reset password"),
+            ("tentar novamente download", "retry download"),
+        ] {
+            assert!(
+                needs_translation(query),
+                "Item 8: {query:?} must trigger needs_translation"
+            );
+            assert_eq!(
+                translate_short_technical_query(query).as_deref(),
+                Some(expected),
+                "Item 8: {query:?} must translate deterministically to {expected:?}"
+            );
+        }
+        assert_eq!(
+            translate_partial_technical_query("descalibrar tentar novamente").as_deref(),
+            Some("descalibrar retry")
+        );
+        assert_eq!(
+            translate_partial_technical_query("verifier mot de passe").as_deref(),
+            Some("verify password")
+        );
     }
 }

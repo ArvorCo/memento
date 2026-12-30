@@ -1555,6 +1555,30 @@ impl SessionStore {
             for stale_key in &purge_keys {
                 writer.delete_term(Term::from_field_text(fields.source_key, stale_key));
             }
+            // Deduplicate records across sources within this indexing pass by `rec.id` (keeping
+            // the richer record: higher `turn_count`, then newer `timestamp`, then longer body)
+            // and compare against any already-indexed doc for the same `rec.id` from a different
+            // source_path so Tantivy never holds duplicate IDs (Items 4b & 4c).
+            let mut batch_winners: HashMap<String, (usize, i64, usize, String)> = HashMap::new();
+            for batch in &parsed_batches {
+                for job in batch {
+                    for rec in &job.records {
+                        let rank = (rec.turn_count, rec.timestamp, rec.transcript.len());
+                        let replace = match batch_winners.get(&rec.id) {
+                            None => true,
+                            Some((tc, ts, len, _)) => rank > (*tc, *ts, *len),
+                        };
+                        if replace {
+                            batch_winners
+                                .insert(rec.id.clone(), (rank.0, rank.1, rank.2, job.key.clone()));
+                        }
+                    }
+                }
+            }
+            let existing_searcher = self.inner.lock().ok().map(|g| g.reader.searcher());
+            let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
+            let mut written_ids_in_pass: HashSet<String> = HashSet::new();
+
             for batch in parsed_batches {
                 for job in batch {
                     if job.full_replace {
@@ -1563,12 +1587,58 @@ impl SessionStore {
                         for del_id in &job.deleted_ids {
                             writer.delete_term(Term::from_field_text(fields.id, del_id));
                         }
-                        for rec in &job.records {
-                            writer.delete_term(Term::from_field_text(fields.id, &rec.id));
-                        }
                     }
                     let mut added_ids = Vec::with_capacity(job.records.len());
                     for rec in &job.records {
+                        if let Some((_, _, _, winner_key)) = batch_winners.get(&rec.id) {
+                            if winner_key != &job.key {
+                                continue;
+                            }
+                        }
+                        if !written_ids_in_pass.insert(rec.id.clone()) {
+                            continue;
+                        }
+                        // If another live source already holds a strictly richer doc for this
+                        // exact `rec.id` (e.g., Antigravity 3-turn copy vs 1-turn copy), keep it.
+                        let keep_existing_richer =
+                            existing_searcher.as_ref().is_some_and(|searcher| {
+                                let id_q = TermQuery::new(
+                                    Term::from_field_text(fields.id, &rec.id),
+                                    IndexRecordOption::Basic,
+                                );
+                                searcher
+                                    .search(&id_q, &TopDocs::with_limit(4).order_by_score())
+                                    .ok()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|(_, addr)| {
+                                        searcher.doc::<TantivyDocument>(addr).ok()
+                                    })
+                                    .filter_map(|doc| {
+                                        doc.get_first(fields.payload)
+                                            .and_then(|v| v.as_str())
+                                            .and_then(|p| {
+                                                serde_json::from_str::<SessionRecord>(p).ok()
+                                            })
+                                    })
+                                    .any(|ex| {
+                                        ex.source_path != rec.source_path
+                                            && source_path_is_available(
+                                                &ex.source_path,
+                                                &mut source_exists_cache,
+                                            )
+                                            && (ex.turn_count, ex.timestamp, ex.transcript.len())
+                                                > (
+                                                    rec.turn_count,
+                                                    rec.timestamp,
+                                                    rec.transcript.len(),
+                                                )
+                                    })
+                            });
+                        if keep_existing_richer {
+                            continue;
+                        }
+                        writer.delete_term(Term::from_field_text(fields.id, &rec.id));
                         writer.add_document(session_to_doc(rec, &job.key, fields))?;
                         added_ids.push(rec.id.clone());
                         sessions_indexed += 1;
@@ -1904,6 +1974,7 @@ impl SessionStore {
         let total_idf: f64 = token_idfs.iter().sum::<f64>().max(1e-6);
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut fusion_meta: HashMap<String, SessionFusionMeta> = HashMap::new();
         // (hit, matched_tokens, title_matched_tokens, idf_cov, raw_bm25, header_matched_tokens)
         let mut scored: Vec<(SessionHit, usize, usize, f64, f64, usize)> = Vec::new();
         for (raw, addr) in top {
@@ -2032,6 +2103,15 @@ impl SessionStore {
                 score = (score * 0.68).min(0.49);
             }
 
+            if !rec.native_session_ids.is_empty() || rec.originator.is_some() {
+                fusion_meta.insert(
+                    rec.id.clone(),
+                    SessionFusionMeta {
+                        native_session_ids: rec.native_session_ids.clone(),
+                        originator: rec.originator.clone(),
+                    },
+                );
+            }
             scored.push((
                 SessionHit::from_record(rec, score),
                 matched_tokens,
@@ -2140,8 +2220,9 @@ impl SessionStore {
             scored.into_iter().map(|(h, _, _, _, _, _)| h).collect()
         };
 
+        let filtered_hits = dedupe_hits_by_id(filtered_hits);
         let mut deduped = if req.agent.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            dedupe_t3_and_provider_sessions(filtered_hits)
+            dedupe_t3_and_provider_sessions(filtered_hits, &fusion_meta)
         } else {
             let mut list = filtered_hits;
             if let Some(af) = req
@@ -2150,7 +2231,7 @@ impl SessionStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                propagate_t3_state_to_filtered(&searcher, fields, &mut list, af);
+                propagate_t3_state_to_filtered(&searcher, fields, &mut list, &fusion_meta, af);
             }
             list
         };
@@ -2280,6 +2361,7 @@ impl SessionStore {
         };
 
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
+        let mut fusion_meta: HashMap<String, SessionFusionMeta> = HashMap::new();
         let mut out = Vec::with_capacity(top.len().min(2048));
         for (_ts_val, addr) in top {
             let doc: TantivyDocument = searcher.doc(addr)?;
@@ -2307,13 +2389,23 @@ impl SessionStore {
                     continue;
                 }
             }
+            if !rec.native_session_ids.is_empty() || rec.originator.is_some() {
+                fusion_meta.insert(
+                    rec.id.clone(),
+                    SessionFusionMeta {
+                        native_session_ids: rec.native_session_ids.clone(),
+                        originator: rec.originator.clone(),
+                    },
+                );
+            }
             out.push(SessionHit::from_record(rec, 1.0));
         }
+        let mut out = dedupe_hits_by_id(out);
         let mut final_list = if agent_filter.is_none() {
-            dedupe_t3_and_provider_sessions(out)
+            dedupe_t3_and_provider_sessions(out, &fusion_meta)
         } else {
             if let Some(af) = agent_filter {
-                propagate_t3_state_to_filtered(&searcher, fields, &mut out, af);
+                propagate_t3_state_to_filtered(&searcher, fields, &mut out, &fusion_meta, af);
             }
             out
         };
@@ -2356,19 +2448,43 @@ impl SessionStore {
             let outdated = !guard.meta.fingerprints.is_empty()
                 && guard.meta.redaction_rule_version != crate::ops_memory::REDACTION_RULE_VERSION;
 
-            // Fast path: exact match on Tantivy `id` field
+            // Fast path: exact match on Tantivy `id` field (prefer richest live copy if legacy
+            // duplicates ever existed across multiple source roots)
             let exact_q = TermQuery::new(
                 Term::from_field_text(fields.id, wanted),
                 IndexRecordOption::Basic,
             );
             let mut found: Option<SessionRecord> = None;
-            if let Ok(top) = searcher.search(&exact_q, &TopDocs::with_limit(1).order_by_score()) {
-                if let Some((_, addr)) = top.into_iter().next() {
+            if let Ok(top) = searcher.search(&exact_q, &TopDocs::with_limit(8).order_by_score()) {
+                let mut exists_cache = HashMap::new();
+                for (_, addr) in top {
                     if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
                         if let Some(payload) =
                             doc.get_first(fields.payload).and_then(|v| v.as_str())
                         {
-                            found = serde_json::from_str::<SessionRecord>(payload).ok();
+                            if let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) {
+                                let live =
+                                    source_path_is_available(&rec.source_path, &mut exists_cache);
+                                let better = match &found {
+                                    None => true,
+                                    Some(cur) => {
+                                        let cur_live = source_path_is_available(
+                                            &cur.source_path,
+                                            &mut exists_cache,
+                                        );
+                                        (live, rec.turn_count, rec.timestamp, rec.transcript.len())
+                                            > (
+                                                cur_live,
+                                                cur.turn_count,
+                                                cur.timestamp,
+                                                cur.transcript.len(),
+                                            )
+                                    }
+                                };
+                                if better {
+                                    found = Some(rec);
+                                }
+                            }
                         }
                     }
                 }
@@ -2582,15 +2698,62 @@ fn base_provider_agent(agent: &str) -> &str {
     agent.split('/').next().unwrap_or(agent)
 }
 
-/// Item 4: Merge duplicate T3 Code + underlying provider CLI sessions (e.g. `t3/claudeAgent` + `claude`)
-/// matched by underlying agent, repository, subagent parity, and timestamp proximity (<= 10 min),
-/// propagating `working` across both sides.
-fn dedupe_t3_and_provider_sessions(hits: Vec<SessionHit>) -> Vec<SessionHit> {
+#[derive(Debug, Clone, Default)]
+struct SessionFusionMeta {
+    native_session_ids: Vec<String>,
+    originator: Option<String>,
+}
+
+fn is_t3_originator(orig: Option<&str>) -> bool {
+    let Some(raw) = orig else {
+        return false;
+    };
+    let l = raw.trim().to_ascii_lowercase();
+    l.contains("t3-code") || l.contains("t3 code") || l == "t3code" || l == "t3"
+}
+
+/// Deduplicate `SessionHit`s by exact `id`, keeping the most complete entry (highest `turn_count`,
+/// then newest `timestamp`, then longest `summary`) while preserving relative list order.
+fn dedupe_hits_by_id(hits: Vec<SessionHit>) -> Vec<SessionHit> {
+    let mut best_pos: HashMap<String, usize> = HashMap::with_capacity(hits.len());
+    let mut out: Vec<SessionHit> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if let Some(&pos) = best_pos.get(&hit.id) {
+            let cur = &out[pos];
+            if (hit.turn_count, hit.timestamp, hit.summary.len())
+                > (cur.turn_count, cur.timestamp, cur.summary.len())
+            {
+                out[pos] = hit;
+            }
+        } else {
+            best_pos.insert(hit.id.clone(), out.len());
+            out.push(hit);
+        }
+    }
+    out
+}
+
+/// Merge duplicate T3 Code + underlying provider sessions using exact native ID linkage
+/// (`orchestration_v2_projection_provider_threads.payload_json $.nativeThreadRef.nativeId`),
+/// falling back to repo/time proximity ONLY when the T3 thread has no native IDs AND the provider
+/// session explicitly declares T3 origin (`entrypoint: "t3-code"` / `originator: "T3 Code"`).
+/// Independent CLI sessions are NEVER fused.
+fn dedupe_t3_and_provider_sessions(
+    hits: Vec<SessionHit>,
+    fusion_meta: &HashMap<String, SessionFusionMeta>,
+) -> Vec<SessionHit> {
     let mut t3_indices: Vec<usize> = Vec::new();
+    let mut native_id_to_t3: HashMap<(String, String), usize> = HashMap::new();
     let mut merged = hits;
     for (idx, h) in merged.iter().enumerate() {
-        if t3_underlying_agent(&h.agent).is_some() {
+        if let Some(under) = t3_underlying_agent(&h.agent) {
             t3_indices.push(idx);
+            if let Some(meta) = fusion_meta.get(&h.id) {
+                for nid in &meta.native_session_ids {
+                    let key = (under.to_owned(), nid.to_ascii_lowercase());
+                    native_id_to_t3.entry(key).or_insert(idx);
+                }
+            }
         }
     }
     if t3_indices.is_empty() {
@@ -2606,23 +2769,46 @@ fn dedupe_t3_and_provider_sessions(hits: Vec<SessionHit>) -> Vec<SessionHit> {
         if !matches!(c_base.as_str(), "claude" | "codex" | "antigravity") {
             continue;
         }
-        let mut best_t3: Option<(i64, usize)> = None;
-        for &ti in &t3_indices {
-            if t3_underlying_agent(&merged[ti].agent) != Some(c_base.as_str()) {
-                continue;
+        // 1. Exact nativeId match (unambiguous across parallel subagents and same-repo threads)
+        let exact_t3 = native_id_to_t3
+            .get(&(c_base.clone(), merged[ci].session_id.to_ascii_lowercase()))
+            .copied();
+
+        // 2. Fallback ONLY when native session explicitly declares T3 origin AND the T3 thread
+        //    has no `native_session_ids` recorded (e.g. legacy DB without `provider_threads`).
+        let matched_t3 = exact_t3.or_else(|| {
+            let c_orig = fusion_meta
+                .get(&merged[ci].id)
+                .and_then(|m| m.originator.as_deref());
+            if !is_t3_originator(c_orig) {
+                return None;
             }
-            if merged[ti].is_subagent != merged[ci].is_subagent {
-                continue;
+            let mut best_t3: Option<(i64, usize)> = None;
+            for &ti in &t3_indices {
+                if t3_underlying_agent(&merged[ti].agent) != Some(c_base.as_str()) {
+                    continue;
+                }
+                let t3_has_nids = fusion_meta
+                    .get(&merged[ti].id)
+                    .is_some_and(|m| !m.native_session_ids.is_empty());
+                if t3_has_nids {
+                    continue;
+                }
+                if merged[ti].is_subagent != merged[ci].is_subagent {
+                    continue;
+                }
+                if !merged[ti].repo.eq_ignore_ascii_case(&merged[ci].repo) {
+                    continue;
+                }
+                let diff = (merged[ti].timestamp - merged[ci].timestamp).abs();
+                if diff <= 600 && best_t3.is_none_or(|(best_diff, _)| diff < best_diff) {
+                    best_t3 = Some((diff, ti));
+                }
             }
-            if !merged[ti].repo.eq_ignore_ascii_case(&merged[ci].repo) {
-                continue;
-            }
-            let diff = (merged[ti].timestamp - merged[ci].timestamp).abs();
-            if diff <= 600 && best_t3.is_none_or(|(best_diff, _)| diff < best_diff) {
-                best_t3 = Some((diff, ti));
-            }
-        }
-        if let Some((_, ti)) = best_t3 {
+            best_t3.map(|(_, ti)| ti)
+        });
+
+        if let Some(ti) = matched_t3 {
             let child = merged[ci].clone();
             let parent = &mut merged[ti];
             parent.working = parent.working || child.working;
@@ -2680,11 +2866,13 @@ fn dedupe_t3_and_provider_sessions(hits: Vec<SessionHit>) -> Vec<SessionHit> {
 }
 
 /// When filtering by an underlying CLI agent (`--agent claude` / `--agent codex`), look up
-/// matching T3 parent threads so `working=true` and `parent_session_id` still propagate!
+/// matching T3 parent threads by exact `native_session_ids` (or explicit T3 originator fallback)
+/// so `working=true` and `parent_session_id` propagate accurately without touching CLI sessions.
 fn propagate_t3_state_to_filtered(
     searcher: &tantivy::Searcher,
     fields: SessionFields,
     hits: &mut [SessionHit],
+    fusion_meta: &HashMap<String, SessionFusionMeta>,
     agent_filter: &str,
 ) {
     let norm = agent_filter.to_ascii_lowercase();
@@ -2697,16 +2885,23 @@ fn propagate_t3_state_to_filtered(
     );
     let Ok(top) = searcher.search(
         &t3_q,
-        &TopDocs::with_limit(200).order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
+        &TopDocs::with_limit(2_000).order_by_fast_field::<i64>("timestamp", tantivy::Order::Desc),
     ) else {
         return;
     };
     let mut t3_recs: Vec<SessionRecord> = Vec::new();
+    let mut native_id_to_t3: HashMap<String, usize> = HashMap::new();
     for (_ts, addr) in top {
         if let Ok(doc) = searcher.doc::<TantivyDocument>(addr) {
             if let Some(payload) = doc.get_first(fields.payload).and_then(|v| v.as_str()) {
                 if let Ok(rec) = serde_json::from_str::<SessionRecord>(payload) {
                     if t3_underlying_agent(&rec.agent) == Some(norm.as_str()) {
+                        let idx = t3_recs.len();
+                        for nid in &rec.native_session_ids {
+                            native_id_to_t3
+                                .entry(nid.to_ascii_lowercase())
+                                .or_insert(idx);
+                        }
                         t3_recs.push(rec);
                     }
                 }
@@ -2717,26 +2912,40 @@ fn propagate_t3_state_to_filtered(
         return;
     }
     for hit in hits.iter_mut() {
-        // Only propagate T3 thread state onto underlying standalone CLI sessions, never onto
-        // T3 threads themselves (prevents a `t3/antigravity` hit from self-parenting!).
         if hit.agent.to_ascii_lowercase().starts_with("t3/") {
             continue;
         }
-        let mut best: Option<(i64, &SessionRecord)> = None;
-        for t3 in &t3_recs {
-            if t3.id == hit.id
-                || t3.session_id == hit.session_id
-                || t3.is_subagent != hit.is_subagent
-                || !t3.repo.eq_ignore_ascii_case(&hit.repo)
-            {
-                continue;
-            }
-            let diff = (t3.timestamp - hit.timestamp).abs();
-            if diff <= 600 && best.is_none_or(|(bd, _)| diff < bd) {
-                best = Some((diff, t3));
-            }
-        }
-        if let Some((_, t3)) = best {
+        // 1. Exact nativeId lookup
+        let matched = native_id_to_t3
+            .get(&hit.session_id.to_ascii_lowercase())
+            .map(|&idx| &t3_recs[idx])
+            .or_else(|| {
+                // 2. Fallback ONLY if native file explicitly declares T3 origin and T3 thread
+                //    has no recorded `native_session_ids`.
+                let orig = fusion_meta
+                    .get(&hit.id)
+                    .and_then(|m| m.originator.as_deref());
+                if !is_t3_originator(orig) {
+                    return None;
+                }
+                let mut best: Option<(i64, &SessionRecord)> = None;
+                for t3 in &t3_recs {
+                    if !t3.native_session_ids.is_empty()
+                        || t3.id == hit.id
+                        || t3.session_id == hit.session_id
+                        || t3.is_subagent != hit.is_subagent
+                        || !t3.repo.eq_ignore_ascii_case(&hit.repo)
+                    {
+                        continue;
+                    }
+                    let diff = (t3.timestamp - hit.timestamp).abs();
+                    if diff <= 600 && best.is_none_or(|(bd, _)| diff < bd) {
+                        best = Some((diff, t3));
+                    }
+                }
+                best.map(|(_, r)| r)
+            });
+        if let Some(t3) = matched {
             hit.working = hit.working || t3.working;
             if hit.parent_session_id.is_none() {
                 hit.parent_session_id = Some(t3.session_id.clone());
@@ -3442,8 +3651,8 @@ mod tests {
         fs::write(
             claude_proj.join("claude-child-uuid.jsonl"),
             format!(
-                "{{\"type\":\"user\",\"cwd\":\"/tmp/aginus\",\"gitBranch\":\"main\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Refatorar sidebar nativa do aginus\"}}}}\n\
-                 {{\"type\":\"assistant\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Atualizei SidebarView.swift\"}}]}}}}\n"
+                "{{\"type\":\"user\",\"entrypoint\":\"t3-code\",\"cwd\":\"/tmp/aginus\",\"gitBranch\":\"main\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Refatorar sidebar nativa do aginus\"}}}}\n\
+                 {{\"type\":\"assistant\",\"entrypoint\":\"t3-code\",\"timestamp\":\"{claude_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Atualizei SidebarView.swift\"}}]}}}}\n"
             ),
         )?;
 
@@ -7715,6 +7924,959 @@ mod tests {
             wt_hit.branch, None,
             "Item 8b: removed worktree with no recorded branch must NOT inherit parent's current branch"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0439_item2_and_item6_t3_tool_distribution_pagination_truncation_and_cache_stamp(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let t3_dir = fake_home.join(".t3").join("userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                payload_json TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                archived_at TEXT,
+                deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                role TEXT NOT NULL,
+                streaming INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                search_text TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                run_id TEXT,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                status TEXT,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+             );
+             CREATE INDEX idx_msgs_thread ON orchestration_v2_projection_messages(thread_id, created_at, message_id);
+             CREATE INDEX idx_items_thread_ord ON orchestration_v2_projection_turn_items(thread_id, ordinal);
+             INSERT INTO projection_projects VALUES ('p1', 'demo', '/tmp/t3dist');",
+        )?;
+
+        // Thread A (Item 2a/2b — real T3 schema with user_message/assistant_message ordinals):
+        // Single run 'run-ordinal' with 1 user + 5 assistant messages and 100 tool items (20 after
+        // each assistant message). All 100 tools MUST appear on their preceding turns (NO 64 cap!).
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-ord', 'p1', 'Ordinal dist', 'codex', '{\"branch\":\"main\"}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        let mut ord = 100i64;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('msg-u0', 'thr-ord', 'run-ordinal', 'user', 0, '2026-12-29T10:00:00Z', '2026-12-29T10:00:00Z', '{\"text\":\"Run 100 commands\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('turn-item:message:msg-u0', 'thr-ord', 'run-ordinal', ?1, 'user_message', 'completed', '2026-12-29T10:00:00Z', '{}')",
+            rusqlite::params![ord],
+        )?;
+        ord += 1;
+        for m in 0..5usize {
+            let mid = format!("message:provider:codex:native-item:m{m}");
+            let tid_item = format!("turn-item:provider:codex:native-item:m{m}");
+            let ts = format!("2026-12-29T10:{:02}:00Z", m + 1);
+            let mpay = serde_json::json!({ "text": format!("Batch step {m}") }).to_string();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?1, 'thr-ord', 'run-ordinal', 'assistant', 0, ?2, ?2, ?3, NULL)",
+                rusqlite::params![&mid, &ts, &mpay],
+            )?;
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'thr-ord', 'run-ordinal', ?2, 'assistant_message', 'completed', ?3, '{}')",
+                rusqlite::params![&tid_item, ord, &ts],
+            )?;
+            ord += 1;
+            for k in 0..20usize {
+                let tool_num = m * 20 + k;
+                let t_ts = format!("2026-12-29T10:{:02}:{:02}Z", m + 1, k + 1);
+                let ipay = serde_json::json!({ "input": format!("echo cmd_{tool_num}"), "output": format!("out_{tool_num}") }).to_string();
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'thr-ord', 'run-ordinal', ?2, 'command_execution', 'completed', ?3, ?4)",
+                    rusqlite::params![format!("ti-ord-{tool_num:03}"), ord, &t_ts, &ipay],
+                )?;
+                ord += 1;
+            }
+        }
+
+        // Thread B (Item 2a timestamp fallback without *_message items in turn_items):
+        // Single run 'run-ts' with 4 assistant messages and 80 tools interleaved by created_at/updated_at.
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-ts', 'p1', 'Timestamp dist', 'codex', '{\"branch\":\"main\"}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ts-u0', 'thr-ts', 'run-ts', 'user', 0, '2026-12-29T11:00:00Z', '2026-12-29T11:00:00Z', '{\"text\":\"Start ts test\"}', NULL)",
+            [],
+        )?;
+        for m in 0..4usize {
+            let ts = format!("2026-12-29T11:{:02}:00Z", m + 1);
+            let mpay = serde_json::json!({ "text": format!("TS batch {m}") }).to_string();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?1, 'thr-ts', 'run-ts', 'assistant', 0, ?2, ?2, ?3, NULL)",
+                rusqlite::params![format!("ts-m{m}"), &ts, &mpay],
+            )?;
+            for k in 0..20usize {
+                let tool_num = m * 20 + k;
+                let t_ts = format!("2026-12-29T11:{:02}:{:02}Z", m + 1, k + 1);
+                let ipay =
+                    serde_json::json!({ "input": format!("ts_cmd_{tool_num}"), "output": "ok" })
+                        .to_string();
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'thr-ts', 'run-ts', ?2, 'command_execution', 'completed', ?3, ?4)",
+                    rusqlite::params![format!("ti-ts-{tool_num:03}"), tool_num as i64 + 1, &t_ts, &ipay],
+                )?;
+            }
+        }
+
+        // Thread C (Item 2c: single turn with 100 tools MUST report tool_calls_total=100 & tool_calls_truncated=true)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-cap', 'p1', 'Single turn cap', 'codex', '{\"branch\":\"main\"}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('cap-u0', 'thr-cap', 'run-cap', 'user', 0, '2026-12-29T12:00:00Z', '2026-12-29T12:00:00Z', '{\"text\":\"Big burst\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('cap-a0', 'thr-cap', 'run-cap', 'assistant', 0, '2026-12-29T12:00:01Z', '2026-12-29T12:00:01Z', '{\"text\":\"Running 100 commands\"}', NULL)",
+            [],
+        )?;
+        for j in 0..100usize {
+            let t_ts = format!(
+                "2026-12-29T12:00:{:02}.{:03}Z",
+                2 + (j / 10),
+                (j % 10) * 100
+            );
+            let ipay =
+                serde_json::json!({ "input": format!("burst_{j}"), "output": "ok" }).to_string();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'thr-cap', 'run-cap', ?2, 'command_execution', 'completed', ?3, ?4)",
+                rusqlite::params![format!("ti-cap-{j:03}"), j as i64 + 1, &t_ts, &ipay],
+            )?;
+        }
+
+        // Thread D (Item 6: in-place tool status running -> completed invalidates cache immediately)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('thr-live', 'p1', 'Live tool update', 'codex', '{\"branch\":\"main\"}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('live-u0', 'thr-live', 'run-live', 'user', 0, '2026-12-29T13:00:00Z', '2026-12-29T13:00:00Z', '{\"text\":\"Run tests\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('live-a0', 'thr-live', 'run-live', 'assistant', 0, '2026-12-29T13:00:01Z', '2026-12-29T13:00:01Z', '{\"text\":\"Executing\"}', NULL)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-live-1', 'thr-live', 'run-live', 1, 'command_execution', 'running', '2026-12-29T13:00:02Z', '{\"input\":\"cargo test\"}')",
+            [],
+        )?;
+        drop(conn);
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // Check Thread A: all 100 tools distributed (20 per assistant turn), NO 64-per-run cap!
+        let show_ord = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-ord".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: Some(128_000),
+            })?
+            .expect("thr-ord show");
+        assert_eq!(show_ord.total_turns, 6);
+        assert!(show_ord.turns[0].tool_calls.is_empty());
+        let mut total_ord_tools = 0usize;
+        for m in 0..5usize {
+            let turn = &show_ord.turns[m + 1];
+            assert_eq!(
+                turn.tool_calls.len(),
+                20,
+                "Item 2a: turn {} must have its exact 20 tools, got {}",
+                turn.turn_index,
+                turn.tool_calls.len()
+            );
+            assert_eq!(
+                turn.tool_calls[0].input_summary.as_deref(),
+                Some(format!("echo cmd_{}", m * 20).as_str())
+            );
+            assert_eq!(
+                turn.tool_calls[19].input_summary.as_deref(),
+                Some(format!("echo cmd_{}", m * 20 + 19).as_str())
+            );
+            assert_eq!(turn.tool_calls_truncated, None);
+            total_ord_tools += turn.tool_calls.len();
+        }
+        assert_eq!(
+            total_ord_tools, 100,
+            "Item 2b: all 100 tools across the run must appear"
+        );
+
+        // Check Thread B: timestamp distribution without *_message items
+        let show_ts = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-ts".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: Some(128_000),
+            })?
+            .expect("thr-ts show");
+        assert_eq!(show_ts.total_turns, 5);
+        let mut total_ts_tools = 0usize;
+        for m in 0..4usize {
+            let turn = &show_ts.turns[m + 1];
+            assert_eq!(
+                turn.tool_calls.len(),
+                20,
+                "Item 2a (ts fallback): turn {} must have 20 tools, got {}",
+                turn.turn_index,
+                turn.tool_calls.len()
+            );
+            assert_eq!(
+                turn.tool_calls[0].input_summary.as_deref(),
+                Some(format!("ts_cmd_{}", m * 20).as_str())
+            );
+            total_ts_tools += turn.tool_calls.len();
+        }
+        assert_eq!(total_ts_tools, 80);
+
+        // Check Thread C: single turn exceeding per-turn cap MUST mark tool_calls_total & tool_calls_truncated
+        let show_cap = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-cap".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: Some(128_000),
+            })?
+            .expect("thr-cap show");
+        let cap_turn = &show_cap.turns[1];
+        assert_eq!(cap_turn.tool_calls.len(), 64);
+        assert_eq!(
+            cap_turn.tool_calls_total,
+            Some(100),
+            "Item 2c: truncated turn must expose tool_calls_total"
+        );
+        assert_eq!(
+            cap_turn.tool_calls_truncated,
+            Some(true),
+            "Item 2c: truncated turn must expose tool_calls_truncated=true"
+        );
+
+        // Check Thread D (Item 6): initial running state has no output
+        let show_live_1 = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-live".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("thr-live show 1");
+        assert_eq!(show_live_1.turns[1].tool_calls.len(), 1);
+        assert_eq!(show_live_1.turns[1].tool_calls[0].output_summary, None);
+        assert!(!show_live_1.turns[1].tool_calls[0].is_error);
+
+        // Update the SAME tool item row in-place from running -> completed with new updated_at
+        {
+            let conn2 = rusqlite::Connection::open(&t3_db)?;
+            conn2.execute(
+                "UPDATE orchestration_v2_projection_turn_items \
+                 SET status = 'completed', updated_at = '2026-12-29T13:00:09Z', \
+                     payload_json = '{\"input\":\"cargo test\",\"output\":\"FAILED 1 test\",\"exitCode\":1}' \
+                 WHERE turn_item_id = 'ti-live-1'",
+                [],
+            )?;
+        }
+        let show_live_2 = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-live".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("thr-live show 2");
+        assert_eq!(
+            show_live_2.turns[1].tool_calls[0].output_summary.as_deref(),
+            Some("FAILED 1 test"),
+            "Item 6: in-place tool item update must invalidate T3 cache immediately"
+        );
+        assert!(show_live_2.turns[1].tool_calls[0].is_error);
+
+        // Updating an item in ANOTHER thread must NOT evict thr-live from cache!
+        {
+            let conn3 = rusqlite::Connection::open(&t3_db)?;
+            conn3.execute(
+                "UPDATE orchestration_v2_projection_turn_items \
+                 SET updated_at = '2026-12-29T13:05:00Z' \
+                 WHERE turn_item_id = 'ti-cap-000'",
+                [],
+            )?;
+        }
+        let (hits_before, misses_before) = turns::show_cache_stats_for_test();
+        let show_live_3 = store
+            .show(&SessionShowRequest {
+                id: "t3::thr-live".to_owned(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("thr-live show 3");
+        let (hits_after, misses_after) = turns::show_cache_stats_for_test();
+        assert_eq!(
+            show_live_3.turns[1].tool_calls[0].output_summary.as_deref(),
+            Some("FAILED 1 test")
+        );
+        assert!(
+            hits_after > hits_before && misses_after == misses_before,
+            "Item 6: updating another thread's item must NOT evict thr-live cache"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0439_item3_oversized_jsonl_lines_preserve_turns_strip_images_and_clip_tool_output(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let codex_dir = fake_home.join(".codex").join("sessions");
+        let claude_dir = fake_home.join(".claude").join("projects").join("demo");
+        fs::create_dir_all(&codex_dir)?;
+        fs::create_dir_all(&claude_dir)?;
+
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let big_img_b64 = format!("data:image/png;base64,{}", "A".repeat(620 * 1024));
+        let big_assistant_text = format!("Detailed 520KB analysis: {}", "word ".repeat(108 * 1024));
+        let big_tool_out = format!(
+            "build stdout DB_PASSWORD=FakeBigOut99 {}",
+            "z".repeat(620 * 1024)
+        );
+
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": now_iso,
+                "payload": { "id": "codex-img-600k", "cwd": "/tmp/img-demo" }
+            }),
+            // 600+ KiB user message with pasted screenshot (response_item + event_msg)
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "Fix the broken alignment in this screenshot" },
+                        { "type": "input_image", "image_url": big_img_b64 }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "event_msg",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "user_message",
+                    "message": "Fix the broken alignment in this screenshot",
+                    "images": [big_img_b64]
+                }
+            }),
+            // Tool call with 620 KiB output
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "call-big-out",
+                    "arguments": "{\"cmd\":\"cargo test\"}"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call-big-out",
+                    "output": big_tool_out
+                }
+            }),
+            // 520+ KiB assistant reply
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": now_iso,
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": big_assistant_text }]
+                }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            codex_dir.join("rollout-codex-img-600k.jsonl"),
+            format!("{codex_lines}\n"),
+        )?;
+
+        // Claude session with 620 KiB base64 image block + 620 KiB tool_result
+        let raw_png_b64 = format!("iVBORw0KGgo{}", "B".repeat(620 * 1024));
+        let claude_lines = [
+            serde_json::json!({
+                "type": "user",
+                "timestamp": now_iso,
+                "cwd": "/tmp/img-demo",
+                "sessionId": "claude-img-600k",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Inspect this crash dialog screenshot" },
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": raw_png_b64
+                            }
+                        }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "cwd": "/tmp/img-demo",
+                "sessionId": "claude-img-600k",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "Checking logs now" },
+                        { "type": "tool_use", "id": "tu-big", "name": "Bash", "input": { "command": "cat big.log" } }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "timestamp": now_iso,
+                "cwd": "/tmp/img-demo",
+                "sessionId": "claude-img-600k",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "tu-big", "content": big_tool_out }
+                    ]
+                }
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(
+            claude_dir.join("claude-img-600k.jsonl"),
+            format!("{claude_lines}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let list = store.list_recent(&SessionListRequest {
+            limit: 10,
+            ..Default::default()
+        })?;
+
+        // Check Codex 600 KiB session
+        let codex_hit = list
+            .iter()
+            .find(|h| h.session_id == "codex-img-600k")
+            .expect("codex-img-600k indexed");
+        let codex_show = store
+            .show(&SessionShowRequest {
+                id: codex_hit.id.clone(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("codex-img-600k show");
+        assert_eq!(
+            codex_hit.turn_count, codex_show.total_turns,
+            "Item 3: Codex list turn_count ({}) MUST match show total_turns ({})",
+            codex_hit.turn_count, codex_show.total_turns
+        );
+        assert!(
+            codex_show
+                .turns
+                .iter()
+                .any(|t| t.role == "user" && t.text.contains("Fix the broken alignment")),
+            "Item 3: 600 KiB Codex user turn with input_image must NOT be dropped: {:?}",
+            codex_show.turns
+        );
+        assert!(
+            codex_show
+                .turns
+                .iter()
+                .any(|t| t.role == "assistant" && t.text.contains("Detailed 520KB analysis")),
+            "Item 3: 520 KiB Codex assistant turn must NOT be dropped"
+        );
+        let big_tc = codex_show
+            .turns
+            .iter()
+            .flat_map(|t| t.tool_calls.iter())
+            .find(|tc| tc.name == "exec_command")
+            .expect("exec_command tool call present");
+        let tc_out = big_tc
+            .output_summary
+            .as_deref()
+            .expect("Item 3: 620 KiB tool output must be kept and clipped, not dropped");
+        assert!(tc_out.contains("build stdout"));
+        assert!(
+            !tc_out.contains("FakeBigOut99"),
+            "secret in oversized output must be redacted"
+        );
+        assert!(tc_out.chars().count() <= 405);
+
+        // Check Claude 600 KiB session
+        let claude_hit = list
+            .iter()
+            .find(|h| h.session_id == "claude-img-600k")
+            .expect("claude-img-600k indexed");
+        let claude_show = store
+            .show(&SessionShowRequest {
+                id: claude_hit.id.clone(),
+                after_turn: None,
+                limit: 20,
+                max_chars: None,
+            })?
+            .expect("claude-img-600k show");
+        assert_eq!(
+            claude_hit.turn_count, claude_show.total_turns,
+            "Item 3: Claude list turn_count ({}) MUST match show total_turns ({})",
+            claude_hit.turn_count, claude_show.total_turns
+        );
+        assert!(
+            claude_show
+                .turns
+                .iter()
+                .any(|t| t.role == "user" && t.text.contains("Inspect this crash dialog")),
+            "Item 3: 600 KiB Claude user turn with base64 image must NOT be dropped"
+        );
+        let claude_tc = claude_show
+            .turns
+            .iter()
+            .flat_map(|t| t.tool_calls.iter())
+            .find(|tc| tc.name == "Bash")
+            .expect("Claude Bash tool call present");
+        let claude_out = claude_tc
+            .output_summary
+            .as_deref()
+            .expect("Item 3: 620 KiB Claude tool_result must be kept and clipped");
+        assert!(claude_out.contains("build stdout"));
+        assert!(!claude_out.contains("FakeBigOut99"));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0439_item4_and_item5_unique_session_ids_and_exact_t3_fusion() -> Result<()> {
+        let dir = tempdir()?;
+        let data_dir = dir.path().join("data");
+        let fake_home = dir.path().join("home");
+        let now_ts = chrono::Utc::now().timestamp();
+        let now_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts - 20, 0)
+            .unwrap()
+            .to_rfc3339();
+        let later_iso = chrono::DateTime::<chrono::Utc>::from_timestamp(now_ts - 10, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // 4a) Two Claude Desktop local-agent-mode-sessions `audit.jsonl` files
+        let desktop_a = fake_home.join(
+            "Library/Application Support/Claude/local-agent-mode-sessions/org1/ws1/local_aaa111",
+        );
+        let desktop_b = fake_home.join(
+            "Library/Application Support/Claude/local-agent-mode-sessions/org1/ws1/local_bbb222",
+        );
+        fs::create_dir_all(&desktop_a)?;
+        fs::create_dir_all(&desktop_b)?;
+        fs::write(
+            desktop_a.join("audit.jsonl"),
+            format!(
+                "{{\"type\":\"system\",\"session_id\":\"desk-sid-1\",\"timestamp\":\"{now_iso}\"}}\n\
+                 {{\"type\":\"user\",\"session_id\":\"desk-sid-1\",\"cwd\":\"/tmp/desk\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Desktop session one\"}}}}\n\
+                 {{\"type\":\"assistant\",\"session_id\":\"desk-sid-1\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Answer one\"}}]}}}}\n"
+            ),
+        )?;
+        // Second audit.jsonl has NO inner session_id -> must fall back to parent `local_bbb222` (not `audit`)
+        fs::write(
+            desktop_b.join("audit.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"cwd\":\"/tmp/desk\",\"timestamp\":\"{later_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Desktop session two\"}}}}\n\
+                 {{\"type\":\"assistant\",\"timestamp\":\"{later_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Answer two\"}}]}}}}\n"
+            ),
+        )?;
+
+        // 4b) Duplicate Claude subagent `agent-dup77.jsonl` in TWO different subagents/ folders
+        let sub_a = fake_home.join(".claude/projects/-tmp-dup/parent-1/subagents");
+        let sub_b = fake_home.join(".claude/projects/-tmp-dup/parent-2/subagents");
+        fs::create_dir_all(&sub_a)?;
+        fs::create_dir_all(&sub_b)?;
+        let dup_sub_content = format!(
+            "{{\"type\":\"user\",\"isSidechain\":true,\"sessionId\":\"parent-1\",\"cwd\":\"/tmp/dup\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"Subagent task\"}}}}\n\
+             {{\"type\":\"assistant\",\"isSidechain\":true,\"sessionId\":\"parent-1\",\"cwd\":\"/tmp/dup\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Subagent done\"}}]}}}}\n"
+        );
+        fs::write(sub_a.join("agent-dup77.jsonl"), &dup_sub_content)?;
+        fs::write(sub_b.join("agent-dup77.jsonl"), &dup_sub_content)?;
+
+        // 4c) Same Antigravity conversation UUID in three roots (1, 1, and 3 turns -> keep 3-turn copy)
+        let ag_conv = "99999999-aaaa-bbbb-cccc-111111111111";
+        for (subdir, turns_n) in [
+            (".gemini/antigravity", 1usize),
+            (".gemini/antigravity-cli", 1usize),
+            (".gemini/antigravity-ide", 3usize),
+        ] {
+            let root = fake_home.join(subdir);
+            fs::create_dir_all(&root)?;
+            let db = root.join("conversation_summaries.db");
+            let conn = rusqlite::Connection::open(&db)?;
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, last_modified_time TEXT, step_count INTEGER, workspace_uris TEXT);
+                 CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INTEGER, archived INTEGER, user_body TEXT, agent_body TEXT);",
+            )?;
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Shared AG conv', 'AG preview', ?2, ?3, '[\"file:///tmp/ag-repo\"]')",
+                rusqlite::params![ag_conv, &now_iso, turns_n as i64],
+            )?;
+            let tr_dir = root
+                .join("brain")
+                .join(ag_conv)
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&tr_dir)?;
+            let mut tr_lines = Vec::new();
+            for k in 0..turns_n {
+                tr_lines.push(
+                    serde_json::json!({
+                        "type": if k % 2 == 0 { "USER_INPUT" } else { "PLANNER_RESPONSE" },
+                        "created_at": now_iso,
+                        "text": format!("AG turn {k} in {subdir}")
+                    })
+                    .to_string(),
+                );
+            }
+            fs::write(
+                tr_dir.join("transcript.jsonl"),
+                format!("{}\n", tr_lines.join("\n")),
+            )?;
+        }
+
+        // 5) Exact T3 <-> native session fusion vs independent CLI sessions in SAME repo at SAME second
+        let t3_dir = fake_home.join(".t3/userdata");
+        fs::create_dir_all(&t3_dir)?;
+        let t3_db = t3_dir.join("statev2.sqlite");
+        let conn = rusqlite::Connection::open(&t3_db)?;
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT,
+                payload_json TEXT, created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT, role TEXT,
+                streaming INTEGER, created_at TEXT, updated_at TEXT, payload_json TEXT, search_text TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider TEXT,
+                provider_session_id TEXT, payload_json TEXT
+             );
+             INSERT INTO projection_projects VALUES ('pf1', 'fusion-repo', '/tmp/fusion-repo');",
+        )?;
+        // Two parallel T3 Codex threads in /tmp/fusion-repo (thr-a is running, thr-b is idle)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-thr-a', 'pf1', 'T3 Thread A', 'codex', '{}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-a', 't3-thr-a', 'running')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('ma1', 't3-thr-a', 'run-a', 'user', 0, ?1, ?1, '{\"text\":\"Task A\"}', 'Task A')",
+            rusqlite::params![&now_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-a', 't3-thr-a', 'codex', 'ps-a', '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"codex-owned-a\",\"strength\":\"strong\"}}')",
+            [],
+        )?;
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t3-thr-b', 'pf1', 'T3 Thread B', 'codex', '{}', ?1, ?1, NULL, NULL)",
+            rusqlite::params![&later_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-b', 't3-thr-b', 'completed')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('mb1', 't3-thr-b', 'run-b', 'user', 0, ?1, ?1, '{\"text\":\"Task B\"}', 'Task B')",
+            rusqlite::params![&later_iso],
+        )?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pt-b', 't3-thr-b', 'codex', 'ps-b', '{\"nativeThreadRef\":{\"driver\":\"codex\",\"nativeId\":\"codex-owned-b\",\"strength\":\"strong\"}}')",
+            [],
+        )?;
+        drop(conn);
+
+        let codex_dir = fake_home.join(".codex/sessions");
+        fs::create_dir_all(&codex_dir)?;
+        // codex-owned-a has timestamp closer to thr-b (`later_iso`), but nativeId belongs to thr-a!
+        fs::write(
+            codex_dir.join("rollout-codex-owned-a.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{later_iso}\",\"payload\":{{\"id\":\"codex-owned-a\",\"cwd\":\"/tmp/fusion-repo\",\"originator\":\"T3 Code\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{later_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Task A\"}}}}\n"
+            ),
+        )?;
+        // codex-owned-b has timestamp closer to thr-a (`now_iso`), but nativeId belongs to thr-b!
+        fs::write(
+            codex_dir.join("rollout-codex-owned-b.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"codex-owned-b\",\"cwd\":\"/tmp/fusion-repo\",\"originator\":\"T3 Code\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Task B\"}}}}\n"
+            ),
+        )?;
+        // Independent CLI Codex session in the EXACT SAME repo at the EXACT SAME second!
+        fs::write(
+            codex_dir.join("rollout-codex-cli-indep.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"codex-cli-indep\",\"cwd\":\"/tmp/fusion-repo\",\"originator\":\"codex_cli_rs\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Independent CLI work\"}}}}\n"
+            ),
+        )?;
+        // Independent Codex session with NO originator field in the SAME repo & second!
+        fs::write(
+            codex_dir.join("rollout-codex-no-orig.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"codex-no-orig\",\"cwd\":\"/tmp/fusion-repo\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Other standalone session\"}}}}\n"
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&data_dir)?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // Check general invariant: paginating to the end returns ZERO duplicate IDs for every agent!
+        for ag in [
+            None,
+            Some("claude"),
+            Some("codex"),
+            Some("t3"),
+            Some("antigravity"),
+        ] {
+            let mut offset = 0usize;
+            let mut seen_ids = HashSet::new();
+            loop {
+                let page = store.list_recent_page(&SessionListRequest {
+                    agent: ag.map(str::to_owned),
+                    limit: 2,
+                    offset,
+                    ..Default::default()
+                })?;
+                for s in &page.sessions {
+                    assert!(
+                        seen_ids.insert(s.id.clone()),
+                        "Item 4: duplicate session id {:?} in agent={ag:?} list",
+                        s.id
+                    );
+                }
+                if !page.has_more {
+                    break;
+                }
+                offset = page.next_offset.unwrap();
+            }
+        }
+
+        // Check 4a: Claude Desktop audit.jsonl sessions have distinct IDs (never `claude::audit`)
+        let claude_list = store.list_recent(&SessionListRequest {
+            agent: Some("claude".to_owned()),
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            !claude_list.iter().any(|s| s.id == "claude::audit"),
+            "Item 4a: must never emit generic id `claude::audit`: {:?}",
+            claude_list.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        assert!(
+            claude_list.iter().any(|s| s.id == "claude::desk-sid-1"),
+            "Item 4a: audit.jsonl with inner session_id must use claude::desk-sid-1"
+        );
+        assert!(
+            claude_list.iter().any(|s| s.id == "claude::local_bbb222"),
+            "Item 4a: audit.jsonl without inner session_id must fall back to claude::local_bbb222"
+        );
+        let show_desk_1 = store
+            .show(&SessionShowRequest {
+                id: "claude::desk-sid-1".to_owned(),
+                ..Default::default()
+            })?
+            .expect("show claude::desk-sid-1");
+        assert!(show_desk_1.turns[0].text.contains("Desktop session one"));
+        let show_desk_2 = store
+            .show(&SessionShowRequest {
+                id: "claude::local_bbb222".to_owned(),
+                ..Default::default()
+            })?
+            .expect("show claude::local_bbb222");
+        assert!(show_desk_2.turns[0].text.contains("Desktop session two"));
+
+        // Check 4b: duplicate Claude subagent appears ONCE
+        assert_eq!(
+            claude_list
+                .iter()
+                .filter(|s| s.id == "claude::agent-dup77")
+                .count(),
+            1,
+            "Item 4b: duplicate agent-dup77.jsonl must appear once"
+        );
+
+        // Check 4c: shared Antigravity conversation appears ONCE with the 3-turn copy
+        let ag_list = store.list_recent(&SessionListRequest {
+            agent: Some("antigravity".to_owned()),
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert_eq!(
+            ag_list.len(),
+            1,
+            "Item 4c: Antigravity conversation across 3 roots must appear once, got {:?}",
+            ag_list
+                .iter()
+                .map(|s| (&s.id, s.turn_count))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ag_list[0].turn_count, 3,
+            "Item 4c: must keep the most complete Antigravity copy (3 turns)"
+        );
+
+        // Check 5: unfiltered list keeps independent CLI sessions & fuses owned sessions to EXACT T3 threads!
+        let combined = store.list_recent(&SessionListRequest {
+            repo: Some("fusion-repo".to_owned()),
+            limit: 50,
+            ..Default::default()
+        })?;
+        assert!(
+            combined.iter().any(|s| s.session_id == "codex-cli-indep"),
+            "Item 5: independent CLI Codex session must NOT be absorbed by T3 thread"
+        );
+        assert!(
+            combined.iter().any(|s| s.session_id == "codex-no-orig"),
+            "Item 5: non-T3 Codex session without originator must NOT be absorbed by T3 thread"
+        );
+        assert!(
+            !combined.iter().any(|s| s.session_id == "codex-owned-a" || s.session_id == "codex-owned-b"),
+            "Item 5: T3-owned Codex sessions matched by nativeId must be fused into their T3 threads"
+        );
+        let thr_a = combined
+            .iter()
+            .find(|s| s.session_id == "t3-thr-a")
+            .expect("t3-thr-a");
+        let thr_b = combined
+            .iter()
+            .find(|s| s.session_id == "t3-thr-b")
+            .expect("t3-thr-b");
+        assert!(
+            thr_a
+                .linked_session_ids
+                .contains(&"codex-owned-a".to_owned())
+                && !thr_a
+                    .linked_session_ids
+                    .contains(&"codex-owned-b".to_owned()),
+            "Item 5: thr-a must fuse with codex-owned-a by nativeId (not closer timestamp b): {:?}",
+            thr_a.linked_session_ids
+        );
+        assert!(
+            thr_b
+                .linked_session_ids
+                .contains(&"codex-owned-b".to_owned())
+                && !thr_b
+                    .linked_session_ids
+                    .contains(&"codex-owned-a".to_owned()),
+            "Item 5: thr-b must fuse with codex-owned-b by nativeId: {:?}",
+            thr_b.linked_session_ids
+        );
+
+        // Filtered --agent codex: independent sessions have NO fake parent_session_id and working=false,
+        // while owned sessions get their EXACT T3 parent and working state!
+        let codex_only = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            repo: Some("fusion-repo".to_owned()),
+            limit: 50,
+            ..Default::default()
+        })?;
+        let indep = codex_only
+            .iter()
+            .find(|s| s.session_id == "codex-cli-indep")
+            .expect("codex-cli-indep in --agent codex");
+        assert_eq!(
+            indep.parent_session_id, None,
+            "Item 5: CLI session must not get fake T3 parent"
+        );
+        assert!(
+            !indep.working,
+            "Item 5: CLI session must not inherit fake working=true"
+        );
+        let no_orig = codex_only
+            .iter()
+            .find(|s| s.session_id == "codex-no-orig")
+            .expect("codex-no-orig in --agent codex");
+        assert_eq!(no_orig.parent_session_id, None);
+        assert!(!no_orig.working);
+        let owned_a = codex_only
+            .iter()
+            .find(|s| s.session_id == "codex-owned-a")
+            .expect("codex-owned-a in --agent codex");
+        assert_eq!(owned_a.parent_session_id.as_deref(), Some("t3-thr-a"));
+        assert!(
+            owned_a.working,
+            "Item 5: codex-owned-a must inherit working=true from t3-thr-a"
+        );
+        let owned_b = codex_only
+            .iter()
+            .find(|s| s.session_id == "codex-owned-b")
+            .expect("codex-owned-b in --agent codex");
+        assert_eq!(owned_b.parent_session_id.as_deref(), Some("t3-thr-b"));
+        assert!(
+            !owned_b.working,
+            "Item 5: codex-owned-b must stay working=false from t3-thr-b"
+        );
+
         Ok(())
     }
 }

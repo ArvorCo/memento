@@ -1554,6 +1554,14 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                         let inp = tc["input_summary"].as_str().unwrap_or("");
                         println!("  tool: {name}{err} {inp}");
                     }
+                    if t["tool_calls_truncated"].as_bool().unwrap_or(false) {
+                        let total = t["tool_calls_total"].as_u64().unwrap_or(tcs.len() as u64);
+                        println!(
+                            "  (... showing {} of {} tool calls in this turn)",
+                            tcs.len(),
+                            total
+                        );
+                    }
                 }
             }
             if let Some(next) = val["next_after_turn"].as_u64() {
