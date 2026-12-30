@@ -6993,8 +6993,8 @@ mod tests {
         let store = SessionStore::open_or_create(&data_dir)?;
         store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
 
-        let log_src = log_path.display().to_string();
-        let (hits_before, misses_before) = turns::show_cache_stats_for_source_for_test(&log_src);
+        let (hits_before, misses_before) =
+            turns::show_cache_stats_for_id_for_test("claude::claude-2400");
         let p1 = store
             .show(&SessionShowRequest {
                 id: "claude::claude-2400".to_owned(),
@@ -7035,7 +7035,8 @@ mod tests {
             })?
             .expect("last page");
         let cached_elapsed = t0.elapsed();
-        let (hits_after, misses_after) = turns::show_cache_stats_for_source_for_test(&log_src);
+        let (hits_after, misses_after) =
+            turns::show_cache_stats_for_id_for_test("claude::claude-2400");
 
         assert_eq!(p2.turns[0].turn_index, 21);
         assert_eq!(p50.turns[0].turn_index, 1001);
@@ -7797,8 +7798,7 @@ mod tests {
             end_p1.turns.iter().all(|t| t.tool_calls.is_empty()),
             "Item 3: run-big-1's tool calls belong only to its owning turn, not repeated on page 120"
         );
-        let long_src = format!("{}#thread:t3-long-2420", t3_db.display());
-        let (hits_before, _) = turns::show_cache_stats_for_source_for_test(&long_src);
+        let (hits_before, _) = turns::show_cache_stats_for_id_for_test("t3::t3-long-2420");
         let t0 = Instant::now();
         let end_p2 = store
             .show(&SessionShowRequest {
@@ -7809,7 +7809,7 @@ mod tests {
             })?
             .expect("end page 2");
         let elapsed_repeat = t0.elapsed();
-        let (hits_after, _) = turns::show_cache_stats_for_source_for_test(&long_src);
+        let (hits_after, _) = turns::show_cache_stats_for_id_for_test("t3::t3-long-2420");
         assert_eq!(end_p2.turns.len(), 20);
         assert!(
             hits_after > hits_before,
@@ -7828,7 +7828,7 @@ mod tests {
                 [],
             )?;
         }
-        let (hits_b2, misses_b2) = turns::show_cache_stats_for_source_for_test(&long_src);
+        let (hits_b2, misses_b2) = turns::show_cache_stats_for_id_for_test("t3::t3-long-2420");
         let end_p3 = store
             .show(&SessionShowRequest {
                 id: "t3::t3-long-2420".to_owned(),
@@ -7837,7 +7837,7 @@ mod tests {
                 max_chars: None,
             })?
             .expect("end page 3 after unrelated thread edit");
-        let (hits_a2, misses_a2) = turns::show_cache_stats_for_source_for_test(&long_src);
+        let (hits_a2, misses_a2) = turns::show_cache_stats_for_id_for_test("t3::t3-long-2420");
         assert_eq!(end_p3.total_turns, 2420);
         assert!(
             hits_a2 > hits_b2 && misses_a2 == misses_b2,
@@ -8262,8 +8262,7 @@ mod tests {
                 [],
             )?;
         }
-        let live_src = format!("{}#thread:thr-live", t3_db.display());
-        let (hits_before, misses_before) = turns::show_cache_stats_for_source_for_test(&live_src);
+        let (hits_before, misses_before) = turns::show_cache_stats_for_id_for_test("t3::thr-live");
         let show_live_3 = store
             .show(&SessionShowRequest {
                 id: "t3::thr-live".to_owned(),
@@ -8272,7 +8271,7 @@ mod tests {
                 max_chars: None,
             })?
             .expect("thr-live show 3");
-        let (hits_after, misses_after) = turns::show_cache_stats_for_source_for_test(&live_src);
+        let (hits_after, misses_after) = turns::show_cache_stats_for_id_for_test("t3::thr-live");
         assert_eq!(
             show_live_3.turns[1].tool_calls[0].output_summary.as_deref(),
             Some("FAILED 1 test")

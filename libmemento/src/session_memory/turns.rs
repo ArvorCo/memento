@@ -224,35 +224,35 @@ static SHOW_TURN_CACHE: OnceLock<Mutex<ShowTurnCache>> = OnceLock::new();
 static SHOW_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static SHOW_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static SHOW_CACHE_STATS_BY_SRC: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+static SHOW_CACHE_STATS_BY_ID: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
 
 #[cfg(test)]
-fn record_cache_hit_for_test(src: &str) {
-    if let Ok(mut g) = SHOW_CACHE_STATS_BY_SRC
+fn record_cache_hit_for_test(session_id: &str) {
+    if let Ok(mut g) = SHOW_CACHE_STATS_BY_ID
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
     {
-        g.entry(src.to_owned()).or_default().0 += 1;
+        g.entry(session_id.to_owned()).or_default().0 += 1;
     }
 }
 
 #[cfg(test)]
-fn record_cache_miss_for_test(src: &str) {
-    if let Ok(mut g) = SHOW_CACHE_STATS_BY_SRC
+fn record_cache_miss_for_test(session_id: &str) {
+    if let Ok(mut g) = SHOW_CACHE_STATS_BY_ID
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
     {
-        g.entry(src.to_owned()).or_default().1 += 1;
+        g.entry(session_id.to_owned()).or_default().1 += 1;
     }
 }
 
 #[cfg(test)]
-pub(crate) fn show_cache_stats_for_source_for_test(source_path: &str) -> (u64, u64) {
-    SHOW_CACHE_STATS_BY_SRC
+pub(crate) fn show_cache_stats_for_id_for_test(session_id: &str) -> (u64, u64) {
+    SHOW_CACHE_STATS_BY_ID
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()
-        .and_then(|g| g.get(source_path).copied())
+        .and_then(|g| g.get(session_id).copied())
         .unwrap_or((0, 0))
 }
 
@@ -575,7 +575,7 @@ fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
         if cached_stamp == stamp {
             SHOW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
-            record_cache_hit_for_test(&src);
+            record_cache_hit_for_test(&rec.id);
             return Some(entry);
         }
         // For T3 SQLite, the shared WAL changes whenever ANY other T3 thread runs; validate this
@@ -593,7 +593,7 @@ fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
                 }
                 SHOW_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
-                record_cache_hit_for_test(&src);
+                record_cache_hit_for_test(&rec.id);
                 return Some(entry);
             }
         }
@@ -601,7 +601,7 @@ fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
 
     SHOW_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
-    record_cache_miss_for_test(&src);
+    record_cache_miss_for_test(&rec.id);
     let built = build_native_entry(rec)?;
     if let Ok(mut guard) = cache.lock() {
         guard.insert(src, stamp, ShowTurnCache::clone_entry(&built));
