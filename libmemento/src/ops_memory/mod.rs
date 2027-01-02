@@ -110,7 +110,7 @@ pub fn expunge_deleted_segments_matching(
 }
 
 /// Ask the platform allocator to return unused free heap pages back to the OS promptly
-/// after large background index upgrades or redaction migrations.
+/// after large background index upgrades, redaction migrations, or ML model unloads.
 pub fn release_os_memory() {
     #[cfg(target_os = "macos")]
     {
@@ -121,6 +121,17 @@ pub fn release_os_memory() {
         // advises the allocator to release as many idle pages as possible safely.
         unsafe {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` asks glibc to return free heap/arena pages to the OS
+        // without affecting any live allocations.
+        unsafe {
+            let _ = malloc_trim(0);
         }
     }
 }

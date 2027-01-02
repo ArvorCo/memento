@@ -458,6 +458,7 @@ async fn run_daemon(
         .unwrap_or_default()
         .model_idle_unload_secs;
     if let Some(ops_for_reaper) = attached_ops_layer {
+        let mgr_for_reaper = std::sync::Arc::clone(&mgr);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
             tick.tick().await;
@@ -471,6 +472,7 @@ async fn run_daemon(
                     let current = MACOS_MEMORY_PRESSURE_EVENTS.load(Ordering::SeqCst);
                     if current != seen_pressure {
                         seen_pressure = current;
+                        let _ = mgr_for_reaper.clear_transient_caches().await;
                         let ops_bg = ops_for_reaper.clone();
                         if let Ok(report) =
                             tokio::task::spawn_blocking(move || ops_bg.unload_all_models()).await
@@ -496,6 +498,7 @@ async fn run_daemon(
                         tokio::task::spawn_blocking(move || ops_bg.unload_if_idle(max_idle)).await
                     {
                         if !report.unloaded_models.is_empty() || report.vectors_evicted_bytes > 0 {
+                            let _ = mgr_for_reaper.clear_transient_caches().await;
                             info!(
                                 "Idle model reaper ({}s) — unloaded {:?}, evicted {} vector bytes in {:.1}ms",
                                 model_idle_unload_secs,

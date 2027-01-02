@@ -197,6 +197,13 @@ impl SemanticMatrix {
         self.cached_eigen.as_ref()
     }
 
+    /// Release lazily derived lookup caches (rebuilt on demand) to reduce idle RAM.
+    pub fn clear_transient_caches(&self) -> usize {
+        self.cached_eigen
+            .as_ref()
+            .map_or(0, |eigen| eigen.clear_row_index())
+    }
+
     /// Restores a cached eigendecomposition for the current matrix state.
     pub fn restore_cached_eigen(&mut self, eigen: crate::matrix::eigen::EigenDecomposition) {
         self.coherence_score = eigen.coherence_score;

@@ -30,7 +30,9 @@ use anyhow::Result;
 #[cfg(feature = "onnx")]
 use hf_hub::api::sync::ApiBuilder;
 #[cfg(feature = "onnx")]
-use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
+use ort::ep::CPU as OrtCpuEp;
+#[cfg(feature = "onnx")]
+use ort::session::builder::GraphOptimizationLevel;
 #[cfg(feature = "onnx")]
 use ort::session::{Session, SessionInputValue};
 #[cfg(feature = "onnx")]
@@ -2377,8 +2379,10 @@ impl LoadedMarian {
                 .map_err(|e| anyhow::anyhow!("ort builder: {e}"))?
                 .with_intra_threads(threads)
                 .map_err(|e| anyhow::anyhow!("ort threads: {e}"))?
-                .with_auto_device(AutoDevicePolicy::PreferCPU)
-                .map_err(|e| anyhow::anyhow!("ort policy: {e}"))?
+                .with_memory_pattern(false)
+                .map_err(|e| anyhow::anyhow!("ort mem pattern: {e}"))?
+                .with_execution_providers([OrtCpuEp::default().with_arena_allocator(false).build()])
+                .map_err(|e| anyhow::anyhow!("ort cpu ep: {e}"))?
                 .commit_from_file(path)
                 .with_context(|| format!("load {}", path.display()))
         };
@@ -2652,6 +2656,7 @@ impl OnnxMarianTranslator {
                 .map(|mut g| {
                     let was = !g.is_empty();
                     g.clear();
+                    g.shrink_to_fit();
                     was
                 })
                 .unwrap_or(false);

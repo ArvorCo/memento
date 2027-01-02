@@ -160,6 +160,12 @@ fn protect_direct_prefix(
 }
 
 impl MementoManager {
+    /// Release lazily derived matrix lookup caches (rebuilt on demand) to reduce idle RAM.
+    pub async fn clear_transient_caches(&self) -> usize {
+        let state = self.state.read().await;
+        state.matrix.clear_transient_caches()
+    }
+
     /// Compute top eigenvector + sparse-diffusion semantic neighbor terms for a query.
     /// Runs in < 1ms via precomputed row-major eigenvectors and feeds directly into
     /// hybrid full-text vault search to rescue paraphrases and conceptual queries.

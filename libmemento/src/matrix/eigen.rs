@@ -3,7 +3,7 @@
 use crate::matrix::error::{Result, SemanticMatrixError};
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 /// Precomputed row-major L2-normalized eigenvector table for fast query-time scoring.
 #[derive(Debug, Clone)]
@@ -62,7 +62,7 @@ pub struct EigenDecomposition {
 
     /// Lazily initialized row-major unit-norm cache (omitted from serialization).
     #[serde(skip, default)]
-    row_index: Arc<OnceLock<RowMajorUnitIndex>>,
+    row_index: Arc<RwLock<Option<Arc<RowMajorUnitIndex>>>>,
 }
 
 impl EigenDecomposition {
@@ -103,14 +103,36 @@ impl EigenDecomposition {
             eigenvectors,
             eigenvalues,
             coherence_score,
-            row_index: Arc::new(OnceLock::new()),
+            row_index: Arc::new(RwLock::new(None)),
         })
     }
 
     /// Returns a lazily built row-major L2-normalized index of `eigenvectors`.
-    pub fn row_major_unit_index(&self) -> &RowMajorUnitIndex {
+    pub fn row_major_unit_index(&self) -> Arc<RowMajorUnitIndex> {
+        if let Ok(guard) = self.row_index.read() {
+            if let Some(existing) = guard.as_ref() {
+                return Arc::clone(existing);
+            }
+        }
+        let built = Arc::new(RowMajorUnitIndex::build(&self.eigenvectors));
+        if let Ok(mut guard) = self.row_index.write() {
+            if let Some(existing) = guard.as_ref() {
+                return Arc::clone(existing);
+            }
+            *guard = Some(Arc::clone(&built));
+        }
+        built
+    }
+
+    /// Release the lazily built row-major unit-norm cache to reclaim RAM on model unload.
+    /// Returns approximate bytes freed.
+    pub fn clear_row_index(&self) -> usize {
         self.row_index
-            .get_or_init(|| RowMajorUnitIndex::build(&self.eigenvectors))
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .map(|idx| idx.unit_rows.capacity() * std::mem::size_of::<f64>())
+            .unwrap_or(0)
     }
 
     /// Returns the number of eigenvectors.
@@ -236,5 +258,26 @@ mod tests {
         let eigenvalues = DVector::from_vec(vec![1.0, 3.0, 2.0]); // Not sorted
         let result = EigenDecomposition::new(eigenvectors, eigenvalues);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn tdd_0501_row_index_can_be_cleared_and_rebuilt() {
+        let eigenvectors = DMatrix::from_row_slice(2, 2, &[3.0, 4.0, 0.0, 5.0]);
+        let eigenvalues = DVector::from_vec(vec![2.0, 1.0]);
+        let eigen = EigenDecomposition::new(eigenvectors, eigenvalues).unwrap();
+
+        assert_eq!(eigen.clear_row_index(), 0);
+        let first = eigen.row_major_unit_index();
+        assert_eq!(first.rows, 2);
+        assert_eq!(first.cols, 2);
+        assert!((first.unit_rows[0] - 0.6).abs() < 1e-9);
+        assert!((first.unit_rows[1] - 0.8).abs() < 1e-9);
+
+        let freed = eigen.clear_row_index();
+        assert!(freed >= 4 * std::mem::size_of::<f64>());
+        assert_eq!(eigen.clear_row_index(), 0);
+
+        let rebuilt = eigen.row_major_unit_index();
+        assert_eq!(rebuilt.unit_rows, first.unit_rows);
     }
 }

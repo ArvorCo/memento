@@ -25,7 +25,7 @@ use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
 
 use super::models;
-use super::reranker::select_candle_device;
+use super::reranker::{release_candle_device, select_candle_device, with_autorelease_pool};
 
 const VECTOR_STORE_FILENAME: &str = "vectors.bin";
 const VECTOR_STORE_VERSION: u32 = 3;
@@ -244,7 +244,28 @@ impl ConfiguredModel {
 enum LoadedEmbedder {
     #[cfg(feature = "onnx")]
     Onnx(TextEmbedding),
-    Qwen3(Box<Qwen3TextEmbedding>),
+    Qwen3 {
+        model: Box<Qwen3TextEmbedding>,
+        device: candle_core::Device,
+    },
+}
+
+impl LoadedEmbedder {
+    fn unload_cleanly(self) {
+        with_autorelease_pool(|| match self {
+            #[cfg(feature = "onnx")]
+            LoadedEmbedder::Onnx(m) => {
+                drop(m);
+            }
+            LoadedEmbedder::Qwen3 { model, device } => {
+                // Drop all model weight tensors FIRST so their `Arc<Buffer>` strong counts
+                // drop to 1, then synchronize the Metal device so `drop_unused_buffers()`
+                // explicitly removes every weight buffer from `MTLResidencySet` & `BufferMap`.
+                drop(model);
+                release_candle_device(device);
+            }
+        });
+    }
 }
 
 /// Lazy-loaded local multilingual embedder backed by `fastembed` (ONNX CPU or Qwen3 Metal GPU).
@@ -302,13 +323,18 @@ impl FastEmbedBackend {
     }
 
     pub fn unload_model(&self) -> bool {
-        let was_loaded = self.model.lock().ok().and_then(|mut g| g.take()).is_some();
-        if was_loaded {
-            if let Ok(mut lu) = self.last_used.lock() {
-                *lu = None;
-            }
+        let Ok(mut guard) = self.model.lock() else {
+            return false;
+        };
+        let Some(loaded) = guard.take() else {
+            return false;
+        };
+        loaded.unload_cleanly();
+        drop(guard);
+        if let Ok(mut lu) = self.last_used.lock() {
+            *lu = None;
         }
-        was_loaded
+        true
     }
 
     pub fn unload_model_if_idle(&self, max_idle: Duration) -> bool {
@@ -420,12 +446,20 @@ impl FastEmbedBackend {
                                 })?
                         }
                     };
-                    let device = select_candle_device();
-                    let qwen = Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &device, 256)
-                        .map_err(|e| anyhow::anyhow!("load Qwen3-Embedding-0.6B GGUF: {e}"))?
-                        .with_output_dim(QWEN3_EMBED_OUTPUT_DIM)
-                        .map_err(|e| anyhow::anyhow!("configure Qwen3 output dim: {e}"))?;
-                    LoadedEmbedder::Qwen3(Box::new(qwen))
+                    with_autorelease_pool(|| {
+                        let device = select_candle_device();
+                        let qwen =
+                            Qwen3TextEmbedding::from_gguf(&gguf_path, &tok_path, &device, 256)
+                                .map_err(|e| {
+                                    anyhow::anyhow!("load Qwen3-Embedding-0.6B GGUF: {e}")
+                                })?
+                                .with_output_dim(QWEN3_EMBED_OUTPUT_DIM)
+                                .map_err(|e| anyhow::anyhow!("configure Qwen3 output dim: {e}"))?;
+                        Ok::<_, anyhow::Error>(LoadedEmbedder::Qwen3 {
+                            model: Box::new(qwen),
+                            device,
+                        })
+                    })?
                 }
                 _ => {
                     #[cfg(feature = "onnx")]
@@ -519,9 +553,10 @@ impl SemanticEmbedder for FastEmbedBackend {
         let mut out = match model {
             #[cfg(feature = "onnx")]
             LoadedEmbedder::Onnx(m) => m.embed([prefixed], Some(1))?,
-            LoadedEmbedder::Qwen3(m) => m
-                .embed(&[prefixed])
-                .map_err(|e| anyhow::anyhow!("Qwen3 embed_query failed: {e}"))?,
+            LoadedEmbedder::Qwen3 { model: m, .. } => with_autorelease_pool(|| {
+                m.embed(&[prefixed])
+                    .map_err(|e| anyhow::anyhow!("Qwen3 embed_query failed: {e}"))
+            })?,
         };
         let Some(mut vec) = out.pop() else {
             return Ok(None);
@@ -557,9 +592,10 @@ impl SemanticEmbedder for FastEmbedBackend {
                 let refs: Vec<&str> = inputs.iter().map(|s| s.as_str()).collect();
                 m.embed(refs, Some(inputs.len()))?
             }
-            LoadedEmbedder::Qwen3(m) => m
-                .embed(&inputs)
-                .map_err(|e| anyhow::anyhow!("Qwen3 embed_queries failed: {e}"))?,
+            LoadedEmbedder::Qwen3 { model: m, .. } => with_autorelease_pool(|| {
+                m.embed(&inputs)
+                    .map_err(|e| anyhow::anyhow!("Qwen3 embed_queries failed: {e}"))
+            })?,
         };
         let mut out = vec![None; queries.len()];
         for (orig_idx, mut v) in active_indices.into_iter().zip(vecs) {
@@ -676,17 +712,17 @@ impl FastEmbedBackend {
                 match model {
                     #[cfg(feature = "onnx")]
                     LoadedEmbedder::Onnx(m) => m.embed(batch, Some(chunk.len()))?,
-                    LoadedEmbedder::Qwen3(m) => {
+                    LoadedEmbedder::Qwen3 { model: m, .. } => with_autorelease_pool(|| {
                         // Passages are already sorted by byte length and bounded by padded char
                         // budget so every micro-batch runs in one short GPU forward (~40-100ms).
                         if batch.len() > 1 {
                             m.embed_padded(&batch)
-                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?
+                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))
                         } else {
                             m.embed(&batch)
-                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))?
+                                .map_err(|e| anyhow::anyhow!("Qwen3 embed_passages failed: {e}"))
                         }
-                    }
+                    })?,
                 }
             };
             for (&orig_idx, mut v) in chunk.iter().zip(vecs.drain(..)) {

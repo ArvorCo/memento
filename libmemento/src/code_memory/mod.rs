@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -588,6 +588,10 @@ pub struct CodeStore {
     /// Number of active live search / preflight queries; background sweeps yield VFS I/O while
     /// this counter is > 0 so interactive queries never stall on directory walks.
     active_queries: Arc<AtomicUsize>,
+    /// Monotonically incremented whenever `unload_runtime_resources()` is invoked so in-flight
+    /// background refresh / backfill workers bail out cleanly instead of reloading ML weights
+    /// or `vectors.bin` right after an explicit RAM unload.
+    unload_epoch: Arc<AtomicU64>,
     /// Plain-text and document files of the same projects, searchable as multilingual prose.
     texts: Arc<TextIndex>,
 }
@@ -616,6 +620,7 @@ struct RefreshWorker {
     in_flight: Arc<Mutex<HashMap<String, Vec<String>>>>,
     slow_to_check: Arc<Mutex<HashSet<String>>>,
     active_queries: Arc<AtomicUsize>,
+    unload_epoch: Arc<AtomicU64>,
 }
 
 fn remember_check_time(slow_to_check: &Mutex<HashSet<String>>, repo_key: &str, took: Duration) {
@@ -696,11 +701,19 @@ impl RefreshWorker {
             key: repo_key.to_owned(),
         };
 
+        let start_epoch = self.unload_epoch.load(Ordering::Acquire);
+
         // Up to 2 passes to coalesce edits that arrive while pass 1 is embedding
         for _pass in 0..2 {
+            if self.unload_epoch.load(Ordering::Acquire) != start_epoch {
+                return;
+            }
             let Some((scanned, mut sym_counts)) = self.scan(repo, repo_key, root) else {
                 return;
             };
+            if self.unload_epoch.load(Ordering::Acquire) != start_epoch {
+                return;
+            }
             if let Ok(mut g) = in_flight.lock() {
                 g.insert(
                     repo_key.to_owned(),
@@ -761,6 +774,9 @@ impl RefreshWorker {
                     }
                 }
                 for (meta_chunk, pass_chunk) in metas.chunks(32).zip(passages.chunks(32)) {
+                    if self.unload_epoch.load(Ordering::Acquire) != start_epoch {
+                        return;
+                    }
                     match embedder.embed_passages_background(pass_chunk) {
                         Ok(vecs) if vecs.len() == meta_chunk.len() => {
                             for ((id, file_key, repo_ci, kind, is_test), vector) in
@@ -828,6 +844,9 @@ impl RefreshWorker {
             if !committed {
                 // Do not advance persisted fingerprints or vectors when Tantivy failed to commit;
                 // the next refresh will retry the dirty files cleanly.
+                return;
+            }
+            if self.unload_epoch.load(Ordering::Acquire) != start_epoch {
                 return;
             }
             let vec_snap = {
@@ -1075,6 +1094,7 @@ impl CodeStore {
             next_sweep: Arc::new(Mutex::new(Instant::now())),
             slow_to_check: Arc::new(Mutex::new(HashSet::new())),
             active_queries: Arc::new(AtomicUsize::new(0)),
+            unload_epoch: Arc::new(AtomicU64::new(0)),
             texts: Arc::new(TextIndex::new(dir.join("texts"), SKIP_DIRS)),
         };
 
@@ -1248,6 +1268,9 @@ impl CodeStore {
     /// Immediately release loaded ML weights (GGUF/ONNX) and evict in-RAM vector entries
     /// (reloaded transparently from `vectors.bin` on the next query) to stay <= 150 MB idle.
     pub fn unload_runtime_resources(&self) -> RuntimeUnloadReport {
+        // Cancel any in-flight background refresh/backfill workers so they cannot reload
+        // ML weights or `vectors.bin` right after an explicit unload.
+        self.unload_epoch.fetch_add(1, Ordering::AcqRel);
         let mut unloaded = Vec::new();
         if self.embedder.unload() {
             unloaded.push(self.embedder.model_id().to_owned());
@@ -1279,10 +1302,21 @@ impl CodeStore {
             .ok()
             .map(|mut g| g.vectors.evict_from_ram())
             .unwrap_or(0);
+        crate::ops_memory::release_os_memory();
         RuntimeUnloadReport {
             unloaded_models: unloaded,
             vectors_evicted_bytes,
         }
+    }
+
+    /// Evict in-RAM vector entries immediately (preserving `vectors.bin` on disk) so
+    /// long-lived daemon processes stay lean at startup before the first semantic query.
+    pub fn evict_vectors_from_ram(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .map(|mut g| g.vectors.evict_from_ram())
+            .unwrap_or(0)
     }
 
     /// Unload ML models and in-RAM vector entries that have been idle for at least `max_idle`.
@@ -1321,6 +1355,9 @@ impl CodeStore {
             .ok()
             .map(|mut g| g.vectors.evict_if_idle(max_idle))
             .unwrap_or(0);
+        if !unloaded.is_empty() || vectors_evicted_bytes > 0 {
+            crate::ops_memory::release_os_memory();
+        }
         RuntimeUnloadReport {
             unloaded_models: unloaded,
             vectors_evicted_bytes,
@@ -1400,6 +1437,8 @@ impl CodeStore {
             let embedder = Arc::clone(&self.embedder);
             let inner = Arc::clone(&self.inner);
             let in_flight = Arc::clone(&self.backfill_in_flight);
+            let unload_epoch = Arc::clone(&self.unload_epoch);
+            let start_epoch = unload_epoch.load(Ordering::Acquire);
             let claimed_keys: Vec<String> = to_spawn.iter().map(|(_, k, _)| k.clone()).collect();
             let claimed_keys_err = claimed_keys.clone();
             let spawned = std::thread::Builder::new()
@@ -1424,7 +1463,9 @@ impl CodeStore {
                     };
 
                     for (repo, repo_key, root) in to_spawn {
-                        if !embedder.is_enabled() {
+                        if !embedder.is_enabled()
+                            || unload_epoch.load(Ordering::Acquire) != start_epoch
+                        {
                             return;
                         }
                         let (still_needed, existing_ids) = inner
@@ -1542,6 +1583,9 @@ impl CodeStore {
                         for (chunk_meta, chunk_passages) in
                             sorted_meta.chunks(64).zip(sorted_passages.chunks(64))
                         {
+                            if unload_epoch.load(Ordering::Acquire) != start_epoch {
+                                return;
+                            }
                             match embedder.embed_passages_background(chunk_passages) {
                                 Ok(vecs) if vecs.len() == chunk_meta.len() => {
                                     for ((id, file_key, repo_ci, kind, is_test), vector) in
@@ -1563,6 +1607,9 @@ impl CodeStore {
                             }
                         }
 
+                        if unload_epoch.load(Ordering::Acquire) != start_epoch {
+                            return;
+                        }
                         let snap_opt = {
                             let Ok(mut g) = inner.lock() else {
                                 continue;
@@ -2469,6 +2516,7 @@ impl CodeStore {
             in_flight: Arc::clone(&self.refresh_in_flight),
             slow_to_check: Arc::clone(&self.slow_to_check),
             active_queries: Arc::clone(&self.active_queries),
+            unload_epoch: Arc::clone(&self.unload_epoch),
         }
     }
 
@@ -2515,11 +2563,15 @@ impl CodeStore {
         }
         let finished = Finished(Arc::clone(&self.next_sweep));
         let worker = self.refresh_worker();
+        let start_epoch = worker.unload_epoch.load(Ordering::Acquire);
         let _ = std::thread::Builder::new()
             .name("memento-sweep".to_owned())
             .spawn(move || {
                 let _finished = finished;
                 for (repo, repo_key, root) in repos {
+                    if worker.unload_epoch.load(Ordering::Acquire) != start_epoch {
+                        return;
+                    }
                     // Yield to active live queries before touching VFS metadata for the next repo.
                     for _ in 0..50 {
                         if worker.active_queries.load(Ordering::Acquire) == 0 {
@@ -13217,6 +13269,7 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
             in_flight: Arc::clone(&store.refresh_in_flight),
             slow_to_check: Arc::clone(&store.slow_to_check),
             active_queries: Arc::clone(&store.active_queries),
+            unload_epoch: Arc::clone(&store.unload_epoch),
         };
         assert!(bg.claim("proj", vec!["mod.rs".to_owned()]));
         bg.run("proj", "proj", &repo);
@@ -13800,6 +13853,50 @@ pub fn read_file(path: &str) -> String {
         assert!(store.has_target_vectors(Some("mini")));
         assert!(!store.inner.lock().unwrap().vectors.is_evicted());
         assert_eq!(store.inner.lock().unwrap().vectors.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0501_unload_bumps_epoch_and_startup_evict_preserves_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = CodeStore::open_or_create_with_components(
+            &dir.path().join("code"),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        {
+            let mut g = store.inner.lock().unwrap();
+            g.vectors.upsert_entries(vec![embedder::VectorEntry {
+                id: "mini::a.rs::fn_a::1".to_owned(),
+                file_key: "mini::a.rs".to_owned(),
+                repo_ci: "mini".to_owned(),
+                kind: "function".to_owned(),
+                is_test: false,
+                vector: vec![0.5; 32],
+            }]);
+            g.vectors.save(&store.dir)?;
+        }
+
+        let epoch_before = store.unload_epoch.load(Ordering::Acquire);
+        let evicted = store.evict_vectors_from_ram();
+        assert!(evicted > 0);
+        assert_eq!(
+            store.unload_epoch.load(Ordering::Acquire),
+            epoch_before,
+            "startup vector eviction must not bump unload_epoch"
+        );
+        assert!(store.inner.lock().unwrap().vectors.is_evicted());
+        assert!(store.has_target_vectors(Some("mini")));
+        assert!(!store.inner.lock().unwrap().vectors.is_evicted());
+
+        let report = store.unload_runtime_resources();
+        assert!(report.vectors_evicted_bytes > 0);
+        assert_eq!(
+            store.unload_epoch.load(Ordering::Acquire),
+            epoch_before + 1,
+            "unload_runtime_resources must bump unload_epoch to cancel stale background workers"
+        );
         Ok(())
     }
 }

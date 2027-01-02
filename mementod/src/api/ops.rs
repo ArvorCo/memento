@@ -57,7 +57,13 @@ impl OpsLayer {
         });
         // Item 2 (0.4.8): If models are present and any repo was indexed without dense vectors,
         // start background vector backfill right away without waiting for manual `code index`.
-        let _ = code.trigger_vector_backfill(None);
+        // When all repos are already backed up, evict `vectors.bin` from RAM at startup so
+        // idle `mementod` stays well under 150 MiB even on workspaces with large vector stores
+        // (reloaded transparently from disk on the first semantic search).
+        let backfilling = code.trigger_vector_backfill(None);
+        if backfilling.is_empty() && code.evict_vectors_from_ram() > 0 {
+            libmemento::ops_memory::release_os_memory();
+        }
         // Item 2a (0.4.19): If sessions were indexed under an older REDACTION_RULE_VERSION,
         // kick off the background upgrade immediately at daemon startup instead of waiting for
         // the first `preflight` or `sessions list` call.
@@ -79,6 +85,7 @@ impl OpsLayer {
         let started = Instant::now();
         let report = self.code.unload_runtime_resources();
         let turn_cache_cleared = libmemento::session_memory::clear_show_turn_cache();
+        libmemento::ops_memory::release_os_memory();
         RuntimeUnloadResponse {
             ok: true,
             unloaded_models: report.unloaded_models,
@@ -94,7 +101,9 @@ impl OpsLayer {
         let report = self.code.unload_if_idle(max_idle);
         let turn_cache_cleared =
             if !report.unloaded_models.is_empty() || report.vectors_evicted_bytes > 0 {
-                libmemento::session_memory::clear_show_turn_cache()
+                let cleared = libmemento::session_memory::clear_show_turn_cache();
+                libmemento::ops_memory::release_os_memory();
+                cleared
             } else {
                 0
             };
@@ -120,13 +129,16 @@ pub struct RuntimeUnloadResponse {
 /// `POST /v1/runtime/unload-models` — immediately evict resident ML models and vector caches
 /// to free RAM on 16 GB machines (local Unix socket / full-access token only).
 pub async fn runtime_unload_models_post(
+    State(mgr): State<Arc<MementoManager>>,
     layer: Option<Extension<OpsLayer>>,
 ) -> Result<Json<RuntimeUnloadResponse>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
-    tokio::task::spawn_blocking(move || layer.unload_all_models())
+    let eigen_cache_bytes = mgr.clear_transient_caches().await;
+    let mut resp = tokio::task::spawn_blocking(move || layer.unload_all_models())
         .await
-        .map_err(|e| internal_err(e.into()))
-        .map(Json)
+        .map_err(|e| internal_err(e.into()))?;
+    resp.vectors_evicted_bytes = resp.vectors_evicted_bytes.saturating_add(eigen_cache_bytes);
+    Ok(Json(resp))
 }
 
 fn require_layer(layer: Option<Extension<OpsLayer>>) -> Result<OpsLayer, (StatusCode, String)> {
@@ -3512,7 +3524,7 @@ mod tests {
         );
 
         // POST /v1/runtime/unload-models responds quickly and succeeds
-        let Json(unload) = runtime_unload_models_post(Some(Extension(layer)))
+        let Json(unload) = runtime_unload_models_post(State(mgr), Some(Extension(layer)))
             .await
             .unwrap();
         assert!(unload.ok);

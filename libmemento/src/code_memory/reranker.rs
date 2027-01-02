@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use candle_core::{quantized::gguf_file, DType, Device, IndexOp, Tensor, D};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, Module, VarBuilder};
-#[cfg(feature = "onnx")]
-use fastembed::AutoDevicePolicy;
 use fastembed::{Qwen3Model, Qwen3Reranker};
 use hf_hub::api::sync::ApiBuilder;
+#[cfg(feature = "onnx")]
+use ort::ep::CPU as OrtCpuEp;
 #[cfg(feature = "onnx")]
 use ort::session::builder::GraphOptimizationLevel;
 #[cfg(feature = "onnx")]
@@ -509,8 +509,10 @@ impl OnnxCrossEncoder {
             .map_err(|e| anyhow::anyhow!("ort reranker opt: {e}"))?
             .with_intra_threads(threads)
             .map_err(|e| anyhow::anyhow!("ort reranker threads: {e}"))?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(|e| anyhow::anyhow!("ort reranker device: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("ort reranker mem pattern: {e}"))?
+            .with_execution_providers([OrtCpuEp::default().with_arena_allocator(false).build()])
+            .map_err(|e| anyhow::anyhow!("ort reranker cpu ep: {e}"))?
             .commit_from_file(&model_path)
             .with_context(|| format!("load ONNX reranker {}", model_path.display()))?;
         let need_token_type_ids = session
@@ -652,7 +654,88 @@ enum LoadedReranker {
     CandleXlmr(CandleXlmRobertaReranker),
     #[cfg(feature = "onnx")]
     OnnxInt8(OnnxCrossEncoder),
-    Qwen3(Box<Qwen3Reranker>),
+    Qwen3 {
+        model: Box<Qwen3Reranker>,
+        device: Device,
+    },
+}
+
+/// Run `f` inside a macOS Objective-C `@autoreleasepool` so Metal objects autoreleased on
+/// long-lived worker threads (e.g. Tokio `spawn_blocking` threads without a Cocoa runloop)
+/// are drained immediately instead of retaining `MTLCommandQueue` / `MTLResidencySet` /
+/// `MTLBuffer` allocations for the lifetime of the thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_autorelease_pool<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+        fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+    }
+    struct PoolGuard(*mut std::ffi::c_void);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `objc_autoreleasePoolPush` on this thread
+            // and is popped in strict LIFO order before leaving scope (even on unwind).
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+    let _guard = PoolGuard(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) fn with_autorelease_pool<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    f()
+}
+
+/// Synchronize and release a Candle `Device` AFTER all tensors/models referencing it have
+/// been dropped. On Metal (`candle-core`), `device.synchronize()` invokes
+/// `MetalDevice::wait_until_completed()` -> `drop_unused_buffers()`, which explicitly removes
+/// every pooled weight/compute `MTLBuffer` from both `BufferMap` and `MTLResidencySet`
+/// (`removeAllocation:` + `commit()`), ensuring `IOAccelerator (graphics)` `NONVOL` pages
+/// actually return to macOS unified memory.
+pub(crate) fn release_candle_device(device: Device) {
+    with_autorelease_pool(move || {
+        let _ = device.synchronize();
+    });
+}
+
+impl LoadedReranker {
+    fn unload_cleanly(self) {
+        with_autorelease_pool(|| match self {
+            LoadedReranker::CandleXlmr(xlmr) => {
+                let CandleXlmRobertaReranker {
+                    embeddings,
+                    layers,
+                    cls_dense,
+                    cls_out,
+                    tokenizer,
+                    device,
+                    ..
+                } = xlmr;
+                drop(embeddings);
+                drop(layers);
+                drop(cls_dense);
+                drop(cls_out);
+                drop(tokenizer);
+                release_candle_device(device);
+            }
+            #[cfg(feature = "onnx")]
+            LoadedReranker::OnnxInt8(enc) => {
+                drop(enc);
+            }
+            LoadedReranker::Qwen3 { model, device } => {
+                drop(model);
+                release_candle_device(device);
+            }
+        });
+    }
 }
 
 pub struct LocalRerankerBackend {
@@ -679,13 +762,18 @@ impl LocalRerankerBackend {
     }
 
     pub fn unload_model(&self) -> bool {
-        let was_loaded = self.model.lock().ok().and_then(|mut g| g.take()).is_some();
-        if was_loaded {
-            if let Ok(mut lu) = self.last_used.lock() {
-                *lu = None;
-            }
+        let Ok(mut guard) = self.model.lock() else {
+            return false;
+        };
+        let Some(loaded) = guard.take() else {
+            return false;
+        };
+        loaded.unload_cleanly();
+        drop(guard);
+        if let Ok(mut lu) = self.last_used.lock() {
+            *lu = None;
         }
-        was_loaded
+        true
     }
 
     pub fn unload_model_if_idle(&self, max_idle: Duration) -> bool {
@@ -763,20 +851,24 @@ impl LocalRerankerBackend {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .map(|v| v.clamp(64, 384));
             let loaded = match self.configured {
-                ConfiguredReranker::MMarcoL12Metal => {
-                    LoadedReranker::CandleXlmr(CandleXlmRobertaReranker::load(
-                        MMARCO_L12_HF_REPO,
-                        &self.cache_dir,
-                        env_max_len.unwrap_or(160),
-                    )?)
-                }
-                ConfiguredReranker::BgeM3Metal => {
-                    LoadedReranker::CandleXlmr(CandleXlmRobertaReranker::load(
-                        BGE_M3_HF_REPO,
-                        &self.cache_dir,
-                        env_max_len.unwrap_or(160),
-                    )?)
-                }
+                ConfiguredReranker::MMarcoL12Metal => with_autorelease_pool(|| {
+                    Ok::<_, anyhow::Error>(LoadedReranker::CandleXlmr(
+                        CandleXlmRobertaReranker::load(
+                            MMARCO_L12_HF_REPO,
+                            &self.cache_dir,
+                            env_max_len.unwrap_or(160),
+                        )?,
+                    ))
+                })?,
+                ConfiguredReranker::BgeM3Metal => with_autorelease_pool(|| {
+                    Ok::<_, anyhow::Error>(LoadedReranker::CandleXlmr(
+                        CandleXlmRobertaReranker::load(
+                            BGE_M3_HF_REPO,
+                            &self.cache_dir,
+                            env_max_len.unwrap_or(160),
+                        )?,
+                    ))
+                })?,
                 ConfiguredReranker::JinaV2MultilingualInt8 => {
                     #[cfg(feature = "onnx")]
                     {
@@ -813,9 +905,14 @@ impl LocalRerankerBackend {
                         )
                     }
                 }
-                ConfiguredReranker::Qwen3Reranker06BGguf => LoadedReranker::Qwen3(Box::new(
-                    load_qwen3_reranker_gguf(&self.cache_dir, env_max_len.unwrap_or(192))?,
-                )),
+                ConfiguredReranker::Qwen3Reranker06BGguf => with_autorelease_pool(|| {
+                    let (qwen, device) =
+                        load_qwen3_reranker_gguf(&self.cache_dir, env_max_len.unwrap_or(192))?;
+                    Ok::<_, anyhow::Error>(LoadedReranker::Qwen3 {
+                        model: Box::new(qwen),
+                        device,
+                    })
+                })?,
             };
             *guard = Some(loaded);
         }
@@ -826,7 +923,10 @@ impl LocalRerankerBackend {
     }
 }
 
-fn load_qwen3_reranker_gguf(cache_dir: &Path, max_length: usize) -> Result<Qwen3Reranker> {
+fn load_qwen3_reranker_gguf(
+    cache_dir: &Path,
+    max_length: usize,
+) -> Result<(Qwen3Reranker, Device)> {
     let gguf_path =
         match models::cached_hf_file(cache_dir, QWEN3_RERANK_GGUF_REPO, QWEN3_RERANK_GGUF_FILE) {
             Some(p) => p,
@@ -883,8 +983,9 @@ fn load_qwen3_reranker_gguf(cache_dir: &Path, max_length: usize) -> Result<Qwen3
         .embed_tokens(&ids_tensor)
         .map_err(|e| anyhow::anyhow!("extract no/yes embedding rows: {e}"))?;
 
-    Qwen3Reranker::new(model, tokenizer, no_yes, max_length)
-        .map_err(|e| anyhow::anyhow!("construct Qwen3Reranker: {e}"))
+    let reranker = Qwen3Reranker::new(model, tokenizer, no_yes, max_length)
+        .map_err(|e| anyhow::anyhow!("construct Qwen3Reranker: {e}"))?;
+    Ok((reranker, device))
 }
 
 pub(crate) fn select_candle_device() -> Device {
@@ -947,14 +1048,14 @@ impl SemanticReranker for LocalRerankerBackend {
             .lock()
             .map_err(|_| anyhow::anyhow!("reranker lock poisoned"))?;
         let model = self.ensure_loaded(&mut guard)?;
-        match model {
+        with_autorelease_pool(|| match model {
             LoadedReranker::CandleXlmr(xlmr) => xlmr.score(query, documents),
             #[cfg(feature = "onnx")]
             LoadedReranker::OnnxInt8(enc) => enc.score(query, documents),
-            LoadedReranker::Qwen3(qwen) => qwen
+            LoadedReranker::Qwen3 { model: qwen, .. } => qwen
                 .score(Some(QWEN3_CODE_RERANK_INSTRUCTION), query, documents)
                 .map_err(|e| anyhow::anyhow!("Qwen3Reranker score failed: {e}")),
-        }
+        })
     }
 }
 
@@ -1086,6 +1187,19 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn tdd_0501_autorelease_pool_and_release_candle_device_unwind_safe() {
+        let val = with_autorelease_pool(|| 42usize);
+        assert_eq!(val, 42);
+        let caught = std::panic::catch_unwind(|| {
+            with_autorelease_pool(|| -> usize {
+                panic!("verify PoolGuard drops cleanly on unwind");
+            })
+        });
+        assert!(caught.is_err());
+        release_candle_device(Device::Cpu);
+    }
+
+    #[test]
     #[ignore = "live Candle Metal GPU multilingual reranker speed & accuracy benchmark"]
     fn live_metal_xlmr_reranker_benchmark() -> Result<()> {
         let cache_dir = resolve_model_cache_dir(Path::new("/tmp/memento-test"));
@@ -1113,7 +1227,7 @@ mod tests {
         }
 
         // Compare Qwen3-Reranker unpadded (variable lengths) vs padded to uniform length!
-        let qwen = load_qwen3_reranker_gguf(&cache_dir, 224)?;
+        let (qwen, _device) = load_qwen3_reranker_gguf(&cache_dir, 224)?;
         let _ = qwen.score(
             Some(QWEN3_CODE_RERANK_INSTRUCTION),
             "which code rejects public host addresses",
