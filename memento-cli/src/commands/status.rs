@@ -94,7 +94,7 @@ fn format_size_bytes(bytes: u64) -> String {
 }
 
 pub async fn run(json_output: bool) -> Result<()> {
-    let resp = client::get("/status").await?;
+    let resp = client::get("/v1/status").await?;
     if json_output {
         println!(
             "{}",
@@ -367,7 +367,7 @@ pub async fn run(json_output: bool) -> Result<()> {
                 let code_files = project["code_files"].as_u64().unwrap_or(0);
                 let text_files = project["text_files"].as_u64().unwrap_or(0);
                 println!(
-                    "    {:<22} {:>9}  ({} files: {} code, {} texts)",
+                    "    {:<22} {:>9}  ({} unique files: {} code, {} text)",
                     name.bold(),
                     format_size_bytes(bytes),
                     files,

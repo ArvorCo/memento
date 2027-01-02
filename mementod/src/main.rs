@@ -8,9 +8,88 @@ use clap::Parser;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::signal;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+#[cfg(target_os = "macos")]
+static MACOS_MEMORY_PRESSURE_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+mod macos_memory_pressure {
+    use super::MACOS_MEMORY_PRESSURE_EVENTS;
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+
+    const QOS_CLASS_UTILITY: isize = 0x11;
+    const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x02;
+    const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x04;
+
+    unsafe extern "C" {
+        static _dispatch_source_type_memorypressure: c_void;
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+        fn dispatch_source_create(
+            source_type: *const c_void,
+            handle: usize,
+            mask: usize,
+            queue: *mut c_void,
+        ) -> *mut c_void;
+        fn dispatch_source_set_event_handler_f(
+            source: *mut c_void,
+            handler: extern "C" fn(*mut c_void),
+        );
+        fn dispatch_resume(object: *mut c_void);
+        fn dispatch_source_cancel(source: *mut c_void);
+        fn dispatch_release(object: *mut c_void);
+    }
+
+    extern "C" fn on_memory_pressure(_ctx: *mut c_void) {
+        MACOS_MEMORY_PRESSURE_EVENTS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub struct MemoryPressureGuard {
+        source: *mut c_void,
+    }
+
+    // Dispatch sources are thread-safe GCD objects.
+    unsafe impl Send for MemoryPressureGuard {}
+
+    impl MemoryPressureGuard {
+        pub fn register() -> Option<Self> {
+            unsafe {
+                let queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+                if queue.is_null() {
+                    return None;
+                }
+                let src = dispatch_source_create(
+                    &_dispatch_source_type_memorypressure as *const c_void,
+                    0,
+                    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                    queue,
+                );
+                if src.is_null() {
+                    return None;
+                }
+                dispatch_source_set_event_handler_f(src, on_memory_pressure);
+                dispatch_resume(src);
+                Some(Self { source: src })
+            }
+        }
+    }
+
+    impl Drop for MemoryPressureGuard {
+        fn drop(&mut self) {
+            if !self.source.is_null() {
+                unsafe {
+                    dispatch_source_cancel(self.source);
+                    dispatch_release(self.source);
+                }
+            }
+        }
+    }
+}
 
 mod api;
 mod lexical_semantics;
@@ -81,6 +160,36 @@ fn pid_path(data_dir: &std::path::Path) -> PathBuf {
 
 fn http_token_path(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("config").join("http_auth_token")
+}
+
+fn http_readonly_token_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("config").join("http_readonly_token")
+}
+
+fn load_optional_http_readonly_token(data_dir: &std::path::Path) -> Result<Option<String>> {
+    if let Some(value) = std::env::var_os("MEMENTO_HTTP_READONLY_TOKEN") {
+        let token = value.to_string_lossy().trim().to_string();
+        if !token.is_empty() {
+            return Ok(Some(token));
+        }
+    }
+    let path = http_readonly_token_path(data_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    let token = fs::read_to_string(&path)?.trim().to_string();
+    if token.is_empty() {
+        anyhow::bail!(
+            "HTTP read-only auth token file is empty: {}",
+            path.display()
+        );
+    }
+    Ok(Some(token))
 }
 
 /// How often the daemon makes sure that its data directory still exists.
@@ -291,7 +400,7 @@ async fn run_daemon(
         dir.display()
     );
 
-    // Auto-discover hybrid vault index: explicit CLI flag > daemon.toml [vault].index_db > data_dir/vault.sqlite3
+    // Auto-discover hybrid vault index: explicit CLI flag > daemon.toml [vault].index_db > data_dir/vault.tantivy
     let hybrid_target: Option<PathBuf> = {
         #[cfg(unix)]
         let explicit = cli.hybrid_vault;
@@ -324,6 +433,7 @@ async fn run_daemon(
     // Build router
     scheduler::start_scheduler(std::sync::Arc::clone(&mgr), dir.clone()).await?;
     let mut app = server::build_router(std::sync::Arc::clone(&mgr));
+    let mut attached_ops_layer: Option<api::ops::OpsLayer> = None;
     match api::ops::OpsLayer::open(&dir) {
         Ok(ops_layer) => {
             info!(
@@ -331,11 +441,73 @@ async fn run_daemon(
                 dir.display(),
                 dir.display()
             );
+            attached_ops_layer = Some(ops_layer.clone());
             app = app.layer(axum::Extension(ops_layer));
         }
         Err(error) => {
             warn!("Could not attach operational/code memory layer: {error}");
         }
+    }
+    #[cfg(target_os = "macos")]
+    let _macos_memory_pressure_guard = macos_memory_pressure::MemoryPressureGuard::register();
+
+    let model_idle_unload_secs = scheduler::load_daemon_config(&dir)
+        .ok()
+        .flatten()
+        .and_then(|c| c.runtime)
+        .unwrap_or_default()
+        .model_idle_unload_secs;
+    if let Some(ops_for_reaper) = attached_ops_layer {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.tick().await;
+            let mut secs_since_idle_check: u64 = 0;
+            #[cfg(target_os = "macos")]
+            let mut seen_pressure = MACOS_MEMORY_PRESSURE_EVENTS.load(Ordering::SeqCst);
+            loop {
+                tick.tick().await;
+                #[cfg(target_os = "macos")]
+                {
+                    let current = MACOS_MEMORY_PRESSURE_EVENTS.load(Ordering::SeqCst);
+                    if current != seen_pressure {
+                        seen_pressure = current;
+                        let ops_bg = ops_for_reaper.clone();
+                        if let Ok(report) =
+                            tokio::task::spawn_blocking(move || ops_bg.unload_all_models()).await
+                        {
+                            info!(
+                                "macOS memory pressure detected — unloaded {:?}, evicted {} vector bytes, cleared {} turn cache entries in {:.1}ms",
+                                report.unloaded_models,
+                                report.vectors_evicted_bytes,
+                                report.turn_cache_cleared,
+                                report.took_ms
+                            );
+                        }
+                        secs_since_idle_check = 0;
+                        continue;
+                    }
+                }
+                secs_since_idle_check = secs_since_idle_check.saturating_add(1);
+                if model_idle_unload_secs > 0 && secs_since_idle_check >= 30 {
+                    secs_since_idle_check = 0;
+                    let ops_bg = ops_for_reaper.clone();
+                    let max_idle = std::time::Duration::from_secs(model_idle_unload_secs);
+                    if let Ok(report) =
+                        tokio::task::spawn_blocking(move || ops_bg.unload_if_idle(max_idle)).await
+                    {
+                        if !report.unloaded_models.is_empty() || report.vectors_evicted_bytes > 0 {
+                            info!(
+                                "Idle model reaper ({}s) — unloaded {:?}, evicted {} vector bytes in {:.1}ms",
+                                model_idle_unload_secs,
+                                report.unloaded_models,
+                                report.vectors_evicted_bytes,
+                                report.took_ms
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
     if let Some(path) = hybrid_target {
         match api::hybrid::Hybrid::new(path.clone()) {
@@ -358,14 +530,27 @@ async fn run_daemon(
     }
     let http_listener = if let Some(port) = cli.http_port {
         let http_token = ensure_http_auth_token(&dir)?;
-        let http_app = server::with_http_auth(app.clone(), http_token.clone().into());
+        let readonly_token = load_optional_http_readonly_token(&dir)?;
+        let has_ro = readonly_token.is_some();
+        let http_app = server::with_http_auth_config(
+            app.clone(),
+            server::HttpAuthConfig {
+                full_token: http_token.into(),
+                readonly_token: readonly_token.map(Into::into),
+            },
+        );
         let http_addr = format!("{}:{port}", cli.http_host);
         let listener = server::bind_http(&cli.http_host, port).await?;
 
         info!("HTTP server on {http_addr}");
         info!(
-            "HTTP auth enabled — bearer token path: {}",
-            http_token_path(&dir).display()
+            "HTTP auth enabled — bearer token path: {}{}",
+            http_token_path(&dir).display(),
+            if has_ro {
+                " (read-only token active)"
+            } else {
+                ""
+            }
         );
 
         Some((http_app, listener, http_addr))

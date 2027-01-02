@@ -16,9 +16,58 @@ pub struct DaemonConfigFile {
     pub vault: Option<VaultConfig>,
     pub code: Option<CodeConfig>,
     pub security: Option<SecurityConfig>,
+    pub sessions: Option<SessionsConfig>,
+    pub runtime: Option<RuntimeConfig>,
     pub vault_sync_runner: Option<VaultSyncRunnerConfig>,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
+}
+
+fn default_session_exclude_paths() -> Vec<String> {
+    vec![
+        "/tmp/**".to_owned(),
+        "/private/tmp/**".to_owned(),
+        "/var/folders/**".to_owned(),
+    ]
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionsConfig {
+    #[serde(default)]
+    pub exclude_agents: Vec<String>,
+    #[serde(default = "default_session_exclude_paths")]
+    pub exclude_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_source_patterns: Vec<String>,
+}
+
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        Self {
+            exclude_agents: Vec::new(),
+            exclude_paths: default_session_exclude_paths(),
+            exclude_source_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuntimeConfig {
+    /// Seconds of inactivity before ML models and in-RAM vector caches are unloaded (default: 180; 0 disables).
+    #[serde(default = "default_model_idle_unload_secs")]
+    pub model_idle_unload_secs: u64,
+}
+
+fn default_model_idle_unload_secs() -> u64 {
+    180
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            model_idle_unload_secs: default_model_idle_unload_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

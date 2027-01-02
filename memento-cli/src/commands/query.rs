@@ -12,6 +12,18 @@ pub async fn run(
     output: QueryOutput,
     max_content_chars: usize,
 ) -> Result<()> {
+    if matches!(output, QueryOutput::Json) {
+        let v1_body = serde_json::json!({
+            "query": question,
+            "mode": "hybrid",
+            "limit": limit,
+        });
+        let resp = client::post("/v1/vault/search", &v1_body.to_string()).await?;
+        let data: serde_json::Value = serde_json::from_str(&resp)?;
+        println!("{}", serde_json::to_string(&data)?);
+        return Ok(());
+    }
+
     let body = serde_json::json!({
         "query": question,
         "top_k": limit,
@@ -20,10 +32,7 @@ pub async fn run(
     let resp = client::post("/query", &body.to_string()).await?;
     let data: serde_json::Value = serde_json::from_str(&resp)?;
     match output {
-        QueryOutput::Json => {
-            println!("{}", serde_json::to_string(&data)?);
-            return Ok(());
-        }
+        QueryOutput::Json => unreachable!(),
         QueryOutput::Compact => {
             println!(
                 "{}",

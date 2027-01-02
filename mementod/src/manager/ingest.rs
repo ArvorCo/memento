@@ -250,10 +250,7 @@ impl MementoManager {
         Ok((canon, meta.len()))
     }
 
-    pub(super) fn validate_import_dir_path(
-        &self,
-        raw_path: &str,
-    ) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
+    pub fn validate_import_dir_path(&self, raw_path: &str) -> Result<(PathBuf, Vec<PathBuf>, u64)> {
         let (allowed_roots, max_bytes) = self.load_import_security_policy()?;
         let normalized = normalize_path(raw_path);
         let canon = fs::canonicalize(&normalized).map_err(|err| {
@@ -278,10 +275,18 @@ impl MementoManager {
         Ok((canon, allowed_roots, max_bytes))
     }
 
-    /// Enforce `[security].allowed_roots` on `code index` / `code index --workspace` when
-    /// explicitly configured in `daemon.toml` (Item 10). When `[security].allowed_roots` is
-    /// empty/unset, any existing local directory is allowed to preserve zero-config UX.
-    pub fn validate_code_index_dir_path(&self, raw_path: &Path) -> Result<PathBuf> {
+    /// Enforce fail-closed root boundaries on `code index` / `code index --workspace` (v0.5.0 P0).
+    ///
+    /// - If `[security].allowed_roots` is explicitly configured in `daemon.toml`, ONLY paths
+    ///   canonicalizing inside those roots are permitted.
+    /// - Otherwise, allowed roots default to configured `[vault]` / `[code]` roots, `data_dir`,
+    ///   and already-indexed repository roots. Any arbitrary directory outside these roots is
+    ///   rejected with `access denied:` (HTTP 403 Forbidden).
+    pub fn validate_code_index_dir_path(
+        &self,
+        raw_path: &Path,
+        indexed_repo_roots: &[PathBuf],
+    ) -> Result<PathBuf> {
         let normalized = normalize_path(&raw_path.to_string_lossy());
         let canon = fs::canonicalize(&normalized).map_err(|err| {
             anyhow::anyhow!(
@@ -299,22 +304,21 @@ impl MementoManager {
             .and_then(|c| c.security.as_ref())
             .map(|s| s.allowed_roots.clone())
             .unwrap_or_default();
-        if !explicit_roots.is_empty() {
-            let mut allowed_canon: Vec<PathBuf> = Vec::with_capacity(explicit_roots.len());
-            for r in explicit_roots {
-                if !r.trim().is_empty() {
-                    let expanded = crate::scheduler::expand_config_path(&r);
-                    if let Ok(c) = fs::canonicalize(&expanded) {
+        let (mut allowed_canon, _) = self.load_import_security_policy()?;
+        if explicit_roots.is_empty() {
+            for r in indexed_repo_roots {
+                if let Ok(c) = fs::canonicalize(r) {
+                    if !allowed_canon.contains(&c) {
                         allowed_canon.push(c);
                     }
                 }
             }
-            if !allowed_canon.iter().any(|root| canon.starts_with(root)) {
-                anyhow::bail!(
-                    "access denied: directory '{}' is outside configured [security].allowed_roots in daemon.toml",
-                    canon.display()
-                );
-            }
+        }
+        if !allowed_canon.iter().any(|root| canon.starts_with(root)) {
+            anyhow::bail!(
+                "access denied: directory '{}' is outside configured allowed roots — configure [security].allowed_roots or [code].workspace_root in daemon.toml",
+                canon.display()
+            );
         }
         Ok(canon)
     }

@@ -328,13 +328,16 @@ impl MementoMcp {
         let val: Value = self
             .client
             .post(
-                "/ops/preflight",
+                "/v1/preflight",
                 &serde_json::json!({
                     "task": request.task,
                     "repo": request.repo,
-                    "token_budget": request.token_budget.unwrap_or(1500).clamp(300, 8_000),
+                    "token_budget": request.token_budget.unwrap_or(1500).clamp(80, 8_000),
                     "include_code": request.include_code.unwrap_or(true),
                     "include_vault": request.include_vault.unwrap_or(true),
+                    "format": request.format,
+                    "top_level_only": request.top_level_only.unwrap_or(false),
+                    "exclude_session": request.exclude_session,
                     "verbose": verbose,
                     "session_id": self.resolve_session_id(),
                     "client": self.resolve_client(),
@@ -342,9 +345,11 @@ impl MementoMcp {
             )
             .await
             .map_err(actionable_error)?;
-        if !verbose {
+        if !verbose && request.format.as_deref() != Some("json") {
             if let Some(block) = val.get("prompt_block").and_then(Value::as_str) {
-                return Ok(block.to_owned());
+                if !block.is_empty() {
+                    return Ok(block.to_owned());
+                }
             }
         }
         serde_json::to_string(&val).map_err(|e| e.to_string())
@@ -627,7 +632,7 @@ impl MementoMcp {
         let val: Value = self
             .client
             .post(
-                "/sessions/search",
+                "/v1/sessions/search",
                 &serde_json::json!({
                     "query": request.query,
                     "repo": request.repo,
@@ -635,6 +640,8 @@ impl MementoMcp {
                     "file": request.file,
                     "after": request.after,
                     "before": request.before,
+                    "top_level_only": request.top_level_only.unwrap_or(false),
+                    "exclude_session": request.exclude_session,
                     "limit": request.limit.unwrap_or(6).clamp(1, 25),
                 }),
             )
@@ -663,10 +670,12 @@ impl MementoMcp {
         let val: Value = self
             .client
             .post(
-                "/sessions/show",
+                "/v1/sessions/show",
                 &serde_json::json!({
                     "id": request.id,
                     "after_turn": request.after_turn,
+                    "tail": request.tail,
+                    "author_kind": request.author_kind,
                     "limit": request.limit.unwrap_or(20).clamp(1, 100),
                     "max_chars": request.max_chars,
                 }),
@@ -709,11 +718,14 @@ fn format_compact_code_search(val: &Value) -> String {
     let mut out = String::new();
     let mut warned_low_conf = false;
     if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
-        for w in warnings.iter().filter_map(Value::as_str) {
-            if w.to_lowercase().contains("baixa confiança") {
+        for w in warnings.iter().filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("message").and_then(Value::as_str))
+        }) {
+            if w.to_ascii_lowercase().contains("low confidence") {
                 warned_low_conf = true;
             }
-            out.push_str(&format!("> Aviso: {w}\n"));
+            out.push_str(&format!("> Warning: {w}\n"));
         }
     }
     let hits = val
@@ -727,7 +739,7 @@ fn format_compact_code_search(val: &Value) -> String {
             let notice = val
                 .get("notice")
                 .and_then(Value::as_str)
-                .unwrap_or("nada confiável encontrado");
+                .unwrap_or("no reliable matches found");
             out.push_str(notice);
         } else {
             out.push_str(&texts);
@@ -746,8 +758,8 @@ fn format_compact_code_search(val: &Value) -> String {
         let notice = val
             .get("notice")
             .and_then(Value::as_str)
-            .unwrap_or("baixa confiança: exibindo os melhores candidatos encontrados");
-        out.push_str(&format!("> Aviso: {notice}\n"));
+            .unwrap_or("low confidence: showing best candidate matches");
+        out.push_str(&format!("> Warning: {notice}\n"));
     }
 
     // Invert `norm = raw / (raw + 0.55)` so relative cutoffs reflect true pre-normalization score ratios.
@@ -1207,7 +1219,7 @@ mod tests {
         let reference = "radio/roteiros/roteiro1.txt:L3-L9 (text, pt)";
         let alone = render(serde_json::json!([]), false);
         assert!(
-            alone.contains(reference) && !alone.contains("nada confiável"),
+            alone.contains(reference) && !alone.contains("no reliable matches"),
             "{alone}"
         );
         for (low, texts_first) in [(false, false), (true, true)] {

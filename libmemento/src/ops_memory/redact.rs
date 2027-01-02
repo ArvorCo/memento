@@ -12,7 +12,37 @@ const REDACTED: &str = "[REDACTED_SECRET]";
 /// Persisted alongside vault search indexes, vault graph caches, code repo metadata,
 /// and session metadata so upgrading Memento automatically refreshes stale cached text
 /// without recomputing dense embeddings.
-pub const REDACTION_RULE_VERSION: u32 = 19;
+pub const REDACTION_RULE_VERSION: u32 = 20;
+
+/// Strip invisible Unicode bidirectional override/isolate controls and unsafe ASCII/C1 control
+/// characters from untrusted text (sessions, code snippets, vault excerpts, operational memory)
+/// while preserving ordinary printable text, tabs, and newlines.
+pub fn sanitize_untrusted_text(input: &str) -> String {
+    if !input.chars().any(is_unsafe_control_or_bidi) {
+        return input.to_owned();
+    }
+    input
+        .chars()
+        .filter(|&c| !is_unsafe_control_or_bidi(c))
+        .collect()
+}
+
+#[inline]
+fn is_unsafe_control_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'..='\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
 
 /// Sound SIMD ASCII-byte prefilter for [`secret_patterns`] (non-URL patterns).
 /// The URL `user:pass@host` pattern is gated separately on `input.contains("://") && input.contains('@')`
@@ -4766,7 +4796,7 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
     static SOPS_SET_PAIR: OnceLock<Regex> = OnceLock::new();
     let sops_set_pair = SOPS_SET_PAIR.get_or_init(|| {
         Regex::new(
-            r#"(?im)(?P<prefix>\[\\?["'](?P<key>[^"'\\\n]{1,64})\\?["']\][ \t]+)(?:(?P<q1>\\?")(?P<v1>(?:[^"\\\n]|\\[^"\n]){3,})(?P<c1>\\?"|$)|(?P<q2>')(?P<v2>[^'\n]{3,})(?P<c2>'|$)|(?P<q3>)(?P<v3>[^\s'"`;|&\]\[]{3,})(?P<c3>))"#,
+            r#"(?im)(?P<prefix>\[(?:\\?["'](?P<qkey>[^"'\\\n]{1,64})\\?["']|(?P<ukey>[A-Za-z0-9_.-]{1,64}))\][ \t]+)(?:(?P<q1>\\?")(?P<v1>(?:[^"\\\n]|\\[^"\n]){3,})(?P<c1>\\?"|$)|(?P<q2>')(?P<v2>[^'\n]{3,})(?P<c2>'|$)|(?P<q3>)(?P<v3>[^'"`;|&\]\[\n]{3,})(?P<c3>))"#,
         )
         .expect("valid sops --set pair regex")
     });
@@ -5308,7 +5338,11 @@ fn redact_cli_and_markup(input: &str) -> Option<String> {
             let cmd_text = &cmd_found[0];
             let mut cmd_changed = false;
             let scrubbed = sops_set_pair.replace_all(cmd_text, |found: &Captures<'_>| {
-                if classify_secret_key(&found["key"]).is_none() {
+                let key = found
+                    .name("qkey")
+                    .or_else(|| found.name("ukey"))
+                    .map_or("", |m| m.as_str());
+                if classify_secret_key(key).is_none() {
                     return found[0].to_owned();
                 }
                 let (q, raw_val, close, is_unquoted, v_start) = if let Some(v) = found.name("v1") {
@@ -10513,5 +10547,65 @@ create a report and alter layout without secrets.\n";
             }
             assert_eq!(redact_secrets(&clean_in).0, clean_in);
         }
+    }
+
+    #[test]
+    fn tdd_0500_sops_set_unquoted_keys_and_values_all_escape_depths() {
+        const {
+            assert!(
+                REDACTION_RULE_VERSION >= 20,
+                "v0.5.0 P0: REDACTION_RULE_VERSION must be bumped to >= 20"
+            );
+        }
+        let secret = "SynthSopsSecret98765";
+        let samples = [
+            format!("sops --set '[db][password] {secret}' secrets.yml"),
+            format!("sops --set '[db][password] \"{secret}\"' secrets.yml"),
+            format!("sops --set '[\"db\"][\"password\"] {secret}' secrets.yml"),
+            format!("sops --set '[auth][api_token] {secret}' cfg.yaml"),
+            format!("sops --set=\"[db][password] {secret}\" secrets.yml"),
+            format!("sops --set '[db][password] {secret} ExtraWord' secrets.yml"),
+            format!("{{\"command\": \"sops --set '[db][password] {secret}' secrets.yml\"}}"),
+            format!("{{\"command\": \"sops --set \\\"[db][password] {secret}\\\" secrets.yml\"}}"),
+            format!("bash -lc \"sops --set '[db][password] {secret}' secrets.yml\""),
+        ];
+        for sample in &samples {
+            let (clean, did) = redact_secrets(sample);
+            assert!(did, "sops --set sample was not redacted: {sample:?}");
+            assert!(
+                !clean.contains(secret),
+                "sops --set leaked secret: {clean:?} (input: {sample:?})"
+            );
+            assert!(
+                !clean.contains("ExtraWord"),
+                "sops --set leaked second word of unquoted value: {clean:?}"
+            );
+            assert_eq!(redact_secrets(&clean).0, clean);
+        }
+
+        // Non-secret keys MUST NOT be redacted
+        for safe in [
+            "sops --set '[db][host] db.internal' secrets.yml",
+            "sops --set '[app][env] production' secrets.yml",
+            "sops --set '[db][port] 5432' secrets.yml",
+        ] {
+            let (clean, did) = redact_secrets(safe);
+            assert!(
+                !did && clean == safe,
+                "sops --set false positive on non-secret key: {safe:?} -> {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_0500_sanitize_untrusted_text_strips_bidi_and_control_chars() {
+        let poisoned =
+            "hello \u{202E}txet\u{202C} \u{2066}iso\u{2069}\u{200B}\u{FEFF}\x07world\n\tok";
+        let clean = sanitize_untrusted_text(poisoned);
+        assert_eq!(clean, "hello txet isoworld\n\tok");
+        assert_eq!(
+            sanitize_untrusted_text("normal UTF-8 café 日本語"),
+            "normal UTF-8 café 日本語"
+        );
     }
 }

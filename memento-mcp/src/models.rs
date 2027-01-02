@@ -84,10 +84,14 @@ pub struct ImportRequest {
 pub struct PreflightToolRequest {
     pub task: String,
     pub repo: Option<String>,
-    /// Max response tokens (default 1500).
+    /// Max response tokens (80-8000, default 1500).
     pub token_budget: Option<usize>,
     pub include_code: Option<bool>,
     pub include_vault: Option<bool>,
+    /// markdown|json|both
+    pub format: Option<String>,
+    pub top_level_only: Option<bool>,
+    pub exclude_session: Option<String>,
     /// Include structured JSON lists (default false).
     pub verbose: Option<bool>,
 }
@@ -157,6 +161,8 @@ pub struct SearchSessionsToolRequest {
     pub file: Option<String>,
     pub after: Option<String>,
     pub before: Option<String>,
+    pub top_level_only: Option<bool>,
+    pub exclude_session: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -166,6 +172,10 @@ pub struct ShowSessionToolRequest {
     pub id: String,
     /// Return only turns after this 1-based turn_index (for live tailing)
     pub after_turn: Option<usize>,
+    /// Return the last N turns directly
+    pub tail: Option<usize>,
+    /// Filter turns by author_kind (human|assistant|tool|system|synthetic)
+    pub author_kind: Option<String>,
     /// Max turns to return in this page (default 20, max 100)
     pub limit: Option<usize>,
     /// Max character budget for returned turns (default 32000)

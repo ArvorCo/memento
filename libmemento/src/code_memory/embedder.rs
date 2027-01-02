@@ -14,7 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use fastembed::Qwen3TextEmbedding;
@@ -145,6 +146,14 @@ pub trait SemanticEmbedder: Send + Sync {
     fn missing_model_warning(&self) -> Option<String> {
         None
     }
+    /// Immediately release loaded ML weights from RAM/VRAM. Returns true if weights were loaded.
+    fn unload(&self) -> bool {
+        false
+    }
+    /// Release loaded ML weights if unused for at least `max_idle`. Returns true if unloaded.
+    fn unload_if_idle(&self, _max_idle: Duration) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +253,7 @@ pub struct FastEmbedBackend {
     configured: ConfiguredModel,
     disabled: bool,
     model: Mutex<Option<LoadedEmbedder>>,
+    last_used: Mutex<Option<Instant>>,
     priority_gate: Arc<QueryPriorityGate>,
 }
 
@@ -256,20 +266,19 @@ impl FastEmbedBackend {
     ) -> Option<String> {
         if let Some(var) = no_download_var {
             return Some(format!(
-                "modo somente BM25 (busca semântica desativada por {var}=1)"
+                "BM25-only mode (semantic search disabled by {var}=1)"
             ));
         }
         if embed_disabled {
             return Some(
-                "modo somente BM25 (busca semântica desativada por MEMENTO_EMBED_DISABLE=1)"
-                    .to_owned(),
+                "BM25-only mode (semantic search disabled by MEMENTO_EMBED_DISABLE=1)".to_owned(),
             );
         }
         if locally_cached || auto_download {
             return None;
         }
         Some(
-            "modo somente BM25 (modelos semânticos não baixados, ~800 MB); rode `memento models download` para ativar busca híbrida"
+            "BM25-only mode (semantic models not downloaded, ~800 MB); run `memento models download` to enable hybrid search"
                 .to_owned(),
         )
     }
@@ -281,8 +290,41 @@ impl FastEmbedBackend {
             configured: ConfiguredModel::from_env(),
             disabled,
             model: Mutex::new(None),
+            last_used: Mutex::new(None),
             priority_gate: QueryPriorityGate::new(),
         }
+    }
+
+    fn touch_used(&self) {
+        if let Ok(mut g) = self.last_used.lock() {
+            *g = Some(Instant::now());
+        }
+    }
+
+    pub fn unload_model(&self) -> bool {
+        let was_loaded = self.model.lock().ok().and_then(|mut g| g.take()).is_some();
+        if was_loaded {
+            if let Ok(mut lu) = self.last_used.lock() {
+                *lu = None;
+            }
+        }
+        was_loaded
+    }
+
+    pub fn unload_model_if_idle(&self, max_idle: Duration) -> bool {
+        if max_idle.is_zero() {
+            return false;
+        }
+        let is_idle = self
+            .last_used
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() >= max_idle);
+        if !is_idle {
+            return false;
+        }
+        self.unload_model()
     }
 
     fn is_locally_cached(&self) -> bool {
@@ -421,6 +463,7 @@ impl FastEmbedBackend {
             };
             *guard = Some(loaded);
         }
+        self.touch_used();
         Ok(guard.as_mut().expect("model just loaded"))
     }
 }
@@ -444,6 +487,14 @@ impl SemanticEmbedder for FastEmbedBackend {
             self.is_locally_cached(),
             models::is_auto_download_allowed(),
         )
+    }
+
+    fn unload(&self) -> bool {
+        self.unload_model()
+    }
+
+    fn unload_if_idle(&self, max_idle: Duration) -> bool {
+        self.unload_model_if_idle(max_idle)
     }
 
     fn begin_query_priority(&self) -> Option<QueryPriorityGuard> {
@@ -672,8 +723,38 @@ impl SemanticEmbedder for DisabledEmbedder {
 
     fn missing_model_warning(&self) -> Option<String> {
         models::active_no_download_var()
-            .map(|var| format!("modo somente BM25 (busca semântica desativada por {var}=1)"))
+            .map(|var| format!("BM25-only mode (semantic search disabled by {var}=1)"))
     }
+}
+
+static SHARED_EMBEDDERS: OnceLock<RwLock<HashMap<String, Arc<FastEmbedBackend>>>> = OnceLock::new();
+
+pub fn unload_all_shared_embedders() -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_EMBEDDERS.get() {
+        if let Ok(guard) = reg.read() {
+            for backend in guard.values() {
+                if backend.unload_model() {
+                    unloaded.push(backend.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
+}
+
+pub fn unload_idle_shared_embedders(max_idle: Duration) -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_EMBEDDERS.get() {
+        if let Ok(guard) = reg.read() {
+            for backend in guard.values() {
+                if backend.unload_model_if_idle(max_idle) {
+                    unloaded.push(backend.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
 }
 
 pub fn default_embedder(code_dir: &Path) -> Arc<dyn SemanticEmbedder> {
@@ -686,10 +767,13 @@ pub fn default_embedder(code_dir: &Path) -> Arc<dyn SemanticEmbedder> {
         ConfiguredModel::from_env().model_id(),
         cache_dir.display()
     );
-    static SHARED_EMBEDDERS: OnceLock<Mutex<HashMap<String, Arc<FastEmbedBackend>>>> =
-        OnceLock::new();
-    let registry = SHARED_EMBEDDERS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = registry.lock() {
+    let registry = SHARED_EMBEDDERS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = registry.read() {
+        if let Some(existing) = guard.get(&model_key) {
+            return existing.clone();
+        }
+    }
+    if let Ok(mut guard) = registry.write() {
         return guard
             .entry(model_key)
             .or_insert_with(|| Arc::new(FastEmbedBackend::new(cache_dir)))
@@ -778,6 +862,8 @@ pub struct VectorStore {
     model_id: String,
     dim: usize,
     entries: Vec<VectorEntry>,
+    evicted: bool,
+    last_used: Option<Instant>,
 }
 
 impl VectorStore {
@@ -788,6 +874,8 @@ impl VectorStore {
                 model_id: expected_model_id.to_owned(),
                 dim: 0,
                 entries: Vec::new(),
+                evicted: false,
+                last_used: Some(Instant::now()),
             };
         };
         let Ok(persisted) = bincode::deserialize::<PersistedVectorStore>(&bytes) else {
@@ -795,6 +883,8 @@ impl VectorStore {
                 model_id: expected_model_id.to_owned(),
                 dim: 0,
                 entries: Vec::new(),
+                evicted: false,
+                last_used: Some(Instant::now()),
             };
         };
         if persisted.version != VECTOR_STORE_VERSION || persisted.model_id != expected_model_id {
@@ -802,13 +892,75 @@ impl VectorStore {
                 model_id: expected_model_id.to_owned(),
                 dim: 0,
                 entries: Vec::new(),
+                evicted: false,
+                last_used: Some(Instant::now()),
             };
         }
         Self {
             model_id: persisted.model_id,
             dim: persisted.dim,
             entries: persisted.entries,
+            evicted: false,
+            last_used: Some(Instant::now()),
         }
+    }
+
+    pub fn touch(&mut self) {
+        self.last_used = Some(Instant::now());
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        self.evicted
+    }
+
+    pub fn approx_ram_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| {
+                e.id.len()
+                    + e.file_key.len()
+                    + e.repo_ci.len()
+                    + e.kind.len()
+                    + e.vector.len() * std::mem::size_of::<f32>()
+                    + std::mem::size_of::<VectorEntry>()
+            })
+            .sum()
+    }
+
+    /// Release all in-RAM vector entries (preserving `vectors.bin` on disk) so idle
+    /// `phys_footprint` stays well under 150 MB even on large multi-repo workspaces.
+    /// Returns approximate RAM bytes released.
+    pub fn evict_from_ram(&mut self) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let freed = self.approx_ram_bytes();
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.evicted = true;
+        self.last_used = None;
+        freed
+    }
+
+    pub fn evict_if_idle(&mut self, max_idle: Duration) -> usize {
+        if max_idle.is_zero() || self.entries.is_empty() {
+            return 0;
+        }
+        if self.last_used.is_some_and(|t| t.elapsed() >= max_idle) {
+            return self.evict_from_ram();
+        }
+        0
+    }
+
+    /// Transparently reload `vectors.bin` from disk if previously evicted from RAM.
+    pub fn ensure_loaded(&mut self, code_dir: &Path) {
+        if self.evicted {
+            let reloaded = Self::load(code_dir, &self.model_id);
+            self.dim = reloaded.dim;
+            self.entries = reloaded.entries;
+            self.evicted = false;
+        }
+        self.touch();
     }
 
     pub fn snapshot(&self) -> VectorStoreSnapshot {
@@ -1264,6 +1416,7 @@ mod bench_tests {
             configured: ConfiguredModel::Qwen3Embedding06B,
             disabled: false,
             model: Mutex::new(None),
+            last_used: Mutex::new(None),
             priority_gate: QueryPriorityGate::new(),
         };
         let t_load = Instant::now();

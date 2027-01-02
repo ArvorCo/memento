@@ -102,15 +102,75 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
       - name: Build core binaries
         run: cargo build --release --locked --target ${{ matrix.target }} -p memento-cli -p mementod -p memento-mcp
-      - name: Ad-hoc sign macOS binaries
+      - name: Sign and notarize macOS binaries
         if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_CERT_P12: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
         shell: bash
         run: |
-          for binary in memento mementod memento-mcp; do
-            bin="target/${{ matrix.target }}/release/${binary}"
-            codesign --force --sign - "$bin"
-            codesign --verify --strict --verbose=2 "$bin"
-          done
+          set -euo pipefail
+          binaries=(
+            "target/${{ matrix.target }}/release/memento"
+            "target/${{ matrix.target }}/release/mementod"
+            "target/${{ matrix.target }}/release/memento-mcp"
+          )
+
+          if [[ -n "${APPLE_SIGNING_CERT_P12:-}" && -n "${APPLE_SIGNING_CERT_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "Developer ID secrets configured — signing macOS binaries with Hardened Runtime and timestamp"
+            keychain="$RUNNER_TEMP/memento-signing.keychain-db"
+            keychain_pw="$(openssl rand -hex 24)"
+            cert_p12="$RUNNER_TEMP/dev-id-cert.p12"
+            notary_zip="$RUNNER_TEMP/memento-notary.zip"
+            notary_key="$RUNNER_TEMP/notary-key.p8"
+            trap 'rm -f "$cert_p12" "$notary_zip" "$notary_key"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+
+            printf '%s' "$APPLE_SIGNING_CERT_P12" | base64 --decode > "$cert_p12"
+            security create-keychain -p "$keychain_pw" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_pw" "$keychain"
+            security import "$cert_p12" -P "$APPLE_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain"
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+            for bin in "${binaries[@]}"; do
+              codesign --force --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp "$bin"
+              codesign --verify --strict --verbose=2 "$bin"
+            done
+
+            if [[ -n "${APPLE_NOTARY_KEY_BASE64:-}" && -n "${APPLE_NOTARY_KEY_ID:-}" && -n "${APPLE_NOTARY_ISSUER_ID:-}" ]]; then
+              printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$notary_key"
+              chmod 600 "$notary_key"
+              zip -j "$notary_zip" "${binaries[@]}"
+              xcrun notarytool submit "$notary_zip" \
+                --key "$notary_key" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                --wait
+            elif [[ -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" && -n "${APPLE_NOTARY_PASSWORD:-}" ]]; then
+              zip -j "$notary_zip" "${binaries[@]}"
+              xcrun notarytool submit "$notary_zip" \
+                --apple-id "$APPLE_NOTARY_APPLE_ID" \
+                --team-id "$APPLE_NOTARY_TEAM_ID" \
+                --password "$APPLE_NOTARY_PASSWORD" \
+                --wait
+            else
+              echo "Apple notarization credentials not configured; binaries are Developer ID signed only."
+            fi
+          else
+            echo "Apple Developer ID secrets absent — falling back to ad-hoc codesign"
+            for bin in "${binaries[@]}"; do
+              codesign --force --sign - "$bin"
+              codesign --verify --strict --verbose=2 "$bin"
+            done
+          fi
       - name: Test native Unix runtime
         if: runner.os != 'Windows'
         shell: bash

@@ -3,7 +3,7 @@
 use crate::api;
 use crate::manager::MementoManager;
 use axum::extract::Request;
-use axum::http::{header, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
@@ -41,10 +41,91 @@ pub fn build_router(state: Arc<MementoManager>) -> Router {
     api::routes(state)
 }
 
+#[derive(Clone)]
+pub struct HttpAuthConfig {
+    pub full_token: Arc<str>,
+    pub readonly_token: Option<Arc<str>>,
+}
+
+/// Constant-time byte-slice comparison so HTTP bearer tokens never leak timing side-channels.
+pub fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Strict allowlist of routes accessible with `config/http_readonly_token`.
+/// Write endpoints (`/ingest`, `/import`, `/sync`, `/learn`, `/ops/remember`, `/ops/handoff`,
+/// `/code/index*`, `/sessions/index`, `/v1/runtime/unload-models`, etc.) are NEVER permitted.
+pub fn is_readonly_http_route(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            &Method::GET,
+            "/health"
+                | "/v1/health"
+                | "/v1/capabilities"
+                | "/status"
+                | "/v1/status"
+                | "/query"
+                | "/ops/stats"
+                | "/v1/ops/stats"
+                | "/code/repos"
+                | "/v1/code/repos"
+                | "/sessions/stats"
+                | "/v1/sessions/stats",
+        ) | (
+            &Method::POST,
+            "/query"
+                | "/expand"
+                | "/document"
+                | "/v1/document"
+                | "/v1/vault/search"
+                | "/v1/graph"
+                | "/v1/vault/orphans"
+                | "/v1/vault/hygiene"
+                | "/ops/search"
+                | "/ops/list"
+                | "/ops/diagnose"
+                | "/ops/preflight"
+                | "/v1/ops/search"
+                | "/v1/ops/list"
+                | "/v1/ops/diagnose"
+                | "/v1/preflight"
+                | "/code/search"
+                | "/code/graph"
+                | "/v1/code/search"
+                | "/v1/code/graph"
+                | "/sessions/search"
+                | "/sessions/list"
+                | "/sessions/show"
+                | "/v1/sessions/search"
+                | "/v1/sessions/list"
+                | "/v1/sessions/show",
+        )
+    )
+}
+
+#[cfg(test)]
 pub fn with_http_auth(app: Router, token: Arc<str>) -> Router {
+    with_http_auth_config(
+        app,
+        HttpAuthConfig {
+            full_token: token,
+            readonly_token: None,
+        },
+    )
+}
+
+pub fn with_http_auth_config(app: Router, auth: HttpAuthConfig) -> Router {
     app.layer(middleware::from_fn(move |req, next| {
-        let token = token.clone();
-        async move { require_http_auth(req, next, token).await }
+        let auth = auth.clone();
+        async move { require_http_auth(req, next, auth).await }
     }))
 }
 
@@ -229,31 +310,41 @@ where
 async fn require_http_auth(
     req: Request,
     next: Next,
-    token: Arc<str>,
+    auth: HttpAuthConfig,
 ) -> Result<Response, StatusCode> {
-    if req.uri().path() == "/health" {
+    if req.method() == Method::GET && matches!(req.uri().path(), "/health" | "/v1/health") {
         return Ok(next.run(req).await);
     }
 
-    let authorized = req
+    let presented = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|value| value == token.as_ref())
-        .unwrap_or(false)
-        || req
-            .headers()
-            .get("x-memento-token")
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value == token.as_ref())
-            .unwrap_or(false);
+        .or_else(|| {
+            req.headers()
+                .get("x-memento-token")
+                .and_then(|value| value.to_str().ok())
+        });
 
-    if authorized {
-        Ok(next.run(req).await)
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+    let Some(presented) = presented else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    if constant_time_eq(presented.as_bytes(), auth.full_token.as_bytes()) {
+        return Ok(next.run(req).await);
     }
+
+    if let Some(ro) = auth.readonly_token.as_deref() {
+        if constant_time_eq(presented.as_bytes(), ro.as_bytes()) {
+            if is_readonly_http_route(req.method(), req.uri().path()) {
+                return Ok(next.run(req).await);
+            }
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
+    Err(StatusCode::UNAUTHORIZED)
 }
 
 #[cfg(test)]
@@ -414,5 +505,93 @@ mod tests {
             .expect("server must finish promptly after in-flight response")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tdd_0500_http_auth_constant_time_and_readonly_token_scope() {
+        use axum::routing::post;
+
+        assert!(constant_time_eq(b"tok-alpha-123", b"tok-alpha-123"));
+        assert!(!constant_time_eq(b"tok-alpha-123", b"tok-alpha-124"));
+        assert!(!constant_time_eq(b"tok-alpha", b"tok-alpha-123"));
+
+        let app = with_http_auth_config(
+            Router::new()
+                .route("/v1/health", get(|| async { "ok" }))
+                .route("/v1/capabilities", get(|| async { "caps" }))
+                .route("/v1/sessions/list", post(|| async { "sessions" }))
+                .route("/v1/vault/search", post(|| async { "vault" }))
+                .route("/v1/preflight", post(|| async { "preflight" }))
+                .route("/v1/code/repos", get(|| async { "repos" }))
+                .route("/v1/ops/remember", post(|| async { "written" }))
+                .route("/v1/code/index", post(|| async { "indexed" }))
+                .route("/v1/ingest", post(|| async { "ingested" }))
+                .route("/v1/sync", post(|| async { "synced" }))
+                .route("/v1/runtime/unload-models", post(|| async { "unloaded" })),
+            HttpAuthConfig {
+                full_token: Arc::from("full-secret-token"),
+                readonly_token: Some(Arc::from("ro-secret-token")),
+            },
+        );
+
+        let send = |method: Method, path: &str, token: Option<&str>| {
+            let app = app.clone();
+            let path = path.to_owned();
+            let token = token.map(str::to_owned);
+            async move {
+                let mut builder = HttpRequest::builder().method(method).uri(path);
+                if let Some(tok) = token {
+                    builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let req = builder.body(Body::empty()).unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        // Health is public
+        assert_eq!(send(Method::GET, "/v1/health", None).await, StatusCode::OK);
+        // Unauthenticated / bad token -> 401
+        assert_eq!(
+            send(Method::GET, "/v1/capabilities", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(Method::GET, "/v1/capabilities", Some("wrong")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // Read-only token allowed on all read-only /v1/ routes
+        for (method, path) in [
+            (Method::GET, "/v1/capabilities"),
+            (Method::POST, "/v1/sessions/list"),
+            (Method::POST, "/v1/vault/search"),
+            (Method::POST, "/v1/preflight"),
+            (Method::GET, "/v1/code/repos"),
+        ] {
+            assert_eq!(
+                send(method, path, Some("ro-secret-token")).await,
+                StatusCode::OK,
+                "RO token must be allowed on {path}"
+            );
+        }
+        // Read-only token MUST be rejected with 403 Forbidden on every write route and unload-models
+        for path in [
+            "/v1/ops/remember",
+            "/v1/code/index",
+            "/v1/ingest",
+            "/v1/sync",
+            "/v1/runtime/unload-models",
+        ] {
+            assert_eq!(
+                send(Method::POST, path, Some("ro-secret-token")).await,
+                StatusCode::FORBIDDEN,
+                "RO token must return 403 Forbidden on {path}"
+            );
+            // Full token succeeds on all write routes
+            assert_eq!(
+                send(Method::POST, path, Some("full-secret-token")).await,
+                StatusCode::OK,
+                "Full token must succeed on {path}"
+            );
+        }
     }
 }

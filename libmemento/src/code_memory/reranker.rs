@@ -17,7 +17,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use candle_core::{quantized::gguf_file, DType, Device, IndexOp, Tensor, D};
@@ -63,6 +64,14 @@ pub trait SemanticReranker: Send + Sync {
     /// Score each candidate document against `query`, returning probabilities in `[0.0, 1.0]`
     /// aligned 1-to-1 with `documents`.
     fn score(&self, query: &str, documents: &[String]) -> Result<Vec<f32>>;
+    /// Immediately release loaded reranker weights from RAM/VRAM.
+    fn unload(&self) -> bool {
+        false
+    }
+    /// Release loaded reranker weights if idle for at least `max_idle`.
+    fn unload_if_idle(&self, _max_idle: Duration) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +660,7 @@ pub struct LocalRerankerBackend {
     configured: ConfiguredReranker,
     disabled: bool,
     model: Mutex<Option<LoadedReranker>>,
+    last_used: Mutex<Option<Instant>>,
 }
 
 impl LocalRerankerBackend {
@@ -664,7 +674,34 @@ impl LocalRerankerBackend {
             configured,
             disabled: is_rerank_disabled_env(),
             model: Mutex::new(None),
+            last_used: Mutex::new(None),
         }
+    }
+
+    pub fn unload_model(&self) -> bool {
+        let was_loaded = self.model.lock().ok().and_then(|mut g| g.take()).is_some();
+        if was_loaded {
+            if let Ok(mut lu) = self.last_used.lock() {
+                *lu = None;
+            }
+        }
+        was_loaded
+    }
+
+    pub fn unload_model_if_idle(&self, max_idle: Duration) -> bool {
+        if max_idle.is_zero() {
+            return false;
+        }
+        let is_idle = self
+            .last_used
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() >= max_idle);
+        if !is_idle {
+            return false;
+        }
+        self.unload_model()
     }
 
     fn is_locally_cached(&self) -> bool {
@@ -782,6 +819,9 @@ impl LocalRerankerBackend {
             };
             *guard = Some(loaded);
         }
+        if let Ok(mut lu) = self.last_used.lock() {
+            *lu = Some(Instant::now());
+        }
         Ok(guard.as_mut().expect("reranker just loaded"))
     }
 }
@@ -871,6 +911,14 @@ impl SemanticReranker for LocalRerankerBackend {
         self.configured.model_id()
     }
 
+    fn unload(&self) -> bool {
+        self.unload_model()
+    }
+
+    fn unload_if_idle(&self, max_idle: Duration) -> bool {
+        self.unload_model_if_idle(max_idle)
+    }
+
     fn is_enabled(&self) -> bool {
         if self.disabled || is_rerank_disabled_env() || models::is_no_download_mode() {
             return false;
@@ -951,6 +999,37 @@ impl SemanticReranker for DisabledRerankerWithReason {
     }
 }
 
+static SHARED_RERANKERS: OnceLock<RwLock<HashMap<String, Arc<LocalRerankerBackend>>>> =
+    OnceLock::new();
+
+pub fn unload_all_shared_rerankers() -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_RERANKERS.get() {
+        if let Ok(guard) = reg.read() {
+            for r in guard.values() {
+                if r.unload_model() {
+                    unloaded.push(r.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
+}
+
+pub fn unload_idle_shared_rerankers(max_idle: Duration) -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_RERANKERS.get() {
+        if let Ok(guard) = reg.read() {
+            for r in guard.values() {
+                if r.unload_model_if_idle(max_idle) {
+                    unloaded.push(r.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
+}
+
 pub fn default_reranker(code_dir: &Path, embedder_model_id: &str) -> Arc<dyn SemanticReranker> {
     if is_rerank_disabled_env() {
         return Arc::new(DisabledRerankerWithReason(
@@ -975,10 +1054,13 @@ pub fn default_reranker(code_dir: &Path, embedder_model_id: &str) -> Arc<dyn Sem
         ConfiguredReranker::from_env().model_id(),
         cache_dir.display()
     );
-    static SHARED_RERANKERS: OnceLock<Mutex<HashMap<String, Arc<LocalRerankerBackend>>>> =
-        OnceLock::new();
-    let registry = SHARED_RERANKERS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = registry.lock() {
+    let registry = SHARED_RERANKERS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = registry.read() {
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+    }
+    if let Ok(mut guard) = registry.write() {
         return guard
             .entry(key)
             .or_insert_with(|| Arc::new(LocalRerankerBackend::new(cache_dir)))

@@ -6,7 +6,7 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-async fn execute_hybrid_query(
+pub(crate) async fn execute_hybrid_query(
     mgr: &Arc<MementoManager>,
     hybrid: Option<&Hybrid>,
     req: &QueryRequest,

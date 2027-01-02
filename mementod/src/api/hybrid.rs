@@ -172,6 +172,38 @@ impl Hybrid {
         tokio::time::timeout(Duration::from_secs(2), task).await??
     }
 
+    pub async fn search_lexical_paged(
+        &self,
+        query: String,
+        dir: Option<String>,
+        subdir: Option<String>,
+        tag: Option<String>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<libmemento::vault_search::Note>)> {
+        let permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .context("vault lexical search busy")?;
+        let engine = self.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (index, _) = engine.current_index()?;
+            let filters = libmemento::vault_search::Filters {
+                dir: dir.as_deref(),
+                subdir: subdir.as_deref(),
+                tag: tag.as_deref(),
+                ..Default::default()
+            };
+            let mut paged =
+                index.search_paged(&query, &filters, None, None, offset, Some(limit), false)?;
+            index.excerpts(&mut paged.notes)?;
+            Ok((paged.total, paged.notes))
+        });
+        tokio::time::timeout(Duration::from_secs(2), task).await??
+    }
+
     pub async fn document(&self, request: DocumentRequest) -> Result<Option<DocumentResponse>> {
         let engine = self.clone();
         let permit = self

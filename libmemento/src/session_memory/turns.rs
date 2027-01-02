@@ -16,10 +16,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ops_memory::redact_secrets;
+use crate::ops_memory::{redact_secrets, sanitize_untrusted_text};
 
 use super::parsers::{
-    clean_turn_text_unredacted_pub, collect_path_mentions_pub, file_stamp, parse_jsonl_line,
+    classify_author_kind, clean_turn_text_unredacted_pub, collect_path_mentions_pub,
+    extract_preclip_marker, file_stamp, is_valid_session_file_path, parse_jsonl_line,
     query_sqlite_json_pub, read_bounded_jsonl_line, sqlite_table_columns_pub, t3_keep_message_turn,
     CodexTurnEvent, CodexTurnReducer, SessionRecord, SessionTokens, T3_TOOL_ITEM_TYPES_SQL,
 };
@@ -52,17 +53,73 @@ pub struct SessionToolCall {
     pub is_error: bool,
 }
 
+fn default_untrusted_session_trust() -> String {
+    "untrusted_session".to_owned()
+}
+
+fn default_author_kind_human() -> String {
+    "human".to_owned()
+}
+
+/// Accept either a single string (`"human"`) or an array (`["human", "assistant"]`) for `author_kind`.
+pub fn deserialize_opt_string_or_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        OneOrMany::One(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| x.to_ascii_lowercase())
+            .collect(),
+        OneOrMany::Many(list) => list
+            .into_iter()
+            .flat_map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionTurn {
     /// 1-based monotonic turn index within the full session.
     pub turn_index: usize,
+    /// Native message identifier from the underlying runtime (e.g. Claude `uuid`, T3 `message_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_message_id: Option<String>,
+    /// Native parent message identifier when recorded (e.g. Claude `parentUuid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_message_id: Option<String>,
     /// Normalized role: `"user"`, `"assistant"`, `"system"`, or `"tool"`.
     pub role: String,
+    /// Factual authorship kind: `"human"`, `"assistant"`, `"tool"`, `"system"`, or `"synthetic"`.
+    #[serde(default = "default_author_kind_human")]
+    pub author_kind: String,
+    /// Provenance trust boundary for downstream models (`"untrusted_session"`).
+    #[serde(default = "default_untrusted_session_trust")]
+    pub trust_level: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_preclipped: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<SessionToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,10 +147,16 @@ pub struct SessionShowRequest {
     /// Return only turns with `turn_index > after_turn` (for live tailing without re-reading).
     #[serde(default)]
     pub after_turn: Option<usize>,
+    /// Return the last `N` matching turns in chronological order without a second roundtrip.
+    #[serde(default, alias = "last")]
+    pub tail: Option<usize>,
+    /// Optional server-side filter by `author_kind` (`"human"`, `"assistant"`, `"tool"`, `"system"`, `"synthetic"`).
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
+    pub author_kind: Option<Vec<String>>,
     /// Maximum turns to return in this page (default 20, clamped 1..=100).
     #[serde(default = "default_show_limit")]
     pub limit: usize,
-    /// Optional character budget ceiling for the returned turns (default 32,000).
+    /// Optional character budget ceiling for the returned turns (default 32,000, floor 2,000).
     #[serde(default)]
     pub max_chars: Option<usize>,
 }
@@ -103,6 +166,8 @@ impl Default for SessionShowRequest {
         Self {
             id: String::new(),
             after_turn: None,
+            tail: None,
+            author_kind: None,
             limit: DEFAULT_SHOW_LIMIT,
             max_chars: None,
         }
@@ -114,18 +179,29 @@ pub struct SessionShowResponse {
     pub session: SessionHit,
     pub turns: Vec<SessionTurn>,
     pub total_turns: usize,
+    /// Number of turns matching the active `author_kind` filter (equals `total_turns` when unfiltered).
+    pub matched_turns: usize,
     pub returned_turns: usize,
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_after_turn: Option<usize>,
     #[serde(default)]
     pub truncated: bool,
+    /// Actual character budget applied after clamping `max_chars` into `[2_000, 128_000]`.
+    pub effective_max_chars: usize,
+    /// Why pagination stopped: `"eof"`, `"limit"`, or `"max_chars"`.
+    pub stop_reason: String,
+    #[serde(default = "default_untrusted_session_trust")]
+    pub trust_level: String,
     pub took_ms: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RawTurn {
     role: String,
+    native_message_id: Option<String>,
+    parent_message_id: Option<String>,
+    author_kind: Option<String>,
     text: String,
     tool_calls: Vec<SessionToolCall>,
     files_touched: BTreeSet<String>,
@@ -135,7 +211,10 @@ struct RawTurn {
 
 #[derive(Clone)]
 struct T3MsgStub {
+    message_id: Option<String>,
+    parent_message_id: Option<String>,
     role: String,
+    author_kind: &'static str,
     run_id: String,
     clean: String,
     ts: Option<i64>,
@@ -396,24 +475,54 @@ fn extract_paths_from_tool_input_raw(v: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
-    let (text, orig_text_chars, text_was_truncated) =
-        redact_collapse_and_clip_tracked(&raw.text, MAX_TURN_TEXT_CHARS);
-    let mut files = BTreeSet::new();
-    collect_path_mentions_pub(&text, &mut files);
-    for raw_file in raw.files_touched {
-        let (masked, _) = redact_secrets(&raw_file);
-        if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
-            files.insert(masked);
+/// Clear the in-memory session turn LRU cache (used by `POST /v1/runtime/unload-models`
+/// and OS memory-pressure listeners). Returns the number of cached sessions evicted.
+pub fn clear_show_turn_cache() -> usize {
+    if let Some(cache) = SHOW_TURN_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            let count = guard.entries.len();
+            guard.entries.clear();
+            guard.order.clear();
+            return count;
         }
     }
+    0
+}
+
+fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
+    let (clean_raw, preclipped_orig) = extract_preclip_marker(&raw.text);
+    let clean_raw = sanitize_untrusted_text(&clean_raw);
+    let (text, orig_text_chars_raw, text_was_truncated_raw) =
+        redact_collapse_and_clip_tracked(&clean_raw, MAX_TURN_TEXT_CHARS);
+    let text_preclipped = preclipped_orig.is_some();
+    let orig_text_chars =
+        preclipped_orig.map_or(orig_text_chars_raw, |orig| orig.max(orig_text_chars_raw));
+    let text_was_truncated = text_was_truncated_raw || text_preclipped;
+    let author_kind = raw
+        .author_kind
+        .unwrap_or_else(|| classify_author_kind(&raw.role, &text).to_owned());
+
+    let mut files = BTreeSet::new();
+    for raw_file in raw.files_touched {
+        if is_valid_session_file_path(&raw_file, true) {
+            let (masked, _) = redact_secrets(&sanitize_untrusted_text(&raw_file));
+            if is_valid_session_file_path(&masked, true) {
+                files.insert(masked);
+            }
+        }
+    }
+    collect_path_mentions_pub(&text, &mut files);
     let tool_calls: Vec<SessionToolCall> = raw
         .tool_calls
         .into_iter()
         .map(|tc| {
             let (input_summary, input_truncated) = match tc.input_summary {
                 Some(s) => {
-                    let (clipped, _, trunc) = redact_and_clip_tracked(&s, MAX_TOOL_SUMMARY_CHARS);
+                    let (stripped, _) = extract_preclip_marker(&s);
+                    let (clipped, _, trunc) = redact_and_clip_tracked(
+                        &sanitize_untrusted_text(&stripped),
+                        MAX_TOOL_SUMMARY_CHARS,
+                    );
                     if clipped.is_empty() {
                         (None, None)
                     } else {
@@ -427,7 +536,11 @@ fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
             }
             let (output_summary, output_truncated) = match tc.output_summary {
                 Some(s) => {
-                    let (clipped, _, trunc) = redact_and_clip_tracked(&s, MAX_TOOL_SUMMARY_CHARS);
+                    let (stripped, _) = extract_preclip_marker(&s);
+                    let (clipped, _, trunc) = redact_and_clip_tracked(
+                        &sanitize_untrusted_text(&stripped),
+                        MAX_TOOL_SUMMARY_CHARS,
+                    );
                     if clipped.is_empty() {
                         (None, None)
                     } else {
@@ -437,7 +550,7 @@ fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
                 None => (None, None),
             };
             SessionToolCall {
-                name: redact_and_clip(&tc.name, 120),
+                name: redact_and_clip(&sanitize_untrusted_text(&tc.name), 120),
                 input_summary,
                 output_summary,
                 input_truncated,
@@ -448,7 +561,7 @@ fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
         .collect();
     let files_touched: Vec<String> = files
         .into_iter()
-        .filter(|p| !p.contains("://") && !p.contains('@'))
+        .filter(|p| is_valid_session_file_path(p, true))
         .map(|p| redact_secrets(&p).0)
         .filter(|p| !p.is_empty())
         .take(30)
@@ -456,10 +569,15 @@ fn sanitize_turn(raw: RawTurn, turn_index: usize) -> SessionTurn {
     let tokens = raw.tokens.filter(|t| !t.is_empty());
     SessionTurn {
         turn_index,
+        native_message_id: raw.native_message_id,
+        parent_message_id: raw.parent_message_id,
         role: raw.role,
+        author_kind,
+        trust_level: default_untrusted_session_trust(),
         text,
         text_chars: text_was_truncated.then_some(orig_text_chars),
         text_truncated: text_was_truncated.then_some(true),
+        text_preclipped: text_preclipped.then_some(true),
         tool_calls,
         tool_calls_total: None,
         tool_calls_truncated: None,
@@ -484,86 +602,170 @@ fn estimate_turn_chars(turn: &SessionTurn) -> usize {
     n
 }
 
-/// Read, sanitize, paginate, and size-cap turns for an indexed session record.
-///
-/// Performance (Item 8): parsed unredacted turns are cached in a bounded LRU cache keyed by
-/// `(source_path, file/wal mtime+size)` so paginating across large 2,400+ turn sessions never
-/// re-reads or re-parses the full backing file/DB, while any append invalidates immediately.
-/// Sanitization (secret redaction) runs lazily ONLY for the `<= limit` turns on the returned page.
+pub struct LoadedTurnsPage {
+    pub turns: Vec<SessionTurn>,
+    pub total_turns: usize,
+    pub matched_turns: usize,
+    pub has_more: bool,
+    pub next_after_turn: Option<usize>,
+    pub truncated: bool,
+    pub effective_max_chars: usize,
+    pub stop_reason: String,
+}
+
+fn author_kind_matches_filter(kind: &str, filter: Option<&[String]>) -> bool {
+    match filter {
+        None | Some([]) => true,
+        Some(allowed) => allowed.iter().any(|a| a.eq_ignore_ascii_case(kind)),
+    }
+}
+
+fn raw_turn_author_kind(rt: &RawTurn) -> &str {
+    rt.author_kind
+        .as_deref()
+        .unwrap_or_else(|| classify_author_kind(&rt.role, &rt.text))
+}
+
+fn clip_single_turn_to_budget(turn: &mut SessionTurn, eff_max_chars: usize) {
+    let cap = eff_max_chars.saturating_sub(256).max(256);
+    let orig_chars = turn.text_chars.unwrap_or_else(|| turn.text.chars().count());
+    let (clipped, _, did_clip) = clip_chars_tracked(&turn.text, cap);
+    turn.text = clipped;
+    if did_clip {
+        turn.text_chars = Some(orig_chars);
+        turn.text_truncated = Some(true);
+    }
+    if estimate_turn_chars(turn) > eff_max_chars && turn.tool_calls.len() > 1 {
+        let orig_total = turn.tool_calls_total.unwrap_or(turn.tool_calls.len());
+        while turn.tool_calls.len() > 1 && estimate_turn_chars(turn) > eff_max_chars {
+            turn.tool_calls.pop();
+        }
+        turn.tool_calls_total = Some(orig_total);
+        turn.tool_calls_truncated = Some(true);
+    }
+}
+
+/// Read, sanitize, filter, paginate (forward or `--tail`), and size-cap turns for an indexed session.
 pub fn load_session_turns(
     rec: &SessionRecord,
     after_turn: Option<usize>,
+    tail: Option<usize>,
+    author_kind_filter: Option<&[String]>,
     limit: usize,
     max_chars: Option<usize>,
-) -> (Vec<SessionTurn>, usize, bool, Option<usize>, bool) {
-    let eff_limit = limit.clamp(1, MAX_SHOW_LIMIT);
+) -> LoadedTurnsPage {
+    let eff_limit = tail.unwrap_or(limit).clamp(1, MAX_SHOW_LIMIT);
     let eff_max_chars = max_chars
         .unwrap_or(DEFAULT_SHOW_MAX_CHARS)
         .clamp(MIN_SHOW_MAX_CHARS, MAX_SHOW_MAX_CHARS);
     let cursor = after_turn.unwrap_or(0);
+    let is_tail = tail.is_some() && after_turn.is_none();
 
     let cached_entry = load_or_cache_entry(rec);
     if let Some(CachedTurnsEntry::T3(t3)) = cached_entry {
-        return materialize_t3_page_sanitized(&t3, cursor, eff_limit, eff_max_chars);
+        return materialize_t3_page_sanitized(
+            &t3,
+            cursor,
+            is_tail,
+            author_kind_filter,
+            eff_limit,
+            eff_max_chars,
+        );
     }
 
-    let (total_turns, page_raw): (usize, Vec<(usize, RawTurn)>) = match cached_entry {
-        Some(CachedTurnsEntry::Flat(all)) => {
-            let total = all.len();
-            let slice = all
-                .iter()
-                .enumerate()
-                .skip(cursor)
-                .take(eff_limit)
-                .map(|(i, rt)| (i + 1, rt.clone()))
-                .collect();
-            (total, slice)
-        }
+    let all_turns: Vec<RawTurn> = match cached_entry {
+        Some(CachedTurnsEntry::Flat(all)) => (*all).clone(),
         Some(CachedTurnsEntry::T3(_)) => unreachable!(),
-        None => {
-            let fallback = fallback_turns_from_transcript(rec);
-            let total = fallback.len();
-            let slice = fallback
-                .into_iter()
-                .enumerate()
-                .skip(cursor)
-                .take(eff_limit)
-                .map(|(i, rt)| (i + 1, rt))
-                .collect();
-            (total, slice)
-        }
+        None => fallback_turns_from_transcript(rec),
     };
+    let total_turns = all_turns.len();
+    let matching: Vec<(usize, &RawTurn)> = all_turns
+        .iter()
+        .enumerate()
+        .filter(|(_, rt)| author_kind_matches_filter(raw_turn_author_kind(rt), author_kind_filter))
+        .map(|(idx, rt)| (idx + 1, rt))
+        .collect();
+    let matched_turns = matching.len();
 
-    let mut selected: Vec<SessionTurn> = Vec::with_capacity(page_raw.len());
+    let mut selected: Vec<SessionTurn> = Vec::new();
     let mut used_chars = 0usize;
     let mut truncated = false;
+    let mut hit_max_chars = false;
+    let mut has_more_after_page = false;
 
-    for (turn_index, rt) in page_raw {
-        let mut turn = sanitize_turn(rt, turn_index);
-        let cost = estimate_turn_chars(&turn);
-        if !selected.is_empty() && used_chars + cost > eff_max_chars {
-            truncated = true;
-            break;
-        }
-        if selected.is_empty() && cost > eff_max_chars {
-            let cap = eff_max_chars.saturating_sub(256).max(256);
-            let orig_chars = turn.text_chars.unwrap_or_else(|| turn.text.chars().count());
-            let (clipped, _, did_clip) = clip_chars_tracked(&turn.text, cap);
-            turn.text = clipped;
-            if did_clip {
-                turn.text_chars = Some(orig_chars);
-                turn.text_truncated = Some(true);
+    if is_tail {
+        let start = matching.len().saturating_sub(eff_limit);
+        let tail_slice = &matching[start..];
+        for &(turn_index, rt) in tail_slice.iter().rev() {
+            let mut turn = sanitize_turn(rt.clone(), turn_index);
+            let cost = estimate_turn_chars(&turn);
+            if !selected.is_empty() && used_chars + cost > eff_max_chars {
+                truncated = true;
+                hit_max_chars = true;
+                break;
             }
-            truncated = true;
+            if selected.is_empty() && cost > eff_max_chars {
+                clip_single_turn_to_budget(&mut turn, eff_max_chars);
+                truncated = true;
+                hit_max_chars = true;
+            }
+            used_chars += estimate_turn_chars(&turn);
+            selected.push(turn);
         }
-        used_chars += estimate_turn_chars(&turn);
-        selected.push(turn);
+        selected.reverse();
+    } else {
+        let after_slice: Vec<(usize, &RawTurn)> = matching
+            .into_iter()
+            .filter(|&(turn_index, _)| turn_index > cursor)
+            .collect();
+        let last_matching_turn = after_slice.last().map(|&(ti, _)| ti);
+        for &(turn_index, rt) in after_slice.iter().take(eff_limit) {
+            let mut turn = sanitize_turn(rt.clone(), turn_index);
+            let cost = estimate_turn_chars(&turn);
+            if !selected.is_empty() && used_chars + cost > eff_max_chars {
+                truncated = true;
+                hit_max_chars = true;
+                break;
+            }
+            if selected.is_empty() && cost > eff_max_chars {
+                clip_single_turn_to_budget(&mut turn, eff_max_chars);
+                truncated = true;
+                hit_max_chars = true;
+            }
+            used_chars += estimate_turn_chars(&turn);
+            selected.push(turn);
+        }
+        let last_returned = selected.last().map(|t| t.turn_index);
+        has_more_after_page = match (last_returned, last_matching_turn) {
+            (Some(lr), Some(lm)) => lr < lm,
+            _ => false,
+        };
     }
 
-    let last_returned = selected.last().map(|t| t.turn_index);
-    let has_more = last_returned.is_some_and(|last| last < total_turns);
-    let next_after_turn = if has_more { last_returned } else { None };
-    (selected, total_turns, has_more, next_after_turn, truncated)
+    let next_after_turn = if has_more_after_page {
+        selected.last().map(|t| t.turn_index)
+    } else {
+        None
+    };
+    let stop_reason = if hit_max_chars {
+        "max_chars"
+    } else if has_more_after_page {
+        "limit"
+    } else {
+        "eof"
+    }
+    .to_owned();
+
+    LoadedTurnsPage {
+        turns: selected,
+        total_turns,
+        matched_turns,
+        has_more: has_more_after_page,
+        next_after_turn,
+        truncated,
+        effective_max_chars: eff_max_chars,
+        stop_reason,
+    }
 }
 
 fn load_or_cache_entry(rec: &SessionRecord) -> Option<CachedTurnsEntry> {
@@ -815,17 +1017,37 @@ fn read_claude_or_droid_turns(path: &Path, is_droid: bool) -> Vec<RawTurn> {
             _ => {}
         }
 
+        let native_message_id = val
+            .get("uuid")
+            .or_else(|| val.get("id"))
+            .or_else(|| msg.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let parent_message_id = val
+            .get("parentUuid")
+            .or_else(|| val.get("parentId"))
+            .or_else(|| val.get("parent_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let tokens = msg.get("usage").and_then(extract_usage_tokens);
         let text = text_parts.join("\n");
         if text.is_empty() && tool_calls.is_empty() {
             continue;
         }
+        let author_kind = Some(classify_author_kind(role, &text).to_owned());
         let turn_idx = turns.len();
         for (tid, ci) in pending_ids {
             tool_index.insert(tid, (turn_idx, ci));
         }
         turns.push(RawTurn {
             role: role.to_owned(),
+            native_message_id,
+            parent_message_id,
+            author_kind,
             text,
             tool_calls,
             files_touched: files,
@@ -972,11 +1194,9 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
                 if starts_new_assistant_turn || turns.is_empty() {
                     turns.push(RawTurn {
                         role: "assistant".to_owned(),
-                        text: String::new(),
-                        tool_calls: Vec::new(),
-                        files_touched: BTreeSet::new(),
+                        author_kind: Some("assistant".to_owned()),
                         timestamp: ts,
-                        tokens: None,
+                        ..Default::default()
                     });
                 }
                 let ti = turns.len() - 1;
@@ -1015,13 +1235,21 @@ fn read_codex_turns(path: &Path) -> Vec<RawTurn> {
                 role,
                 clean_multiline,
             } => {
+                let native_message_id = target
+                    .get("id")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let author_kind = Some(classify_author_kind(role, &clean_multiline).to_owned());
                 turns.push(RawTurn {
                     role: role.to_owned(),
+                    native_message_id,
+                    author_kind,
                     text: clean_multiline,
-                    tool_calls: Vec::new(),
-                    files_touched: BTreeSet::new(),
                     timestamp: ts,
-                    tokens: None,
+                    ..Default::default()
                 });
             }
             CodexTurnEvent::Ignore => {}
@@ -1250,8 +1478,13 @@ fn load_t3_stubs(db_path: &Path, thread_id: &str) -> Option<T3CachedSession> {
                     .or_insert(stub_idx);
             }
         }
+        let author_kind = classify_author_kind(role, &clean);
+        let parent_message_id = stubs.last().and_then(|prev| prev.message_id.clone());
         stubs.push(T3MsgStub {
+            message_id: (!msg_id.is_empty()).then(|| msg_id.to_owned()),
+            parent_message_id,
             role: role.to_owned(),
+            author_kind,
             run_id: run_id.to_owned(),
             clean,
             ts,
@@ -1565,24 +1798,48 @@ fn fetch_t3_run_tokens(t3: &T3CachedSession, run_id: &str) -> Option<SessionToke
 fn materialize_t3_page_sanitized(
     t3: &T3CachedSession,
     cursor: usize,
+    is_tail: bool,
+    author_kind_filter: Option<&[String]>,
     eff_limit: usize,
     eff_max_chars: usize,
-) -> (Vec<SessionTurn>, usize, bool, Option<usize>, bool) {
+) -> LoadedTurnsPage {
     let total_turns = t3.stubs.len();
-    let page_end = (cursor + eff_limit).min(total_turns);
-    let mut selected: Vec<SessionTurn> = Vec::with_capacity(eff_limit.min(32));
+    let matching_indices: Vec<usize> = t3
+        .stubs
+        .iter()
+        .enumerate()
+        .filter(|(_, stub)| author_kind_matches_filter(stub.author_kind, author_kind_filter))
+        .map(|(idx, _)| idx)
+        .collect();
+    let matched_turns = matching_indices.len();
+
+    let (page_indices, last_matching_turn): (Vec<usize>, Option<usize>) = if is_tail {
+        let start = matching_indices.len().saturating_sub(eff_limit);
+        let mut idxs: Vec<usize> = matching_indices[start..].to_vec();
+        idxs.reverse();
+        (idxs, matching_indices.last().map(|&i| i + 1))
+    } else {
+        let after_idxs: Vec<usize> = matching_indices
+            .into_iter()
+            .filter(|&idx| idx + 1 > cursor)
+            .collect();
+        let last_m = after_idxs.last().map(|&i| i + 1);
+        (after_idxs.into_iter().take(eff_limit).collect(), last_m)
+    };
+
+    let mut selected: Vec<SessionTurn> = Vec::with_capacity(page_indices.len().min(32));
     let mut used_chars = 0usize;
     let mut truncated = false;
+    let mut hit_max_chars = false;
 
-    // Fetch uncached tool payloads in small turn windows (<= 20 turns per SQL batch) so pages
-    // that fill `eff_max_chars` early never waste SQLite I/O on turns beyond the budget.
-    let mut win_start = cursor;
-    while win_start < page_end {
-        let win_end = (win_start + 20).min(page_end);
+    let mut win_start = 0usize;
+    while win_start < page_indices.len() {
+        let win_end = (win_start + 20).min(page_indices.len());
         let mut needed_ids: Vec<String> = Vec::new();
         {
             let cache_guard = t3.turn_cache.lock().ok();
-            for (idx, stub) in t3.stubs.iter().enumerate().take(win_end).skip(win_start) {
+            for &idx in &page_indices[win_start..win_end] {
+                let stub = &t3.stubs[idx];
                 let turn_index = idx + 1;
                 if cache_guard
                     .as_ref()
@@ -1598,7 +1855,7 @@ fn materialize_t3_page_sanitized(
         let fetched_items = fetch_t3_items_batch(t3, &needed_ids);
 
         let mut budget_hit = false;
-        for idx in win_start..win_end {
+        for &idx in &page_indices[win_start..win_end] {
             let stub = &t3.stubs[idx];
             let turn_index = idx + 1;
             let cached_turn = t3
@@ -1609,8 +1866,14 @@ fn materialize_t3_page_sanitized(
             let mut turn = if let Some(hit) = cached_turn {
                 hit
             } else {
-                let (text, orig_text_chars, text_was_truncated) =
-                    redact_collapse_and_clip_tracked(&stub.clean, MAX_TURN_TEXT_CHARS);
+                let (clean_raw, preclipped_orig) = extract_preclip_marker(&stub.clean);
+                let clean_raw = sanitize_untrusted_text(&clean_raw);
+                let (text, orig_text_chars_raw, text_was_truncated_raw) =
+                    redact_collapse_and_clip_tracked(&clean_raw, MAX_TURN_TEXT_CHARS);
+                let text_preclipped = preclipped_orig.is_some();
+                let orig_text_chars =
+                    preclipped_orig.map_or(orig_text_chars_raw, |o| o.max(orig_text_chars_raw));
+                let text_was_truncated = text_was_truncated_raw || text_preclipped;
                 let mut files = BTreeSet::new();
                 collect_path_mentions_pub(&text, &mut files);
 
@@ -1624,8 +1887,10 @@ fn materialize_t3_page_sanitized(
                         if let Some(tc) = parse_raw_t3_item(item_row, &mut raw_files) {
                             let (input_summary, input_truncated) = match tc.input_summary {
                                 Some(s) => {
-                                    let (clipped, _, trunc) =
-                                        redact_and_clip_tracked(&s, MAX_TOOL_SUMMARY_CHARS);
+                                    let (clipped, _, trunc) = redact_and_clip_tracked(
+                                        &sanitize_untrusted_text(&s),
+                                        MAX_TOOL_SUMMARY_CHARS,
+                                    );
                                     if clipped.is_empty() {
                                         (None, None)
                                     } else {
@@ -1639,8 +1904,10 @@ fn materialize_t3_page_sanitized(
                             }
                             let (output_summary, output_truncated) = match tc.output_summary {
                                 Some(s) => {
-                                    let (clipped, _, trunc) =
-                                        redact_and_clip_tracked(&s, MAX_TOOL_SUMMARY_CHARS);
+                                    let (clipped, _, trunc) = redact_and_clip_tracked(
+                                        &sanitize_untrusted_text(&s),
+                                        MAX_TOOL_SUMMARY_CHARS,
+                                    );
                                     if clipped.is_empty() {
                                         (None, None)
                                     } else {
@@ -1650,7 +1917,7 @@ fn materialize_t3_page_sanitized(
                                 None => (None, None),
                             };
                             tool_calls.push(SessionToolCall {
-                                name: redact_and_clip(&tc.name, 120),
+                                name: redact_and_clip(&sanitize_untrusted_text(&tc.name), 120),
                                 input_summary,
                                 output_summary,
                                 input_truncated,
@@ -1661,9 +1928,11 @@ fn materialize_t3_page_sanitized(
                     }
                 }
                 for rf in raw_files {
-                    let (masked, _) = redact_secrets(&rf);
-                    if !masked.contains("://") && !masked.contains('@') && !masked.is_empty() {
-                        files.insert(masked);
+                    if is_valid_session_file_path(&rf, true) {
+                        let (masked, _) = redact_secrets(&sanitize_untrusted_text(&rf));
+                        if is_valid_session_file_path(&masked, true) {
+                            files.insert(masked);
+                        }
                     }
                 }
                 let tokens = if stub.owns_run_tokens && !stub.run_id.is_empty() {
@@ -1673,16 +1942,21 @@ fn materialize_t3_page_sanitized(
                 };
                 let built_turn = SessionTurn {
                     turn_index,
+                    native_message_id: stub.message_id.clone(),
+                    parent_message_id: stub.parent_message_id.clone(),
                     role: stub.role.clone(),
+                    author_kind: stub.author_kind.to_owned(),
+                    trust_level: default_untrusted_session_trust(),
                     text,
                     text_chars: text_was_truncated.then_some(orig_text_chars),
                     text_truncated: text_was_truncated.then_some(true),
+                    text_preclipped: text_preclipped.then_some(true),
                     tool_calls,
                     tool_calls_total: cap_truncated.then_some(total_turn_tools),
                     tool_calls_truncated: cap_truncated.then_some(true),
                     files_touched: files
                         .into_iter()
-                        .filter(|p| !p.contains("://") && !p.contains('@'))
+                        .filter(|p| is_valid_session_file_path(p, true))
                         .map(|p| redact_secrets(&p).0)
                         .filter(|p| !p.is_empty())
                         .take(30)
@@ -1703,27 +1977,14 @@ fn materialize_t3_page_sanitized(
             let cost = estimate_turn_chars(&turn);
             if !selected.is_empty() && used_chars + cost > eff_max_chars {
                 truncated = true;
+                hit_max_chars = true;
                 budget_hit = true;
                 break;
             }
             if selected.is_empty() && cost > eff_max_chars {
-                let cap = eff_max_chars.saturating_sub(256).max(256);
-                let orig_chars = turn.text_chars.unwrap_or_else(|| turn.text.chars().count());
-                let (clipped, _, did_clip) = clip_chars_tracked(&turn.text, cap);
-                turn.text = clipped;
-                if did_clip {
-                    turn.text_chars = Some(orig_chars);
-                    turn.text_truncated = Some(true);
-                }
-                if estimate_turn_chars(&turn) > eff_max_chars && turn.tool_calls.len() > 1 {
-                    let orig_total = turn.tool_calls_total.unwrap_or(turn.tool_calls.len());
-                    while turn.tool_calls.len() > 1 && estimate_turn_chars(&turn) > eff_max_chars {
-                        turn.tool_calls.pop();
-                    }
-                    turn.tool_calls_total = Some(orig_total);
-                    turn.tool_calls_truncated = Some(true);
-                }
+                clip_single_turn_to_budget(&mut turn, eff_max_chars);
                 truncated = true;
+                hit_max_chars = true;
             }
             used_chars += estimate_turn_chars(&turn);
             selected.push(turn);
@@ -1734,10 +1995,42 @@ fn materialize_t3_page_sanitized(
         win_start = win_end;
     }
 
-    let last_returned = selected.last().map(|t| t.turn_index);
-    let has_more = last_returned.is_some_and(|last| last < total_turns);
-    let next_after_turn = if has_more { last_returned } else { None };
-    (selected, total_turns, has_more, next_after_turn, truncated)
+    if is_tail {
+        selected.reverse();
+    }
+
+    let has_more = if is_tail {
+        false
+    } else {
+        match (selected.last().map(|t| t.turn_index), last_matching_turn) {
+            (Some(lr), Some(lm)) => lr < lm,
+            _ => false,
+        }
+    };
+    let next_after_turn = if has_more {
+        selected.last().map(|t| t.turn_index)
+    } else {
+        None
+    };
+    let stop_reason = if hit_max_chars {
+        "max_chars"
+    } else if has_more {
+        "limit"
+    } else {
+        "eof"
+    }
+    .to_owned();
+
+    LoadedTurnsPage {
+        turns: selected,
+        total_turns,
+        matched_turns,
+        has_more,
+        next_after_turn,
+        truncated,
+        effective_max_chars: eff_max_chars,
+        stop_reason,
+    }
 }
 
 fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
@@ -1859,6 +2152,7 @@ fn read_hermes_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
             files_touched: files,
             timestamp: ts,
             tokens: None,
+            ..Default::default()
         });
     }
     turns
@@ -1905,10 +2199,8 @@ fn read_aginus_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> {
         turns.push(RawTurn {
             role,
             text: clean,
-            tool_calls: Vec::new(),
-            files_touched: BTreeSet::new(),
             timestamp: ts,
-            tokens: None,
+            ..Default::default()
         });
     }
     turns
@@ -1953,10 +2245,8 @@ fn read_openclaw_sqlite_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> 
                 turns.push(RawTurn {
                     role,
                     text: clean,
-                    tool_calls: Vec::new(),
-                    files_touched: BTreeSet::new(),
                     timestamp: ts,
-                    tokens: None,
+                    ..Default::default()
                 });
             }
             if !turns.is_empty() {
@@ -1997,10 +2287,8 @@ fn read_openclaw_sqlite_turns(db_path: &Path, session_id: &str) -> Vec<RawTurn> 
                 turns.push(RawTurn {
                     role,
                     text: clean,
-                    tool_calls: Vec::new(),
-                    files_touched: BTreeSet::new(),
                     timestamp: ts,
-                    tokens: None,
+                    ..Default::default()
                 });
             }
             return turns;
@@ -2041,10 +2329,8 @@ fn read_openclaw_legacy_turns(path: &Path) -> Vec<RawTurn> {
         turns.push(RawTurn {
             role,
             text: clean,
-            tool_calls: Vec::new(),
-            files_touched: BTreeSet::new(),
             timestamp: ts,
-            tokens: None,
+            ..Default::default()
         });
     }
     turns
@@ -2061,10 +2347,7 @@ fn read_markdown_turns(path: &Path) -> Vec<RawTurn> {
     vec![RawTurn {
         role: "assistant".to_owned(),
         text: trimmed.to_owned(),
-        tool_calls: Vec::new(),
-        files_touched: BTreeSet::new(),
-        timestamp: None,
-        tokens: None,
+        ..Default::default()
     }]
 }
 
@@ -2108,10 +2391,7 @@ fn read_antigravity_turns(db_path: &Path, conv_id: &str) -> Vec<RawTurn> {
                     turns.push(RawTurn {
                         role: "user".to_owned(),
                         text: u,
-                        tool_calls: Vec::new(),
-                        files_touched: BTreeSet::new(),
-                        timestamp: None,
-                        tokens: None,
+                        ..Default::default()
                     });
                 }
                 let a = clean_turn_text_unredacted_pub(
@@ -2121,10 +2401,7 @@ fn read_antigravity_turns(db_path: &Path, conv_id: &str) -> Vec<RawTurn> {
                     turns.push(RawTurn {
                         role: "assistant".to_owned(),
                         text: a,
-                        tool_calls: Vec::new(),
-                        files_touched: BTreeSet::new(),
-                        timestamp: None,
-                        tokens: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -2168,10 +2445,8 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
                     turns.push(RawTurn {
                         role: "user".to_owned(),
                         text: clean,
-                        tool_calls: Vec::new(),
-                        files_touched: BTreeSet::new(),
                         timestamp: ts,
-                        tokens: None,
+                        ..Default::default()
                     });
                 }
             }
@@ -2239,6 +2514,7 @@ fn read_antigravity_transcript_jsonl(tr_path: &Path) -> Vec<RawTurn> {
                     files_touched: files,
                     timestamp: ts,
                     tokens: (!tok.is_empty()).then_some(tok),
+                    ..Default::default()
                 });
             }
             _ => {}
@@ -2286,10 +2562,8 @@ fn fallback_turns_from_transcript(rec: &SessionRecord) -> Vec<RawTurn> {
         turns.push(RawTurn {
             role: role.to_owned(),
             text: text.to_owned(),
-            tool_calls: Vec::new(),
-            files_touched: BTreeSet::new(),
             timestamp: Some(rec.timestamp),
-            tokens: None,
+            ..Default::default()
         });
     }
     turns

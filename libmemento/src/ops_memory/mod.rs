@@ -33,7 +33,8 @@ use uuid::Uuid;
 
 pub use cache::{ToolCache, ToolCacheEntry, ToolCacheStats};
 pub use redact::{
-    needs_redaction, redact_secrets, redact_secrets_preserving_lines, REDACTION_RULE_VERSION,
+    needs_redaction, redact_secrets, redact_secrets_preserving_lines, sanitize_untrusted_text,
+    REDACTION_RULE_VERSION,
 };
 
 /// Returns a Tantivy `LogMergePolicy` tuned for long-lived local-first indexes:

@@ -469,9 +469,17 @@ fn tdd_047_item10_cli_code_search_warns_bm25_only_in_all_three_modes() {
     let data_dir = tmp.path().join("data");
     let empty_models = tmp.path().join("empty_models");
     let repo_dir = tmp.path().join("sample_repo");
-    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(data_dir.join("config")).unwrap();
     fs::create_dir_all(&empty_models).unwrap();
     fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(
+        data_dir.join("config").join("daemon.toml"),
+        format!(
+            "[code]\nworkspace_root = \"{}\"\n",
+            tmp.path().display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
     fs::write(
         repo_dir.join("src/cache.rs"),
         "pub fn compute_ttl_seconds(base: u64) -> u64 { base.clamp(60, 3600) }\n",
@@ -569,11 +577,25 @@ fn tdd_047_item10_cli_code_search_warns_bm25_only_in_all_three_modes() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         let warnings: Vec<&str> = v["warnings"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| {
+                        x.as_str()
+                            .or_else(|| x.get("message").and_then(Value::as_str))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         assert!(
             warnings.iter().any(|w| w.contains("BM25")),
             "Item 10 ({label}): expected BM25-only warning in response JSON, got warnings={warnings:?}"
+        );
+        assert!(
+            v["warnings"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|x| x.get("code").and_then(Value::as_str) == Some("bm25_only"))),
+            "v0.5.0 P0 ({label}): expected structured warning with code=bm25_only, got {:?}",
+            v["warnings"]
         );
     };
 
@@ -603,4 +625,120 @@ fn tdd_047_item10_cli_code_search_warns_bm25_only_in_all_three_modes() {
     run_check("MEMENTO_NO_DOWNLOAD", Some(("MEMENTO_NO_DOWNLOAD", "1")));
     // Case 3: MEMENTO_BM25_ONLY=1 (even with cached models)
     run_check("MEMENTO_BM25_ONLY", Some(("MEMENTO_BM25_ONLY", "1")));
+}
+
+#[test]
+fn tdd_0500_cli_capabilities_v1_orphans_hygiene_daemon_toml_and_models_prune() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let vault_dir = tmp.path().join("vault");
+    let models_dir = tmp.path().join("models");
+    fs::create_dir_all(data_dir.join("config")).unwrap();
+    fs::create_dir_all(&vault_dir).unwrap();
+    fs::create_dir_all(&models_dir).unwrap();
+
+    fs::write(
+        vault_dir.join("orphan-note.md"),
+        "# Orphan Note\n\nNo links.\n",
+    )
+    .unwrap();
+    fs::write(vault_dir.join("SOUL.md"), "# Soul\n\nSystem file.\n").unwrap();
+    fs::write(
+        data_dir.join("config").join("daemon.toml"),
+        format!(
+            "[vault]\nroot = \"{}\"\n",
+            vault_dir.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    // 1) capabilities --json advertises apiVersion=1, query, models.prune, and v0.5.0 features
+    let cap_out = memento_bin()
+        .args(["capabilities", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let caps: Value = serde_json::from_slice(&cap_out).unwrap();
+    assert_eq!(caps["apiVersion"], 1);
+    assert_eq!(caps["minClientCompat"], "0.5.0");
+    assert_eq!(
+        caps["schemaId"],
+        "https://memento.arvor.co/schemas/v2/vault-graph.schema.json"
+    );
+    assert!(caps["commands"].get("query").is_some());
+    assert!(caps["commands"]["models"]["subcommands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s.as_str() == Some("prune")));
+
+    // 2) `memento orphans --json` and `memento hygiene --json` work WITHOUT `--vault` using daemon.toml
+    let orphans_out = memento_bin()
+        .args(["orphans", "--json"])
+        .env("MEMENTO_DATA_DIR", &data_dir)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let orphans: Value = serde_json::from_slice(&orphans_out).unwrap();
+    assert!(orphans
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|id| id.as_str() == Some("orphan-note")));
+
+    let hyg_out = memento_bin()
+        .args(["hygiene", "--json"])
+        .env("MEMENTO_DATA_DIR", &data_dir)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let hyg: Value = serde_json::from_slice(&hyg_out).unwrap();
+    let hyg_arr = hyg.as_array().unwrap();
+    assert!(
+        !hyg_arr.iter().any(|s| s["nodeId"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("soul")),
+        "SOUL.md must be excluded from orphan hygiene suggestions: {hyg}"
+    );
+
+    // 3) `memento models prune --dry-run --json` and `--yes --json` clean legacy models
+    // Use `Xenova/opus-mt-mul-en` which is legacy/non-default across macOS, Linux, and Windows.
+    let legacy = models_dir.join("models--Xenova--opus-mt-mul-en");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("encoder.onnx"), vec![1u8; 2048]).unwrap();
+
+    let dry_out = memento_bin()
+        .args(["models", "prune", "--dry-run", "--json"])
+        .env("MEMENTO_DATA_DIR", &data_dir)
+        .env("MEMENTO_MODELS_DIR", &models_dir)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let dry: Value = serde_json::from_slice(&dry_out).unwrap();
+    assert_eq!(dry["dry_run"], true);
+    assert!(legacy.exists(), "--dry-run must not delete files");
+
+    let pruned_out = memento_bin()
+        .args(["models", "prune", "--yes", "--json"])
+        .env("MEMENTO_DATA_DIR", &data_dir)
+        .env("MEMENTO_MODELS_DIR", &models_dir)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let pruned: Value = serde_json::from_slice(&pruned_out).unwrap();
+    assert_eq!(pruned["dry_run"], false);
+    assert!(pruned["freed_bytes"].as_u64().unwrap_or(0) >= 2048);
+    assert!(!legacy.exists(), "--yes must remove legacy model cache");
 }

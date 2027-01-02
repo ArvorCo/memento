@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 pub const SCHEMA_VERSION: u32 = 2;
-pub const SCHEMA_ID: &str =
-    "https://arvor.co/schemas/aginus/orchestrator/v2/vault-graph.schema.json";
+pub const SCHEMA_ID: &str = "https://memento.arvor.co/schemas/v2/vault-graph.schema.json";
 const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"MMVG0004";
 
@@ -592,7 +591,10 @@ pub fn search_vault_root(
             crate::freshness::VAULT_FRESHNESS_WEIGHT,
         )
         .clamp(0.01, 1.0);
-        let snippet = extract_best_snippet(&scrub_text(&raw_text), &q_terms);
+        let snippet = crate::ops_memory::sanitize_untrusted_text(&extract_best_snippet(
+            &scrub_text(&raw_text),
+            &q_terms,
+        ));
         scored.push((
             blended_total,
             VaultSearchHit {
@@ -1720,6 +1722,9 @@ fn generate_hygiene_suggestions(
 
         for &oi in chunk {
             let orphan = &notes[oi];
+            if is_structural_system_note(&orphan.relative_path) {
+                continue;
+            }
             let a_tags = orphan.tags.len();
             let a_terms = orphan.terms.len();
 
@@ -1816,7 +1821,7 @@ fn generate_hygiene_suggestions(
                     suggested_target_ids: top3.iter().map(|&(j, _)| notes[j].id.clone()).collect(),
                     summary: truncate_chars(
                         &format!(
-                            "Nota órfã '{}' tem afinidade com {}. Sugestão segura: conectar via wikilinks.",
+                            "Orphan note '{}' has affinity with {}. Suggested action: connect via wikilinks.",
                             orphan.title, links_text
                         ),
                         400,
@@ -1830,7 +1835,7 @@ fn generate_hygiene_suggestions(
                     suggested_target_ids: Vec::new(),
                     summary: truncate_chars(
                         &format!(
-                            "Nota órfã '{}' sem conexões de entrada ou saída. Considere vincular a um MOC ou projeto.",
+                            "Orphan note '{}' has no incoming or outgoing links. Consider linking to a MOC or project.",
                             orphan.title
                         ),
                         400,
@@ -1886,7 +1891,7 @@ fn generate_hygiene_suggestions(
                 suggested_target_ids: cluster.iter().take(64).map(|n| n.id.clone()).collect(),
                 summary: truncate_chars(
                     &format!(
-                        "{} notas compartilham #{} sem índice dedicado. Sugestão: criar MOC 'MOC-{}'.",
+                        "{} notes share #{} without a dedicated index. Suggested action: create MOC 'MOC-{}'.",
                         cluster.len(),
                         tag,
                         tag
@@ -1907,7 +1912,7 @@ fn generate_hygiene_suggestions(
                 suggested_target_ids: Vec::new(),
                 summary: truncate_chars(
                     &format!(
-                        "Sessão '{}' registra uma decisão relevante. Sugestão: promover para nota permanente de decisão.",
+                        "Session note '{}' records a relevant decision. Suggested action: promote to a permanent decision note.",
                         note.title
                     ),
                     400,
@@ -1917,6 +1922,27 @@ fn generate_hygiene_suggestions(
     }
 
     suggestions
+}
+
+fn is_structural_system_note(relative_path: &str) -> bool {
+    let fname = relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path)
+        .to_ascii_lowercase();
+    matches!(
+        fname.as_str(),
+        "soul.md"
+            | "user.md"
+            | "memory.md"
+            | "agents.md"
+            | "identity.md"
+            | "heartbeat.md"
+            | "tools.md"
+            | "claude.md"
+            | "boot.md"
+            | "bootstrap.md"
+    )
 }
 
 fn sanitize_node_id(raw: &str) -> String {

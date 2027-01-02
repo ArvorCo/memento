@@ -96,6 +96,9 @@ enum Commands {
         /// Output for humans, complete JSON, or token-efficient compact JSON
         #[arg(long, value_enum, default_value_t = QueryOutput::Human)]
         output: QueryOutput,
+        /// Shorthand for `--output json` (emits unified `/v1/vault/search` JSON DTO)
+        #[arg(long, default_value_t = false)]
+        json: bool,
         /// Maximum characters of evidence per result in compact output
         #[arg(long, default_value_t = 800)]
         max_content_chars: usize,
@@ -138,7 +141,7 @@ enum Commands {
         #[command(subcommand)]
         command: commands::ops::SessionsSubcommand,
     },
-    /// Emit unified knowledge graph snapshot (views: vault, code, all — Aginus v2 schema)
+    /// Emit unified knowledge graph snapshot (views: vault, code, all — v2 schema)
     Graph {
         /// Path to the Markdown vault root directory (default: [vault].root in daemon.toml)
         #[arg(long)]
@@ -167,9 +170,9 @@ enum Commands {
     },
     /// List orphan Markdown note IDs (inDegree == 0 && outDegree == 0) in a vault
     Orphans {
-        /// Path to the Markdown vault root directory
+        /// Path to the Markdown vault root directory (default: [vault].root in daemon.toml)
         #[arg(long)]
-        vault: std::path::PathBuf,
+        vault: Option<std::path::PathBuf>,
         /// Bypass the incremental per-file cache
         #[arg(long)]
         no_cache: bool,
@@ -179,9 +182,9 @@ enum Commands {
     },
     /// Generate safe vault hygiene suggestions (link_orphan, create_moc, promote_session_note)
     Hygiene {
-        /// Path to the Markdown vault root directory
+        /// Path to the Markdown vault root directory (default: [vault].root in daemon.toml)
         #[arg(long)]
-        vault: std::path::PathBuf,
+        vault: Option<std::path::PathBuf>,
         /// Bypass the incremental per-file cache
         #[arg(long)]
         no_cache: bool,
@@ -342,7 +345,8 @@ async fn main() -> Result<()> {
             no_cache,
             json,
         } => {
-            let orphans = libmemento::vault_graph::list_vault_orphans(&vault, !no_cache)?;
+            let resolved_vault = resolve_configured_vault(vault)?;
+            let orphans = libmemento::vault_graph::list_vault_orphans(&resolved_vault, !no_cache)?;
             if json {
                 println!("{}", serde_json::to_string(&orphans)?);
             } else {
@@ -357,8 +361,9 @@ async fn main() -> Result<()> {
             no_cache,
             json,
         } => {
+            let resolved_vault = resolve_configured_vault(vault)?;
             let snap = libmemento::vault_graph::build_vault_graph_with_options(
-                &vault,
+                &resolved_vault,
                 &libmemento::vault_graph::VaultGraphOptions {
                     max_nodes: None,
                     include_hygiene: true,
@@ -377,12 +382,49 @@ async fn main() -> Result<()> {
         }
         Commands::Models { command } => commands::ops::run_models(command).await,
         Commands::Capabilities { json } => {
+            let socket_path = client::endpoint_description();
             let payload = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "buildVersion": env!("MEMENTO_BUILD_VERSION"),
                 "gitCommit": env!("MEMENTO_GIT_COMMIT"),
+                "apiVersion": 1,
+                "minClientCompat": "0.5.0",
+                "socket_path": socket_path,
                 "schemaVersion": libmemento::vault_graph::SCHEMA_VERSION,
                 "schemaId": libmemento::vault_graph::SCHEMA_ID,
+                "endpoints": [
+                    "GET /v1/health",
+                    "GET /v1/capabilities",
+                    "GET /v1/status",
+                    "POST /v1/vault/search",
+                    "POST /v1/graph",
+                    "POST /v1/vault/orphans",
+                    "POST /v1/vault/hygiene",
+                    "POST /v1/document",
+                    "POST /v1/code/search",
+                    "POST /v1/code/graph",
+                    "GET /v1/code/repos",
+                    "POST /v1/code/index",
+                    "POST /v1/code/index-workspace",
+                    "POST /v1/code/backfill",
+                    "POST /v1/preflight",
+                    "POST /v1/sessions/index",
+                    "POST /v1/sessions/list",
+                    "POST /v1/sessions/search",
+                    "POST /v1/sessions/show",
+                    "GET /v1/sessions/stats",
+                    "POST /v1/ops/list",
+                    "POST /v1/ops/search",
+                    "POST /v1/ops/diagnose",
+                    "POST /v1/ops/remember",
+                    "POST /v1/ops/handoff",
+                    "GET /v1/ops/stats",
+                    "POST /v1/ingest",
+                    "POST /v1/import",
+                    "POST /v1/sync",
+                    "POST /v1/learn",
+                    "POST /v1/runtime/unload-models"
+                ],
                 "commands": {
                     "graph": {
                         "options": [
@@ -398,10 +440,16 @@ async fn main() -> Result<()> {
                         "options": ["--vault", "--no-cache", "--json"]
                     },
                     "search": {
-                        "options": ["--vault", "--path", "--limit", "--json"]
+                        "options": ["--vault", "--path", "--query", "--mode", "--semantic", "--limit", "--offset", "--json"]
+                    },
+                    "query": {
+                        "options": ["--limit", "--output", "--max-content-chars", "--json"]
                     },
                     "preflight": {
-                        "options": ["--repo", "--budget", "--no-code", "--no-vault", "--verbose", "--json"]
+                        "options": [
+                            "--repo", "--budget", "--format", "--no-code", "--no-vault",
+                            "--top-level-only", "--exclude-session", "--verbose", "--json"
+                        ]
                     },
                     "diagnose": {
                         "options": ["--repo", "--limit", "--json"]
@@ -429,15 +477,18 @@ async fn main() -> Result<()> {
                         "subcommands": ["index", "search", "list", "show", "stats"],
                         "options": [
                             "--recent", "--since", "--working", "--parent", "--hide-archived",
+                            "--top-level-only", "--exclude-subagents", "--exclude-session",
+                            "--author-kind", "--tail", "--last",
                             "--offset", "--after-turn", "--limit", "--max-chars", "--repo",
                             "--agent", "--json"
                         ]
                     },
                     "code": {
-                        "subcommands": ["index", "search", "graph", "repos"]
+                        "subcommands": ["index", "search", "graph", "repos"],
+                        "options": ["--repo", "--kind", "--include-tests", "--limit", "--verbose", "--json"]
                     },
                     "models": {
-                        "subcommands": ["status", "download"],
+                        "subcommands": ["status", "download", "prune"],
                         "options": ["--model", "--dry-run", "--yes", "--json"]
                     },
                     "capabilities": {
@@ -445,6 +496,7 @@ async fn main() -> Result<()> {
                     }
                 },
                 "features": {
+                    "v1Api": true,
                     "unboundedVaultGraph": true,
                     "truncationMetadata": true,
                     "stableUniqueNodeIds": true,
@@ -460,14 +512,23 @@ async fn main() -> Result<()> {
                     "bm25OnlyNoDownloadMode": true,
                     "autoVectorBackfill": true,
                     "nonBlockingSessionRefresh": true,
-                    "freshnessBoost": true
+                    "freshnessBoost": true,
+                    "serverSideSessionExclusions": true,
+                    "readonlyHttpToken": true,
+                    "modelIdleUnload": true,
+                    "runtimeUnloadModels": true,
+                    "structuredWarnings": true,
+                    "neutralEnglishI18n": true,
+                    "sessionsTail": true,
+                    "sessionsAuthorKindFilter": true,
+                    "compactCodeRepos": true
                 }
             });
             if json {
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 println!(
-                    "memento {} (vault-graph schema v{})",
+                    "memento {} (api v1, vault-graph schema v{})",
                     env!("MEMENTO_BUILD_VERSION"),
                     libmemento::vault_graph::SCHEMA_VERSION
                 );
@@ -485,8 +546,13 @@ async fn main() -> Result<()> {
                     question,
                     limit,
                     output,
+                    json,
                     max_content_chars,
-                } => commands::query::run(&question, limit, output, max_content_chars).await,
+                } => {
+                    let effective_output = if json { QueryOutput::Json } else { output };
+                    commands::query::run(&question, limit, effective_output, max_content_chars)
+                        .await
+                }
                 Commands::Status { json, .. } => commands::status::run(json).await,
                 Commands::Learn { json } => commands::learn::run(json).await,
                 Commands::Import { source, path, json } => {
@@ -510,4 +576,20 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn resolve_configured_vault(explicit: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    if let Some(v) = explicit {
+        return Ok(v);
+    }
+    if let Some(root) = config::load_daemon_config()
+        .ok()
+        .flatten()
+        .and_then(|c| c.vault)
+        .map(|v| v.root)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Ok(config::expand_user_path(&root));
+    }
+    anyhow::bail!("--vault <PATH> is required (or configure [vault].root in daemon.toml)")
 }

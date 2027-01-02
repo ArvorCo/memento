@@ -11,24 +11,26 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use libmemento::code_memory::{
-    CodeGraphResult, CodeHit, CodeIndexStats, CodeStore, RepoMeta, WorkspaceIndexStats,
+    CodeGraphResult, CodeHit, CodeIndexStats, CodeStore, RepoSummary, WorkspaceIndexStats,
 };
 use libmemento::ops_memory::{
     DiagnoseResult, OpsHit, OpsKind, OpsRecord, OpsSearchRequest, OpsStats, OpsStore,
     RememberInput, ToolCacheEntry,
 };
 use libmemento::session_memory::{
-    SessionDiscoverConfig, SessionHit, SessionIndexStats, SessionListRequest, SessionSearchRequest,
-    SessionShowRequest, SessionShowResponse, SessionStats, SessionStore,
+    SessionDiscoverConfig, SessionExclusionPolicy, SessionHit, SessionIndexStats,
+    SessionListRequest, SessionSearchRequest, SessionShowRequest, SessionShowResponse,
+    SessionStats, SessionStore,
 };
 use libmemento::vault_search::TextHit;
 use serde::{Deserialize, Serialize};
 
 use super::hybrid::Hybrid;
+use super::{to_structured_warnings, StructuredWarning};
 use crate::manager::MementoManager;
 
 #[derive(Clone)]
@@ -43,6 +45,16 @@ impl OpsLayer {
         let ops = OpsStore::open_or_create(&data_dir.join("ops"))?;
         let code = CodeStore::open_or_create(&data_dir.join("code"))?;
         let sessions = Arc::new(SessionStore::open_or_create(&data_dir.join("sessions"))?);
+        let sessions_cfg = crate::scheduler::load_daemon_config(data_dir)
+            .ok()
+            .flatten()
+            .and_then(|c| c.sessions)
+            .unwrap_or_default();
+        sessions.set_exclusion_policy(SessionExclusionPolicy {
+            exclude_agents: sessions_cfg.exclude_agents,
+            exclude_paths: sessions_cfg.exclude_paths,
+            exclude_source_patterns: sessions_cfg.exclude_source_patterns,
+        });
         // Item 2 (0.4.8): If models are present and any repo was indexed without dense vectors,
         // start background vector backfill right away without waiting for manual `code index`.
         let _ = code.trigger_vector_backfill(None);
@@ -61,6 +73,60 @@ impl OpsLayer {
             sessions,
         })
     }
+
+    /// Unload all resident ML models, in-RAM vector caches, and turn caches immediately.
+    pub fn unload_all_models(&self) -> RuntimeUnloadResponse {
+        let started = Instant::now();
+        let report = self.code.unload_runtime_resources();
+        let turn_cache_cleared = libmemento::session_memory::clear_show_turn_cache();
+        RuntimeUnloadResponse {
+            ok: true,
+            unloaded_models: report.unloaded_models,
+            vectors_evicted_bytes: report.vectors_evicted_bytes,
+            turn_cache_cleared,
+            took_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// Unload ML models and in-RAM vector caches that have been idle longer than `max_idle`.
+    pub fn unload_if_idle(&self, max_idle: std::time::Duration) -> RuntimeUnloadResponse {
+        let started = Instant::now();
+        let report = self.code.unload_if_idle(max_idle);
+        let turn_cache_cleared =
+            if !report.unloaded_models.is_empty() || report.vectors_evicted_bytes > 0 {
+                libmemento::session_memory::clear_show_turn_cache()
+            } else {
+                0
+            };
+        RuntimeUnloadResponse {
+            ok: true,
+            unloaded_models: report.unloaded_models,
+            vectors_evicted_bytes: report.vectors_evicted_bytes,
+            turn_cache_cleared,
+            took_ms: started.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeUnloadResponse {
+    pub ok: bool,
+    pub unloaded_models: Vec<String>,
+    pub vectors_evicted_bytes: usize,
+    pub turn_cache_cleared: usize,
+    pub took_ms: f64,
+}
+
+/// `POST /v1/runtime/unload-models` — immediately evict resident ML models and vector caches
+/// to free RAM on 16 GB machines (local Unix socket / full-access token only).
+pub async fn runtime_unload_models_post(
+    layer: Option<Extension<OpsLayer>>,
+) -> Result<Json<RuntimeUnloadResponse>, (StatusCode, String)> {
+    let layer = require_layer(layer)?;
+    tokio::task::spawn_blocking(move || layer.unload_all_models())
+        .await
+        .map_err(|e| internal_err(e.into()))
+        .map(Json)
 }
 
 fn require_layer(layer: Option<Extension<OpsLayer>>) -> Result<OpsLayer, (StatusCode, String)> {
@@ -120,6 +186,40 @@ pub async fn remember_post(
         .map_err(|e| internal_err(e.into()))?
         .map(Json)
         .map_err(|e| bad_req(e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandoffRequest {
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// `POST /v1/ops/handoff` — save an active working checkpoint (`kind = handoff`).
+pub async fn handoff_post(
+    layer: Option<Extension<OpsLayer>>,
+    Json(req): Json<HandoffRequest>,
+) -> Result<Json<OpsRecord>, (StatusCode, String)> {
+    remember_post(
+        layer,
+        Json(RememberInput {
+            kind: OpsKind::Handoff,
+            repo: req.repo,
+            title: req.title,
+            content: req.content,
+            command: None,
+            error_signature: None,
+            file_path: None,
+            symbol: None,
+            decision_id: None,
+            tags: req.tags,
+            fingerprint: None,
+        }),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -410,10 +510,22 @@ pub struct PreflightRequest {
     /// Force pure BM25 code search (e.g. when caller has MEMENTO_NO_DOWNLOAD / MEMENTO_BM25_ONLY set)
     #[serde(default)]
     pub bm25_only: bool,
+    /// Output format: `"markdown"` (default compact), `"json"` (structured lists), or `"both"`.
+    #[serde(default)]
+    pub format: Option<String>,
     /// When false (default), omit structured arrays and return only the compact `prompt_block`
-    /// strictly within `token_budget`. Set true to include structured arrays too.
+    /// strictly within `token_budget`. Set true (or `format: "both"`) to include structured arrays too.
     #[serde(default)]
     pub verbose: bool,
+    /// Exclude subagent sessions from recent_sessions.
+    #[serde(default, alias = "exclude_subagents")]
+    pub top_level_only: bool,
+    /// Exclude a specific session ID (e.g. the caller's active session) to avoid self-echo.
+    #[serde(default)]
+    pub exclude_session: Option<String>,
+    /// Exclude one or more session IDs from recent_sessions.
+    #[serde(default)]
+    pub exclude_session_ids: Vec<String>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -433,6 +545,7 @@ pub struct PreflightVaultNote {
     pub source_path: String,
     pub score: f64,
     pub excerpt: String,
+    pub trust_level: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -442,10 +555,15 @@ pub struct PreflightResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub budget_tokens: usize,
+    pub prompt_block_tokens: usize,
+    pub payload_tokens: usize,
     pub estimated_tokens: usize,
+    pub matches: usize,
+    pub confidence_tier: String,
+    pub trust_level: String,
     pub took_ms: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub warnings: Vec<StructuredWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -482,8 +600,32 @@ pub async fn preflight_post(
         return Err(bad_req("task cannot be empty"));
     }
     req.repo = normalize_repo_opt(&layer.code, req.repo);
-    let budget_tokens = req.token_budget.clamp(300, 8_000);
+    let budget_tokens = req.token_budget.clamp(80, 8_000);
     let verbose = req.verbose;
+    let format = req.format.clone();
+    let top_level_only = req.top_level_only;
+    let mut exclude_ids = req.exclude_session_ids.clone();
+    if let Some(ex) = req
+        .exclude_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !exclude_ids.iter().any(|x| x == ex) {
+            exclude_ids.push(ex.to_owned());
+        }
+    }
+    // Automatically exclude caller's active session_id to avoid self-echo eating token budget.
+    if let Some(sid) = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !exclude_ids.iter().any(|x| x == sid) {
+            exclude_ids.push(sid.to_owned());
+        }
+    }
 
     // Item 3 (0.4.8): Spawn `code_fut`, `pinned_fut`, and `sess_fut` IMMEDIATELY at t=0ms
     // WITHOUT waiting on `mgr.semantic_expansion_terms` (which scans vault vocabulary), and pass
@@ -555,6 +697,8 @@ pub async fn preflight_post(
             repo: repo_sess.clone(),
             agent: None,
             include_archived: false,
+            top_level_only,
+            exclude_session_ids: exclude_ids.clone(),
             limit: 8,
             ..Default::default()
         }) {
@@ -568,6 +712,8 @@ pub async fn preflight_post(
             &SessionSearchRequest {
                 query: task_sess,
                 repo: repo_sess,
+                top_level_only,
+                exclude_session_ids: exclude_ids,
                 limit: 4,
                 ..Default::default()
             },
@@ -618,7 +764,10 @@ pub async fn preflight_post(
                     .map(|r| PreflightVaultNote {
                         source_path: r.source_path,
                         score: r.score,
-                        excerpt: compact_line(&r.content, 200),
+                        excerpt: libmemento::ops_memory::sanitize_untrusted_text(&compact_line(
+                            &r.content, 200,
+                        )),
+                        trust_level: "user_vault".to_owned(),
                     })
                     .collect(),
                 Err(_) => Vec::new(),
@@ -639,7 +788,7 @@ pub async fn preflight_post(
     let (session_candidates, sess_refreshing) =
         sess_res.ok().and_then(|r| r.ok()).unwrap_or_default();
     if sess_refreshing {
-        let w = "atualizando sessões em segundo plano".to_owned();
+        let w = "refreshing sessions in background".to_owned();
         if !code_outcome.warnings.contains(&w) {
             code_outcome.warnings.push(w);
         }
@@ -685,6 +834,7 @@ pub async fn preflight_post(
         req.repo,
         budget_tokens,
         verbose,
+        format,
         semantic_terms,
         handoff_cands,
         pitfall_cands,
@@ -746,6 +896,7 @@ fn pack_preflight(
         repo,
         budget_tokens,
         verbose,
+        None,
         semantic_terms,
         handoff_cands,
         pitfall_cands,
@@ -769,6 +920,7 @@ fn pack_preflight_ext(
     repo: Option<String>,
     budget_tokens: usize,
     verbose: bool,
+    format: Option<String>,
     semantic_terms: Vec<String>,
     handoff_cands: Vec<OpsHit>,
     pitfall_cands: Vec<OpsHit>,
@@ -784,9 +936,22 @@ fn pack_preflight_ext(
     vault_candidates: Vec<PreflightVaultNote>,
     took_ms: f64,
 ) -> PreflightResponse {
-    // Reserve wrapper JSON overhead so the ENTIRE serialized response fits within `budget_tokens`.
-    let json_overhead = if verbose { 140 } else { 48 };
-    let prompt_budget = budget_tokens.saturating_sub(json_overhead).max(160);
+    let effective_format = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref f) if f == "json" => "json",
+        Some(ref f) if f == "both" => "both",
+        Some(ref f) if f == "markdown" || f == "md" => "markdown",
+        _ if verbose => "both",
+        _ => "markdown",
+    };
+    let include_lists = matches!(effective_format, "json" | "both");
+    let emit_prompt_block = matches!(effective_format, "markdown" | "both");
+
+    // No artificial 160-token floor: honor budgets down to 80 tokens strictly.
+    let prompt_budget = if effective_format == "markdown" && budget_tokens >= 200 {
+        budget_tokens.saturating_sub(64).max(40).min(budget_tokens)
+    } else {
+        budget_tokens
+    };
 
     let mut prompt = String::new();
     prompt.push_str(&format!(
@@ -795,7 +960,7 @@ fn pack_preflight_ext(
         budget_tokens
     ));
     for w in &warnings {
-        prompt.push_str(&format!("> Aviso: {w}\n"));
+        prompt.push_str(&format!("> Warning: {w}\n"));
     }
 
     let mut used_tokens = estimate_tokens(&prompt);
@@ -1259,31 +1424,76 @@ fn pack_preflight_ext(
         }
     }
 
-    let overall_notice = if handoffs.is_empty()
-        && pitfalls.is_empty()
-        && code_symbols.is_empty()
-        && commands.is_empty()
-        && decisions.is_empty()
-        && env_and_prefs.is_empty()
-        && recent_sessions.is_empty()
-        && vault_notes.is_empty()
-    {
-        if !prompt.contains("nada confiável encontrado") {
-            prompt.push_str("\nnada confiável encontrado\n");
+    let matches = handoffs.len()
+        + pitfalls.len()
+        + code_symbols.len()
+        + commands.len()
+        + decisions.len()
+        + env_and_prefs.len()
+        + recent_sessions.len()
+        + vault_notes.len();
+
+    let max_score = handoffs
+        .iter()
+        .chain(pitfalls.iter())
+        .chain(commands.iter())
+        .chain(decisions.iter())
+        .chain(env_and_prefs.iter())
+        .map(|h| h.score)
+        .chain(code_symbols.iter().map(|c| c.score))
+        .chain(recent_sessions.iter().map(|s| s.score))
+        .chain(vault_notes.iter().map(|v| v.score))
+        .fold(0.0f64, f64::max);
+
+    let confidence_tier = if matches == 0 {
+        "none".to_owned()
+    } else if max_score >= 0.72 {
+        "high".to_owned()
+    } else if max_score >= 0.45 {
+        "medium".to_owned()
+    } else {
+        "low".to_owned()
+    };
+
+    let trust_level = if matches == 0 {
+        "none".to_owned()
+    } else if !code_symbols.is_empty() || !recent_sessions.is_empty() {
+        "untrusted_mixed".to_owned()
+    } else if !vault_notes.is_empty() {
+        "user_vault".to_owned()
+    } else {
+        "verified_ops".to_owned()
+    };
+
+    let overall_notice = if matches == 0 {
+        if !prompt.contains("no reliable matches found") {
+            prompt.push_str("\nno reliable matches found\n");
         }
-        Some("nada confiável encontrado".to_owned())
+        Some("no reliable matches found".to_owned())
     } else {
         code_notice
     };
 
-    let mut resp = if verbose {
+    let structured_warnings = to_structured_warnings(&warnings);
+    let initial_prompt = if emit_prompt_block {
+        prompt
+    } else {
+        String::new()
+    };
+
+    let mut resp = if include_lists {
         PreflightResponse {
             task: Some(task),
             repo,
             budget_tokens,
+            prompt_block_tokens: 0,
+            payload_tokens: 0,
             estimated_tokens: 0,
+            matches,
+            confidence_tier,
+            trust_level,
             took_ms,
-            warnings,
+            warnings: structured_warnings,
             notice: overall_notice,
             semantic_terms,
             handoffs,
@@ -1294,17 +1504,22 @@ fn pack_preflight_ext(
             env_and_prefs,
             recent_sessions,
             vault_notes,
-            prompt_block: prompt,
+            prompt_block: initial_prompt,
         }
     } else {
-        // Compact default: omit all duplicate structured lists; enforce strict budget on whole JSON!
+        // Compact default: omit all duplicate structured lists; enforce strict budget!
         PreflightResponse {
             task: None,
             repo,
             budget_tokens,
+            prompt_block_tokens: 0,
+            payload_tokens: 0,
             estimated_tokens: 0,
+            matches,
+            confidence_tier,
+            trust_level,
             took_ms,
-            warnings,
+            warnings: structured_warnings,
             notice: overall_notice,
             semantic_terms: Vec::new(),
             handoffs: Vec::new(),
@@ -1315,32 +1530,55 @@ fn pack_preflight_ext(
             env_and_prefs: Vec::new(),
             recent_sessions: Vec::new(),
             vault_notes: Vec::new(),
-            prompt_block: prompt,
+            prompt_block: initial_prompt,
         }
     };
 
-    // Final hard clamp on the ENTIRE serialized JSON response for non-verbose mode
-    if !verbose {
-        let mut serialized = serde_json::to_string(&resp).unwrap_or_default();
-        let mut total_tok = estimate_tokens(&serialized);
-        if total_tok > budget_tokens {
-            let excess_chars = (total_tok - budget_tokens) * 4 + 32;
-            let keep_chars = resp
-                .prompt_block
-                .chars()
-                .count()
-                .saturating_sub(excess_chars);
-            resp.prompt_block = resp.prompt_block.chars().take(keep_chars).collect();
+    // Strict prompt_block clamp: prompt_block_tokens MUST NEVER exceed budget_tokens in any mode!
+    if emit_prompt_block {
+        let mut pb_tok = estimate_tokens(&resp.prompt_block);
+        if pb_tok > budget_tokens {
+            let max_chars = budget_tokens.saturating_mul(4).saturating_sub(4);
+            resp.prompt_block = resp.prompt_block.chars().take(max_chars).collect();
             if !resp.prompt_block.ends_with('\n') {
                 resp.prompt_block.push_str("\n…\n");
             }
-            serialized = serde_json::to_string(&resp).unwrap_or_default();
-            total_tok = estimate_tokens(&serialized);
+            pb_tok = estimate_tokens(&resp.prompt_block);
         }
-        resp.estimated_tokens = total_tok;
+        // In compact markdown-only mode with room above JSON wrapper overhead, also keep
+        // the entire serialized JSON within budget_tokens.
+        if !include_lists && budget_tokens >= 200 {
+            let mut serialized = serde_json::to_string(&resp).unwrap_or_default();
+            let mut total_tok = estimate_tokens(&serialized);
+            if total_tok > budget_tokens {
+                let excess_chars = (total_tok - budget_tokens) * 4 + 32;
+                let keep_chars = resp
+                    .prompt_block
+                    .chars()
+                    .count()
+                    .saturating_sub(excess_chars);
+                resp.prompt_block = resp.prompt_block.chars().take(keep_chars).collect();
+                if !resp.prompt_block.ends_with('\n') {
+                    resp.prompt_block.push_str("\n…\n");
+                }
+                pb_tok = estimate_tokens(&resp.prompt_block);
+                serialized = serde_json::to_string(&resp).unwrap_or_default();
+                total_tok = estimate_tokens(&serialized);
+            }
+            resp.prompt_block_tokens = pb_tok;
+            resp.payload_tokens = total_tok;
+            resp.estimated_tokens = pb_tok;
+        } else {
+            resp.prompt_block_tokens = pb_tok;
+            let serialized = serde_json::to_string(&resp).unwrap_or_default();
+            resp.payload_tokens = estimate_tokens(&serialized);
+            resp.estimated_tokens = pb_tok;
+        }
     } else {
+        resp.prompt_block_tokens = 0;
         let serialized = serde_json::to_string(&resp).unwrap_or_default();
-        resp.estimated_tokens = estimate_tokens(&serialized);
+        resp.payload_tokens = estimate_tokens(&serialized);
+        resp.estimated_tokens = resp.payload_tokens;
     }
 
     resp
@@ -1732,17 +1970,25 @@ fn code_index_err(err: anyhow::Error) -> (StatusCode, String) {
 
 fn validate_code_index_path(
     mgr: &MementoManager,
+    code: &CodeStore,
     raw: &str,
 ) -> Result<PathBuf, (StatusCode, String)> {
     let path = PathBuf::from(raw.trim());
-    mgr.validate_code_index_dir_path(&path).map_err(|err| {
-        let msg = err.to_string();
-        if msg.starts_with("access denied:") {
-            (StatusCode::FORBIDDEN, msg)
-        } else {
-            (StatusCode::BAD_REQUEST, msg)
-        }
-    })
+    let indexed_roots: Vec<PathBuf> = code
+        .repos()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| PathBuf::from(r.root))
+        .collect();
+    mgr.validate_code_index_dir_path(&path, &indexed_roots)
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.starts_with("access denied:") {
+                (StatusCode::FORBIDDEN, msg)
+            } else {
+                (StatusCode::BAD_REQUEST, msg)
+            }
+        })
 }
 
 pub async fn code_index_post(
@@ -1751,7 +1997,7 @@ pub async fn code_index_post(
     Json(req): Json<CodeIndexRequest>,
 ) -> Result<Json<CodeIndexStats>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
-    let path = validate_code_index_path(&mgr, &req.path)?;
+    let path = validate_code_index_path(&mgr, &layer.code, &req.path)?;
     let code = Arc::clone(&layer.code);
     tokio::task::spawn_blocking(move || code.index_repo(req.repo.as_deref(), &path))
         .await
@@ -1771,7 +2017,7 @@ pub async fn code_index_workspace_post(
     Json(req): Json<CodeIndexWorkspaceRequest>,
 ) -> Result<Json<WorkspaceIndexStats>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
-    let path = validate_code_index_path(&mgr, &req.path)?;
+    let path = validate_code_index_path(&mgr, &layer.code, &req.path)?;
     let code = Arc::clone(&layer.code);
     tokio::task::spawn_blocking(move || code.index_workspace(&path))
         .await
@@ -1817,8 +2063,11 @@ pub struct CodeSearchResponse {
     /// Passages of plain-text project files that answer the same query.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<TextHit>,
+    pub matches: usize,
+    pub confidence_tier: String,
+    pub trust_level: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub warnings: Vec<StructuredWarning>,
     #[serde(default)]
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1868,10 +2117,30 @@ pub async fn code_search_post(
     .map_err(internal_err)?;
 
     let took_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let matches = outcome.hits.len() + outcome.texts.len();
+    let confidence_tier = if matches == 0 {
+        "none".to_owned()
+    } else if outcome.confidence_tier.is_empty() {
+        if outcome.low_confidence {
+            "low".to_owned()
+        } else {
+            "medium".to_owned()
+        }
+    } else {
+        outcome.confidence_tier
+    };
+    let trust_level = if outcome.trust_level.is_empty() {
+        "untrusted_code".to_owned()
+    } else {
+        outcome.trust_level
+    };
     let resp = CodeSearchResponse {
         hits: outcome.hits,
         texts: outcome.texts,
-        warnings: outcome.warnings,
+        matches,
+        confidence_tier,
+        trust_level,
+        warnings: to_structured_warnings(&outcome.warnings),
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
         translated_query: outcome.translated_query,
@@ -1953,16 +2222,32 @@ pub async fn code_graph_post(
     Ok(Json(res))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct CodeReposQuery {
+    /// When false (default), return compact `RepoSummary` omitting per-file `fingerprints` and
+    /// `file_symbol_counts`. Pass `?include_files=true` (or `?verbose=true`) for full `RepoMeta`.
+    #[serde(default, alias = "verbose")]
+    pub include_files: bool,
+}
+
 pub async fn code_repos_get(
     layer: Option<Extension<OpsLayer>>,
-) -> Result<Json<Vec<RepoMeta>>, (StatusCode, String)> {
+    Query(query): Query<CodeReposQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let layer = require_layer(layer)?;
+    let include_files = query.include_files;
     let code = Arc::clone(&layer.code);
-    tokio::task::spawn_blocking(move || code.repos())
+    let repos = tokio::task::spawn_blocking(move || code.repos())
         .await
         .map_err(|e| internal_err(e.into()))?
-        .map(Json)
-        .map_err(internal_err)
+        .map_err(internal_err)?;
+    let value = if include_files {
+        serde_json::to_value(repos).map_err(|e| internal_err(e.into()))?
+    } else {
+        let summaries: Vec<RepoSummary> = repos.into_iter().map(RepoSummary::from).collect();
+        serde_json::to_value(summaries).map_err(|e| internal_err(e.into()))?
+    };
+    Ok(Json(value))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1993,7 +2278,7 @@ pub async fn code_backfill_post(
         None
     } else {
         Some(format!(
-            "gerando vetores semânticos em segundo plano para {} (busca híbrida ficará completa ao terminar)",
+            "generating semantic vectors in background for {} (hybrid search will be complete once finished)",
             repos_backfilling.join(", ")
         ))
     };
@@ -2023,11 +2308,14 @@ pub async fn sessions_index_post(
 #[derive(Debug, Serialize)]
 pub struct SessionSearchResponse {
     pub hits: Vec<SessionHit>,
+    pub matches: usize,
+    pub confidence_tier: String,
+    pub trust_level: String,
     pub low_confidence: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub warnings: Vec<StructuredWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<String>,
     pub took_ms: f64,
@@ -2061,12 +2349,25 @@ pub async fn sessions_search_post(
     .map_err(|e| internal_err(e.into()))?
     .map_err(internal_err)?;
     let warnings = if refreshing {
-        vec!["atualizando sessões em segundo plano".to_owned()]
+        to_structured_warnings(&["refreshing sessions in background".to_owned()])
     } else {
         Vec::new()
     };
+    let matches = outcome.hits.len();
+    let confidence_tier = if matches == 0 {
+        "none".to_owned()
+    } else if outcome.low_confidence {
+        "low".to_owned()
+    } else if outcome.hits.first().is_some_and(|h| h.score >= 0.72) {
+        "high".to_owned()
+    } else {
+        "medium".to_owned()
+    };
     Ok(Json(SessionSearchResponse {
         hits: outcome.hits,
+        matches,
+        confidence_tier,
+        trust_level: "untrusted_session".to_owned(),
         low_confidence: outcome.low_confidence,
         notice: outcome.notice,
         warnings,
@@ -2087,7 +2388,7 @@ pub struct SessionListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent_days: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub warnings: Vec<StructuredWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed_at: Option<String>,
     pub took_ms: f64,
@@ -2117,7 +2418,7 @@ pub async fn sessions_list_post(
     .map_err(internal_err)?;
     let count = page.sessions.len();
     let warnings = if refreshing {
-        vec!["atualizando sessões em segundo plano".to_owned()]
+        to_structured_warnings(&["refreshing sessions in background".to_owned()])
     } else {
         Vec::new()
     };
@@ -2219,6 +2520,7 @@ mod tests {
                 source_path: format!("notes/n{i}.md"),
                 score: 0.8,
                 excerpt: "vault content ".repeat(30),
+                trust_level: "user_vault".to_owned(),
             })
             .collect();
 
@@ -2280,6 +2582,7 @@ mod tests {
                 source_path: format!("notes/n{i}.md"),
                 score: 0.8,
                 excerpt: "vault note text ".repeat(30),
+                trust_level: "user_vault".to_owned(),
             })
             .collect();
 
@@ -2321,7 +2624,7 @@ mod tests {
     }
 
     #[test]
-    fn tdd_p2_8_empty_preflight_prompt_block_says_nada_confiavel() {
+    fn tdd_p2_8_empty_preflight_prompt_block_says_no_reliable_matches() {
         let packed = pack_preflight(
             "nonexistent_xyzzy_feature".to_owned(),
             Some("aginus".to_owned()),
@@ -2331,7 +2634,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            vec!["índice desatualizado: aginus".to_owned()],
+            vec!["stale index: aginus".to_owned()],
             None,
             Vec::new(),
             Vec::new(),
@@ -2340,12 +2643,16 @@ mod tests {
             Vec::new(),
             2.1,
         );
-        assert_eq!(packed.notice.as_deref(), Some("nada confiável encontrado"));
+        assert_eq!(packed.matches, 0);
+        assert_eq!(packed.confidence_tier, "none");
+        assert_eq!(packed.notice.as_deref(), Some("no reliable matches found"));
         assert!(
-            packed.prompt_block.contains("nada confiável encontrado"),
-            "empty preflight prompt_block must explicitly say 'nada confiável encontrado', got:\n{}",
+            packed.prompt_block.contains("no reliable matches found"),
+            "empty preflight prompt_block must explicitly say 'no reliable matches found', got:\n{}",
             packed.prompt_block
         );
+        assert_eq!(packed.warnings.len(), 1);
+        assert_eq!(packed.warnings[0].code, "index_stale");
     }
 
     #[test]
@@ -2358,18 +2665,20 @@ mod tests {
             PreflightVaultNote {
                 source_path: "vault-lexical://aginus-core/SOUL.md".to_owned(),
                 score: 0.92,
-                excerpt: "Você é o Aginus, assistente robótico soberano no Mac e iPhone."
-                    .to_owned(),
+                excerpt: "Bot persona file for system prompt.".to_owned(),
+                trust_level: "user_vault".to_owned(),
             },
             PreflightVaultNote {
                 source_path: "vault-lexical://agents/belfort/README.md".to_owned(),
                 score: 0.88,
-                excerpt: "Bot de finanças para o Mac e Telegram.".to_owned(),
+                excerpt: "Finance helper README.".to_owned(),
+                trust_level: "user_vault".to_owned(),
             },
             PreflightVaultNote {
                 source_path: "notes/random-unrelated.md".to_owned(),
                 score: 0.18,
-                excerpt: "Receita de bolo de cenoura.".to_owned(),
+                excerpt: "Carrot cake recipe.".to_owned(),
+                trust_level: "user_vault".to_owned(),
             },
         ];
 
@@ -2517,6 +2826,7 @@ mod tests {
                 score: 0.78 - i as f64 * 0.04,
                 snippet: Some(big_snippet.clone()),
                 other_symbols: Vec::new(),
+                ..Default::default()
             })
             .collect();
         let sessions = vec![
@@ -2663,6 +2973,7 @@ mod tests {
             score: 0.68,
             snippet: Some("10: pub struct Episode {\n11:   pub id: String,\n12: }".to_owned()),
             other_symbols: Vec::new(),
+            ..Default::default()
         };
         let zero_overlap_fn = CodeHit {
             repo: "aginus".to_owned(),
@@ -2683,6 +2994,7 @@ mod tests {
             score: 0.666,
             snippet: Some("114: pub fn generate_paragraph_specs() { vec![] }".to_owned()),
             other_symbols: Vec::new(),
+            ..Default::default()
         };
 
         let packed_unrelated = pack_preflight(
@@ -2732,6 +3044,7 @@ mod tests {
                     .to_owned(),
             ),
             other_symbols: Vec::new(),
+            ..Default::default()
         };
         let packed_code = pack_preflight(
             "how does response cache compute saved tokens when storing a response".to_owned(),
@@ -2762,6 +3075,9 @@ mod tests {
         let resp = CodeSearchResponse {
             hits: Vec::new(),
             texts: Vec::new(),
+            matches: 0,
+            confidence_tier: "none".to_owned(),
+            trust_level: "untrusted_code".to_owned(),
             warnings: Vec::new(),
             low_confidence: false,
             notice: None,
@@ -2774,6 +3090,11 @@ mod tests {
             val.get("low_confidence"),
             Some(&serde_json::Value::Bool(false)),
             "Item 5: CodeSearchResponse JSON must always include low_confidence even when false: {val}"
+        );
+        assert_eq!(val.get("matches"), Some(&serde_json::json!(0)));
+        assert_eq!(
+            val.get("confidence_tier").and_then(|v| v.as_str()),
+            Some("none")
         );
     }
 
@@ -2796,6 +3117,7 @@ mod tests {
             score: 0.8,
             snippet: None,
             other_symbols: Vec::new(),
+            ..Default::default()
         };
         let cyrillic = filter_preflight_code_hits(
             vec![sample.clone()],
@@ -2902,5 +3224,298 @@ mod tests {
             StatusCode::CONFLICT,
             "Item 10b: duplicate repo name for different root must return 409 Conflict, got {status}: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn tdd_0500_code_index_is_fail_closed_by_default_without_security_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let outside = dir.path().join("outside-repo");
+        let configured_ws = dir.path().join("workspace");
+        let ws_repo = configured_ws.join("inside-repo");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ws_repo).unwrap();
+        std::fs::write(outside.join("lib.rs"), "pub fn secret_fn() -> i32 { 42 }\n").unwrap();
+        std::fs::write(ws_repo.join("lib.rs"), "pub fn allowed_fn() -> i32 { 7 }\n").unwrap();
+
+        let mgr = Arc::new(MementoManager::new(&data_dir).unwrap());
+        let layer = OpsLayer {
+            ops: Arc::new(OpsStore::open_or_create(&data_dir.join("ops")).unwrap()),
+            code: Arc::new(
+                CodeStore::open_or_create_with_components(
+                    &data_dir.join("code"),
+                    Arc::new(libmemento::code_memory::embedder::DisabledEmbedder),
+                    Arc::new(libmemento::code_memory::translator::DisabledTranslator),
+                    Arc::new(libmemento::code_memory::reranker::DisabledReranker),
+                )
+                .unwrap(),
+            ),
+            sessions: Arc::new(SessionStore::open_or_create(&data_dir.join("sessions")).unwrap()),
+        };
+
+        // Without daemon.toml, indexing any arbitrary directory outside data_dir MUST fail closed (403)!
+        let blocked = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: outside.display().to_string(),
+                repo: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            blocked.unwrap_err().0,
+            StatusCode::FORBIDDEN,
+            "v0.5.0 P0: POST /code/index without configured roots must return 403 Forbidden"
+        );
+
+        let blocked_ws = code_index_workspace_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexWorkspaceRequest {
+                path: dir.path().display().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            blocked_ws.unwrap_err().0,
+            StatusCode::FORBIDDEN,
+            "v0.5.0 P0: POST /code/index-workspace without configured roots must return 403 Forbidden"
+        );
+
+        // Once [code].workspace_root is configured in daemon.toml, repos inside it succeed while outside stays 403
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        std::fs::write(
+            data_dir.join("config").join("daemon.toml"),
+            format!(
+                "[code]\nworkspace_root = \"{}\"\n",
+                configured_ws.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let allowed = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: ws_repo.display().to_string(),
+                repo: None,
+            }),
+        )
+        .await;
+        assert!(
+            allowed.is_ok(),
+            "v0.5.0 P0: repo inside configured [code].workspace_root must succeed: {allowed:?}"
+        );
+
+        let still_blocked = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: outside.display().to_string(),
+                repo: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            still_blocked.unwrap_err().0,
+            StatusCode::FORBIDDEN,
+            "v0.5.0 P0: repo outside configured [code].workspace_root must still return 403"
+        );
+    }
+
+    #[test]
+    fn tdd_0500_preflight_budget_120_and_verbose_token_accounting() {
+        let pitfalls: Vec<OpsHit> = (0..5)
+            .map(|i| {
+                sample_hit(
+                    OpsKind::ErrorFix,
+                    &format!("Pitfall {i}"),
+                    &"detailed troubleshooting steps ".repeat(15),
+                )
+            })
+            .collect();
+
+        // 1) Compact low budget (120 tokens — below legacy 160 floor!)
+        let small = pack_preflight_ext(
+            "fix small budget".to_owned(),
+            Some("memento".to_owned()),
+            120,
+            false,
+            Some("markdown".to_owned()),
+            Vec::new(),
+            Vec::new(),
+            pitfalls.clone(),
+            Vec::new(),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1.0,
+        );
+        assert!(
+            small.prompt_block_tokens <= 120,
+            "v0.5.0 P0: prompt_block_tokens must strictly stay <= budget_tokens (120), got {}",
+            small.prompt_block_tokens
+        );
+        assert_eq!(small.estimated_tokens, small.prompt_block_tokens);
+
+        // 2) Verbose / format=both with budget=400 must separate prompt_block_tokens (<= 400) from payload_tokens!
+        let verbose_resp = pack_preflight_ext(
+            "fix preflight token accounting".to_owned(),
+            Some("memento".to_owned()),
+            400,
+            true,
+            Some("both".to_owned()),
+            vec!["preflight".to_owned()],
+            vec![sample_hit(OpsKind::Handoff, "WIP", "Checkpoint details")],
+            pitfalls.clone(),
+            Vec::new(),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1.0,
+        );
+        assert!(
+            verbose_resp.prompt_block_tokens <= 400,
+            "v0.5.0 P0: verbose prompt_block_tokens must be <= 400, got {}",
+            verbose_resp.prompt_block_tokens
+        );
+        assert_eq!(
+            verbose_resp.estimated_tokens,
+            verbose_resp.prompt_block_tokens
+        );
+        assert!(
+            verbose_resp.payload_tokens >= verbose_resp.prompt_block_tokens,
+            "payload_tokens must reflect full serialized JSON"
+        );
+        assert!(verbose_resp.matches >= 1);
+        assert!(!verbose_resp.handoffs.is_empty());
+
+        // 3) format=json returns structured lists with empty prompt_block and prompt_block_tokens=0
+        let json_only = pack_preflight_ext(
+            "fix json format".to_owned(),
+            Some("memento".to_owned()),
+            400,
+            false,
+            Some("json".to_owned()),
+            Vec::new(),
+            vec![sample_hit(OpsKind::Handoff, "WIP", "Checkpoint details")],
+            pitfalls,
+            Vec::new(),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1.0,
+        );
+        assert!(json_only.prompt_block.is_empty());
+        assert_eq!(json_only.prompt_block_tokens, 0);
+        assert!(!json_only.handoffs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tdd_0500_code_repos_compact_by_default_and_runtime_unload_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let repo_dir = dir.path().join("demo_repo");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn hello_v050() -> usize { 42 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("config").join("daemon.toml"),
+            format!(
+                "[code]\nworkspace_root = \"{}\"\n",
+                dir.path().display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let mgr = Arc::new(MementoManager::new(&data_dir).unwrap());
+        let layer = OpsLayer {
+            ops: Arc::new(OpsStore::open_or_create(&data_dir.join("ops")).unwrap()),
+            code: Arc::new(
+                CodeStore::open_or_create_with_components(
+                    &data_dir.join("code"),
+                    Arc::new(libmemento::code_memory::embedder::DisabledEmbedder),
+                    Arc::new(libmemento::code_memory::translator::DisabledTranslator),
+                    Arc::new(libmemento::code_memory::reranker::DisabledReranker),
+                )
+                .unwrap(),
+            ),
+            sessions: Arc::new(SessionStore::open_or_create(&data_dir.join("sessions")).unwrap()),
+        };
+
+        let _ = code_index_post(
+            State(Arc::clone(&mgr)),
+            Some(Extension(layer.clone())),
+            Json(CodeIndexRequest {
+                path: repo_dir.display().to_string(),
+                repo: Some("demo".to_owned()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Default GET /v1/code/repos omits fingerprints & file_symbol_counts
+        let Json(compact) = code_repos_get(
+            Some(Extension(layer.clone())),
+            Query(CodeReposQuery::default()),
+        )
+        .await
+        .unwrap();
+        let arr = compact.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["repo"].as_str(), Some("demo"));
+        assert!(
+            arr[0].get("fingerprints").is_none(),
+            "compact /v1/code/repos must omit fingerprints: {compact}"
+        );
+        assert!(
+            arr[0].get("file_symbol_counts").is_none(),
+            "compact /v1/code/repos must omit file_symbol_counts: {compact}"
+        );
+
+        // Opt-in ?include_files=true returns full RepoMeta including fingerprints
+        let Json(full) = code_repos_get(
+            Some(Extension(layer.clone())),
+            Query(CodeReposQuery {
+                include_files: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            full.as_array().unwrap()[0].get("fingerprints").is_some(),
+            "include_files=true must return fingerprints: {full}"
+        );
+
+        // POST /v1/runtime/unload-models responds quickly and succeeds
+        let Json(unload) = runtime_unload_models_post(Some(Extension(layer)))
+            .await
+            .unwrap();
+        assert!(unload.ok);
+        assert!(unload.took_ms < 250.0);
     }
 }

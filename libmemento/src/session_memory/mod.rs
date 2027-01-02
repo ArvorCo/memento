@@ -32,8 +32,146 @@ use tantivy::tokenizer::{
 use tantivy::{DocSet, Index, IndexReader, IndexWriter, ReloadPolicy};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-pub use parsers::{SessionDiscoverConfig, SessionRecord, SessionTokens};
-pub use turns::{SessionShowRequest, SessionShowResponse, SessionToolCall, SessionTurn};
+pub use parsers::{
+    classify_author_kind, is_valid_session_file_path, SessionDiscoverConfig, SessionRecord,
+    SessionTokens,
+};
+pub use turns::{
+    clear_show_turn_cache, deserialize_opt_string_or_vec, SessionShowRequest, SessionShowResponse,
+    SessionToolCall, SessionTurn,
+};
+
+/// Server-side session exclusion policy configured in `daemon.toml` under `[sessions]`.
+/// Enforced at BOTH index time (excluded records are never written) AND read/search/show time
+/// (impossible to bypass via client query parameters).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionExclusionPolicy {
+    #[serde(default)]
+    pub exclude_agents: Vec<String>,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_source_patterns: Vec<String>,
+}
+
+impl SessionExclusionPolicy {
+    pub fn default_ephemeral_paths() -> Vec<String> {
+        vec![
+            "/tmp/**".to_owned(),
+            "/private/tmp/**".to_owned(),
+            "/var/folders/**".to_owned(),
+        ]
+    }
+
+    pub fn daemon_default() -> Self {
+        Self {
+            exclude_agents: Vec::new(),
+            exclude_paths: Self::default_ephemeral_paths(),
+            exclude_source_patterns: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exclude_agents.is_empty()
+            && self.exclude_paths.is_empty()
+            && self.exclude_source_patterns.is_empty()
+    }
+
+    pub fn matches_agent(&self, agent: &str) -> bool {
+        if self.exclude_agents.is_empty() {
+            return false;
+        }
+        let a = agent.trim().to_ascii_lowercase();
+        self.exclude_agents.iter().any(|raw| {
+            let pat = raw.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                return false;
+            }
+            a == pat
+                || a.starts_with(&format!("{pat}/"))
+                || a.starts_with(&format!("{pat}::"))
+                || glob_matches(&pat, &a)
+        })
+    }
+
+    pub fn matches_path(&self, raw_path: &str) -> bool {
+        if self.exclude_paths.is_empty() {
+            return false;
+        }
+        let norm = raw_path.replace('\\', "/");
+        self.exclude_paths.iter().any(|raw_pat| {
+            let pat = raw_pat.trim().replace('\\', "/");
+            if pat.is_empty() {
+                return false;
+            }
+            let prefix = pat.trim_end_matches("/**").trim_end_matches('/');
+            if !prefix.contains('*')
+                && !prefix.contains('?')
+                && !prefix.contains('[')
+                && (norm == prefix || norm.starts_with(&format!("{prefix}/")))
+            {
+                return true;
+            }
+            glob_matches(&pat, &norm)
+        })
+    }
+
+    pub fn matches_source_pattern(&self, source: &str) -> bool {
+        if self.exclude_source_patterns.is_empty() {
+            return false;
+        }
+        let norm = source.replace('\\', "/");
+        self.exclude_source_patterns.iter().any(|raw_pat| {
+            let pat = raw_pat.trim().replace('\\', "/");
+            if pat.is_empty() {
+                return false;
+            }
+            norm.contains(&pat) || glob_matches(&pat, &norm)
+        })
+    }
+
+    pub fn matches_record(&self, rec: &SessionRecord) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if self.matches_agent(&rec.agent) {
+            return true;
+        }
+        if let Some(cwd) = rec.cwd.as_deref() {
+            if self.matches_path(cwd) {
+                return true;
+            }
+        }
+        if let Some(wt) = rec.worktree_path.as_deref() {
+            if self.matches_path(wt) {
+                return true;
+            }
+        }
+        if rec.cwd.is_none()
+            && rec.worktree_path.is_none()
+            && !rec.source_path.is_empty()
+            && self.matches_path(&rec.source_path)
+        {
+            return true;
+        }
+        if !rec.source_path.is_empty() && self.matches_source_pattern(&rec.source_path) {
+            return true;
+        }
+        if self.matches_source_pattern(&rec.id) {
+            return true;
+        }
+        false
+    }
+}
+
+fn glob_matches(pattern: &str, candidate: &str) -> bool {
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(false)
+        .case_insensitive(true)
+        .build()
+        .ok()
+        .is_some_and(|g| g.compile_matcher().is_match(candidate))
+}
 
 const TOKENIZER_NAME: &str = "session_folded";
 const META_FILENAME: &str = "session_meta.json";
@@ -97,6 +235,18 @@ pub struct SessionSearchRequest {
     /// Only include child sessions whose `parent_session_id` matches this ID.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Exclude subagent / delegated child sessions.
+    #[serde(default, alias = "exclude_subagents")]
+    pub top_level_only: bool,
+    /// Exclude one or more session IDs (prevents self-echo of the active caller session).
+    #[serde(default)]
+    pub exclude_session_ids: Vec<String>,
+    /// Convenience single session ID to exclude (merged with `exclude_session_ids`).
+    #[serde(default)]
+    pub exclude_session: Option<String>,
+    /// Optional filter requiring matching sessions to have turns of the given `author_kind`.
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
+    pub author_kind: Option<Vec<String>>,
     #[serde(default = "default_session_limit")]
     pub limit: usize,
 }
@@ -122,6 +272,15 @@ pub struct SessionListRequest {
     /// Only include child sessions whose `parent_session_id` matches this ID.
     #[serde(default)]
     pub parent: Option<String>,
+    /// Exclude subagent / delegated child sessions.
+    #[serde(default, alias = "exclude_subagents")]
+    pub top_level_only: bool,
+    /// Exclude one or more session IDs (prevents self-echo of the active caller session).
+    #[serde(default)]
+    pub exclude_session_ids: Vec<String>,
+    /// Convenience single session ID to exclude (merged with `exclude_session_ids`).
+    #[serde(default)]
+    pub exclude_session: Option<String>,
     #[serde(default = "default_true_val")]
     pub include_archived: bool,
     #[serde(default = "default_session_list_limit")]
@@ -140,6 +299,9 @@ impl Default for SessionListRequest {
             agent: None,
             working_only: false,
             parent: None,
+            top_level_only: false,
+            exclude_session_ids: Vec::new(),
+            exclude_session: None,
             include_archived: true,
             limit: default_session_list_limit(),
             offset: 0,
@@ -199,8 +361,22 @@ pub struct SessionHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_at_iso: Option<String>,
+    #[serde(default = "default_session_hit_trust")]
+    pub trust_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<SessionTokens>,
     pub score: f64,
+}
+
+fn default_session_hit_trust() -> String {
+    "untrusted_session".to_owned()
 }
 
 impl SessionHit {
@@ -229,6 +405,11 @@ impl SessionHit {
             model: rec.model,
             effort: rec.effort,
             status: rec.status,
+            stop_signal: rec.stop_signal,
+            last_turn_role: rec.last_turn_role,
+            last_turn_at: rec.last_turn_at,
+            last_turn_at_iso: rec.last_turn_at_iso,
+            trust_level: default_session_hit_trust(),
             tokens: rec.tokens,
             score,
         }
@@ -343,6 +524,7 @@ pub struct SessionStore {
     writer_lock: Arc<Mutex<()>>,
     last_auto_refresh: Arc<Mutex<Option<Instant>>>,
     refresh_in_flight: Arc<AtomicBool>,
+    exclusions: Arc<std::sync::RwLock<SessionExclusionPolicy>>,
 }
 
 impl SessionStore {
@@ -401,7 +583,23 @@ impl SessionStore {
             writer_lock: Arc::new(Mutex::new(())),
             last_auto_refresh: Arc::new(Mutex::new(None)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            exclusions: Arc::new(std::sync::RwLock::new(SessionExclusionPolicy::default())),
         })
+    }
+
+    /// Replace the active server-side session exclusion policy (applied on index AND read).
+    pub fn set_exclusion_policy(&self, policy: SessionExclusionPolicy) {
+        if let Ok(mut guard) = self.exclusions.write() {
+            *guard = policy;
+        }
+    }
+
+    /// Read a snapshot of the active server-side session exclusion policy.
+    pub fn exclusion_policy(&self) -> SessionExclusionPolicy {
+        self.exclusions
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Unix timestamp (seconds UTC) of the most recent session index pass (0 if never indexed).
@@ -596,6 +794,7 @@ impl SessionStore {
         home: &Path,
     ) -> Result<SessionIndexStats> {
         let known_repos = collect_known_repos(&cfg.project_roots);
+        let policy = self.exclusion_policy();
 
         let (
             redaction_outdated,
@@ -1595,6 +1794,10 @@ impl SessionStore {
                                 continue;
                             }
                         }
+                        if policy.matches_record(rec) {
+                            writer.delete_term(Term::from_field_text(fields.id, &rec.id));
+                            continue;
+                        }
                         if !written_ids_in_pass.insert(rec.id.clone()) {
                             continue;
                         }
@@ -1941,7 +2144,7 @@ impl SessionStore {
                 hits: Vec::new(),
                 low_confidence: has_query,
                 notice: if has_query {
-                    Some("baixa confiança: nenhuma sessão correspondente".to_owned())
+                    Some("low confidence: no matching sessions found".to_owned())
                 } else {
                     None
                 },
@@ -1973,6 +2176,9 @@ impl SessionStore {
             .collect();
         let total_idf: f64 = token_idfs.iter().sum::<f64>().max(1e-6);
 
+        let policy = self.exclusion_policy();
+        let excluded_sids =
+            collect_excluded_session_ids(&req.exclude_session_ids, req.exclude_session.as_deref());
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
         let mut fusion_meta: HashMap<String, SessionFusionMeta> = HashMap::new();
         // (hit, matched_tokens, title_matched_tokens, idf_cov, raw_bm25, header_matched_tokens)
@@ -1986,9 +2192,17 @@ impl SessionStore {
                 continue;
             };
             if is_whatsapp_session_record(&rec)
+                || policy.matches_record(&rec)
+                || session_id_is_excluded(&rec.id, &rec.session_id, &excluded_sids)
+                || (req.top_level_only && rec.is_subagent)
                 || !source_path_is_available(&rec.source_path, &mut source_exists_cache)
             {
                 continue;
+            }
+            if let Some(ref wanted_kinds) = req.author_kind {
+                if !wanted_kinds.is_empty() && !record_has_author_kind(&rec, wanted_kinds) {
+                    continue;
+                }
             }
             if after_ts.is_some_and(|a| rec.timestamp < a)
                 || before_ts.is_some_and(|b| rec.timestamp > b)
@@ -2206,8 +2420,7 @@ impl SessionStore {
             } else {
                 low_confidence = true;
                 notice = Some(
-                    "baixa confiança: nenhuma correspondência forte; exibindo melhores candidatos"
-                        .to_owned(),
+                    "low confidence: no strong session match; showing best candidates".to_owned(),
                 );
                 scored
                     .into_iter()
@@ -2360,6 +2573,9 @@ impl SessionStore {
             (None, None) => None,
         };
 
+        let policy = self.exclusion_policy();
+        let excluded_sids =
+            collect_excluded_session_ids(&req.exclude_session_ids, req.exclude_session.as_deref());
         let mut source_exists_cache: HashMap<String, bool> = HashMap::new();
         let mut fusion_meta: HashMap<String, SessionFusionMeta> = HashMap::new();
         let mut out = Vec::with_capacity(top.len().min(2048));
@@ -2372,6 +2588,9 @@ impl SessionStore {
                 continue;
             };
             if is_whatsapp_session_record(&rec)
+                || policy.matches_record(&rec)
+                || session_id_is_excluded(&rec.id, &rec.session_id, &excluded_sids)
+                || (req.top_level_only && rec.is_subagent)
                 || !source_path_is_available(&rec.source_path, &mut source_exists_cache)
             {
                 continue;
@@ -2526,33 +2745,86 @@ impl SessionStore {
             (found, outdated)
         };
 
+        let policy = self.exclusion_policy();
         let Some(rec) = rec_opt else {
             return Ok(None);
         };
-        if is_whatsapp_session_record(&rec) {
+        if is_whatsapp_session_record(&rec) || policy.matches_record(&rec) {
             return Ok(None);
         }
 
-        let (turns, total_turns, has_more, next_after_turn, truncated) =
-            turns::load_session_turns(&rec, req.after_turn, req.limit, req.max_chars);
-        let returned_turns = turns.len();
+        let loaded = turns::load_session_turns(
+            &rec,
+            req.after_turn,
+            req.tail,
+            req.author_kind.as_deref(),
+            req.limit,
+            req.max_chars,
+        );
+        let returned_turns = loaded.turns.len();
         let mut hit = SessionHit::from_record(rec, 1.0);
-        hit.turn_count = total_turns;
+        hit.turn_count = loaded.total_turns;
         let mut hit_slice = [hit];
         sanitize_hits_during_upgrade(outdated, &mut hit_slice);
         let [session] = hit_slice;
 
         Ok(Some(SessionShowResponse {
             session,
-            turns,
-            total_turns,
+            turns: loaded.turns,
+            total_turns: loaded.total_turns,
+            matched_turns: loaded.matched_turns,
             returned_turns,
-            has_more,
-            next_after_turn,
-            truncated,
+            has_more: loaded.has_more,
+            next_after_turn: loaded.next_after_turn,
+            truncated: loaded.truncated,
+            effective_max_chars: loaded.effective_max_chars,
+            stop_reason: loaded.stop_reason,
+            trust_level: default_session_hit_trust(),
             took_ms: started.elapsed().as_secs_f64() * 1000.0,
         }))
     }
+}
+
+fn collect_excluded_session_ids(many: &[String], single: Option<&str>) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for s in many {
+        let t = s.trim();
+        if !t.is_empty() {
+            set.insert(t.to_owned());
+            set.insert(strip_id_prefix(t).to_owned());
+        }
+    }
+    if let Some(s) = single.map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert(s.to_owned());
+        set.insert(strip_id_prefix(s).to_owned());
+    }
+    set
+}
+
+fn session_id_is_excluded(id: &str, session_id: &str, excluded: &HashSet<String>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    excluded.contains(id) || excluded.contains(session_id) || excluded.contains(strip_id_prefix(id))
+}
+
+fn record_has_author_kind(rec: &SessionRecord, wanted: &[String]) -> bool {
+    for line in rec.transcript.lines() {
+        let trimmed = line.trim();
+        let kind = if let Some(rest) = trimmed.strip_prefix("U: ") {
+            classify_author_kind("user", rest)
+        } else if trimmed.starts_with("A: ") {
+            "assistant"
+        } else {
+            continue;
+        };
+        if wanted.iter().any(|w| w.eq_ignore_ascii_case(kind)) {
+            return true;
+        }
+    }
+    rec.last_turn_role
+        .as_deref()
+        .is_some_and(|r| wanted.iter().any(|w| w.eq_ignore_ascii_case(r)))
 }
 
 fn strip_id_prefix(s: &str) -> &str {
@@ -2588,7 +2860,7 @@ fn sanitize_hits_during_upgrade(outdated: bool, hits: &mut [SessionHit]) {
             }
         }
         if !refreshed {
-            hit.title = "[atualizando sessão…]".to_owned();
+            hit.title = "[refreshing session...]".to_owned();
             hit.summary.clear();
         }
     }
@@ -6170,6 +6442,7 @@ mod tests {
                 after_turn: None,
                 limit: 2,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("claude session found");
         assert_eq!(page1.total_turns, 3);
@@ -6191,6 +6464,7 @@ mod tests {
                 after_turn: page1.next_after_turn,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("claude page 2");
         assert_eq!(page2.returned_turns, 1);
@@ -6205,6 +6479,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("t3 show");
         assert_eq!(t3_show.total_turns, 2);
@@ -6222,6 +6497,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("codex show");
         let codex_json = serde_json::to_string(&codex_show)?;
@@ -6241,6 +6517,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("antigravity show");
         assert_eq!(ag_show.total_turns, 2);
@@ -6312,6 +6589,7 @@ mod tests {
                 after_turn: Some(2),
                 limit: 2,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("t3 page 2");
         assert_eq!(p2.total_turns, 4);
@@ -6452,6 +6730,7 @@ mod tests {
                 after_turn: None,
                 limit: 2,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("page 1");
         assert_eq!(p1.total_turns, 120);
@@ -6468,6 +6747,7 @@ mod tests {
                 after_turn: Some(100),
                 limit: 2,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("page 50");
         assert_eq!(p50.total_turns, 120);
@@ -6835,6 +7115,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("Item 7b: Pi session must be readable via sessions show");
         assert_eq!(pi_show.total_turns, 2);
@@ -6886,6 +7167,7 @@ mod tests {
                 after_turn: None,
                 limit: 5,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("claude-long-90 show");
         assert_eq!(
@@ -7001,6 +7283,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("page 1");
         assert_eq!(p1.total_turns, 2400);
@@ -7016,6 +7299,7 @@ mod tests {
                 after_turn: Some(20),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("page 2");
         let p50 = store
@@ -7024,6 +7308,7 @@ mod tests {
                 after_turn: Some(1000),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("page 50");
         let p_last = store
@@ -7032,6 +7317,7 @@ mod tests {
                 after_turn: Some(2380),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("last page");
         let cached_elapsed = t0.elapsed();
@@ -7077,6 +7363,7 @@ mod tests {
                 after_turn: Some(2400),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("appended page");
         assert_eq!(p_new.total_turns, 2401);
@@ -7278,6 +7565,7 @@ mod tests {
                     after_turn: None,
                     limit: 20,
                     max_chars: None,
+                    ..Default::default()
                 })?
                 .unwrap_or_else(|| panic!("show failed for {expected_id}"));
             assert_eq!(
@@ -7479,6 +7767,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("Item 2: sessions show <parent> must succeed");
         assert!(
@@ -7495,6 +7784,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("Item 2: sessions show <child> must NOT 404");
         assert!(show_child
@@ -7528,6 +7818,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("Item 5: Pi session show must succeed");
         assert_eq!(
@@ -7768,6 +8059,7 @@ mod tests {
                     after_turn: None,
                     limit: 20,
                     max_chars: None,
+                    ..Default::default()
                 })?
                 .unwrap_or_else(|| panic!("show failed for {sid}"));
             assert_eq!(
@@ -7786,6 +8078,7 @@ mod tests {
                 after_turn: Some(2400),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("end page 1");
         assert_eq!(end_p1.total_turns, 2420);
@@ -7806,6 +8099,7 @@ mod tests {
                 after_turn: Some(2400),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("end page 2");
         let elapsed_repeat = t0.elapsed();
@@ -7835,6 +8129,7 @@ mod tests {
                 after_turn: Some(2400),
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("end page 3 after unrelated thread edit");
         let (hits_a2, misses_a2) = turns::show_cache_stats_for_id_for_test("t3::t3-long-2420");
@@ -8133,6 +8428,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: Some(128_000),
+                ..Default::default()
             })?
             .expect("thr-ord show");
         assert_eq!(show_ord.total_turns, 6);
@@ -8170,6 +8466,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: Some(128_000),
+                ..Default::default()
             })?
             .expect("thr-ts show");
         assert_eq!(show_ts.total_turns, 5);
@@ -8198,6 +8495,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: Some(128_000),
+                ..Default::default()
             })?
             .expect("thr-cap show");
         let cap_turn = &show_cap.turns[1];
@@ -8220,6 +8518,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("thr-live show 1");
         assert_eq!(show_live_1.turns[1].tool_calls.len(), 1);
@@ -8243,6 +8542,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("thr-live show 2");
         assert_eq!(
@@ -8269,6 +8569,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("thr-live show 3");
         let (hits_after, misses_after) = turns::show_cache_stats_for_id_for_test("t3::thr-live");
@@ -8447,6 +8748,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("codex-img-600k show");
         assert_eq!(
@@ -8497,6 +8799,7 @@ mod tests {
                 after_turn: None,
                 limit: 20,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("claude-img-600k show");
         assert_eq!(
@@ -9121,6 +9424,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("Item 4: 34 MiB session show");
         assert_eq!(
@@ -9282,6 +9586,7 @@ mod tests {
                 after_turn: None,
                 limit: 10,
                 max_chars: None,
+                ..Default::default()
             })?
             .expect("thr-ux show");
 
@@ -9376,6 +9681,7 @@ mod tests {
                 after_turn: Some(1),
                 limit: 1,
                 max_chars: Some(2_000),
+                ..Default::default()
             })?
             .expect("clipped page");
         let clipped_json = serde_json::to_value(&clipped)?;
@@ -9386,6 +9692,431 @@ mod tests {
         assert!(clipped_json["turns"][0]["text_chars"]
             .as_u64()
             .is_some_and(|n| n > 4_000));
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_files_touched_filters_dirty_mentions_and_keeps_valid_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let fake_home = dir.path().join("home");
+        let claude_dir = fake_home.join(".claude/projects/-tmp-cleanpaths");
+        fs::create_dir_all(&claude_dir)?;
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let prose = "Check regex python3?|scripts/contracts/\\S+\\.sh and glob $S/*.sh and url dev.meta.ai/install.sh and braces ~/.hermes/profiles/<perfil>/{SOUL.md and HAR/DeveloperTools.swift and RT/bots/secrets.rs and .txt/.md/.rs and MEMENTO_0_4_38/39_VALIDATION.md plus real file crates/app-runtime/src/bridge.rs";
+        let line1 = serde_json::json!({
+            "type": "user",
+            "uuid": "u-clean-1",
+            "cwd": "/Users/demo/cleanpaths",
+            "timestamp": now_iso,
+            "message": { "role": "user", "content": prose }
+        });
+        let line2 = serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-clean-1",
+            "parentUuid": "u-clean-1",
+            "cwd": "/Users/demo/cleanpaths",
+            "timestamp": now_iso,
+            "message": {
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [
+                    { "type": "tool_use", "id": "tu-1", "name": "Read", "input": { "file_path": "libmemento/src/ops_memory/redact.rs" } },
+                    { "type": "text", "text": "Done inspecting." }
+                ]
+            }
+        });
+        fs::write(
+            claude_dir.join("clean-paths-sess.jsonl"),
+            format!("{line1}\n{line2}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&dir.path().join("sessions"))?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        let list = store.list_recent(&SessionListRequest::default())?;
+        let hit = list
+            .iter()
+            .find(|s| s.session_id == "clean-paths-sess")
+            .expect("indexed claude session");
+
+        for dirty in [
+            "python3?|scripts/contracts/\\S+\\.sh",
+            "$S/*.sh",
+            "dev.meta.ai/install.sh",
+            "~/.hermes/profiles/<perfil>/{SOUL.md",
+            "HAR/DeveloperTools.swift",
+            "RT/bots/secrets.rs",
+            ".txt/.md/.rs",
+            "MEMENTO_0_4_38/39_VALIDATION.md",
+        ] {
+            assert!(
+                !hit.files_touched
+                    .iter()
+                    .any(|f| f.contains(dirty) || f == dirty),
+                "v0.5.0 P0: dirty entry {dirty:?} leaked into files_touched: {:?}",
+                hit.files_touched
+            );
+        }
+        assert!(
+            hit.files_touched
+                .iter()
+                .any(|f| f == "libmemento/src/ops_memory/redact.rs"),
+            "valid tool-call path must be kept: {:?}",
+            hit.files_touched
+        );
+        assert!(
+            hit.files_touched
+                .iter()
+                .any(|f| f == "crates/app-runtime/src/bridge.rs"),
+            "valid relative path mention must be kept: {:?}",
+            hit.files_touched
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_oversized_520kib_jsonl_reports_real_text_chars_and_preclipped() -> Result<()> {
+        let dir = tempdir()?;
+        let fake_home = dir.path().join("home");
+        let codex_dir = fake_home.join(".codex/sessions/2026/12/31");
+        fs::create_dir_all(&codex_dir)?;
+        let now_iso = chrono::Utc::now().to_rfc3339();
+        let huge_text = "x".repeat(530_000);
+        let l1 = serde_json::json!({
+            "type": "session_meta",
+            "timestamp": now_iso,
+            "payload": { "id": "codex-520k", "cwd": "/Users/demo/bigproj" }
+        });
+        let l2 = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": now_iso,
+            "payload": { "type": "user_message", "message": "Summarize giant payload" }
+        });
+        let l3 = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": now_iso,
+            "payload": { "type": "agent_message", "message": huge_text }
+        });
+        fs::write(
+            codex_dir.join("rollout-2026-12-31T10-00-00-codex-520k.jsonl"),
+            format!("{l1}\n{l2}\n{l3}\n"),
+        )?;
+
+        let store = SessionStore::open_or_create(&dir.path().join("sessions"))?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        let shown = store
+            .show(&SessionShowRequest {
+                id: "codex::codex-520k".to_owned(),
+                ..Default::default()
+            })?
+            .expect("show codex-520k");
+        assert_eq!(shown.total_turns, 2);
+        let big_turn = &shown.turns[1];
+        assert_eq!(big_turn.text_truncated, Some(true));
+        assert_eq!(big_turn.text_preclipped, Some(true));
+        assert!(
+            big_turn.text_chars.is_some_and(|n| n >= 520_000),
+            "v0.5.0 P0: text_chars must report real original size (~530k), NOT 32768; got {:?}",
+            big_turn.text_chars
+        );
+        assert!(
+            !big_turn.text.contains("MEMENTO_PRECLIP"),
+            "internal preclip marker must never leak into output text"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_server_side_exclusion_policy_enforced_on_index_list_search_show() -> Result<()> {
+        let dir = tempdir()?;
+        let fake_home = dir.path().join("home");
+        let claude_keep = fake_home.join(".claude/projects/-Users-demo-realapp");
+        let claude_tmp = fake_home.join(".claude/projects/-private-tmp-smoke");
+        let codex_dir = fake_home.join(".codex/sessions/2026/12/31");
+        fs::create_dir_all(&claude_keep)?;
+        fs::create_dir_all(&claude_tmp)?;
+        fs::create_dir_all(&codex_dir)?;
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        fs::write(
+            claude_keep.join("keep-1.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u1\",\"cwd\":\"/Users/demo/realapp\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"UniqueTokenRealWork in realapp workspace\"}}}}\n\
+                 {{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"cwd\":\"/Users/demo/realapp\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Completed work in realapp.\"}}]}}}}\n"
+            ),
+        )?;
+        fs::write(
+            claude_tmp.join("tmp-1.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u2\",\"cwd\":\"/private/tmp/smoke-run\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"UniqueTokenRealWork in ephemeral tmp\"}}}}\n\
+                 {{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u2\",\"cwd\":\"/private/tmp/smoke-run\",\"timestamp\":\"{now_iso}\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Completed smoke run.\"}}]}}}}\n"
+            ),
+        )?;
+        fs::write(
+            codex_dir.join("rollout-2026-12-31T10-00-00-codex-exc.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"codex-exc\",\"cwd\":\"/Users/demo/realapp\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"UniqueTokenRealWork in excluded agent\"}}}}\n"
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&dir.path().join("sessions"))?;
+        // First index WITHOUT policy to simulate pre-existing records in Tantivy, then enable policy
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        assert_eq!(store.list_recent(&SessionListRequest::default())?.len(), 3);
+
+        // Enable server-side policy excluding agent "codex" and default ephemeral tmp paths
+        store.set_exclusion_policy(SessionExclusionPolicy {
+            exclude_agents: vec!["codex".to_owned()],
+            exclude_paths: SessionExclusionPolicy::default_ephemeral_paths(),
+            exclude_source_patterns: Vec::new(),
+        });
+
+        // Defense-in-depth at read time: list, search (even with explicit --agent codex!), and show MUST hide excluded sessions!
+        let listed = store.list_recent(&SessionListRequest::default())?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session_id, "keep-1");
+
+        let bypass_list = store.list_recent(&SessionListRequest {
+            agent: Some("codex".to_owned()),
+            ..Default::default()
+        })?;
+        assert!(
+            bypass_list.is_empty(),
+            "client --agent must NOT bypass server-side exclude_agents"
+        );
+
+        let searched = store.search_rich(
+            &SessionSearchRequest {
+                query: "UniqueTokenRealWork".to_owned(),
+                ..Default::default()
+            },
+            &[],
+        )?;
+        assert_eq!(searched.hits.len(), 1);
+        assert_eq!(searched.hits[0].session_id, "keep-1");
+
+        assert!(
+            store
+                .show(&SessionShowRequest {
+                    id: "codex::codex-exc".to_owned(),
+                    ..Default::default()
+                })?
+                .is_none(),
+            "show must refuse excluded agent"
+        );
+        assert!(
+            store
+                .show(&SessionShowRequest {
+                    id: "claude::tmp-1".to_owned(),
+                    ..Default::default()
+                })?
+                .is_none(),
+            "show must refuse excluded /private/tmp path"
+        );
+
+        // Re-indexing under policy must also avoid writing excluded records to Tantivy
+        let store2 = SessionStore::open_or_create(&dir.path().join("sessions2"))?;
+        store2.set_exclusion_policy(SessionExclusionPolicy {
+            exclude_agents: vec!["codex".to_owned()],
+            exclude_paths: SessionExclusionPolicy::default_ephemeral_paths(),
+            exclude_source_patterns: Vec::new(),
+        });
+        let idx_stats = store2.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+        assert_eq!(
+            idx_stats.sessions_indexed, 1,
+            "excluded sessions must not be indexed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_sessions_show_tail_author_kind_native_ids_and_stop_reason() -> Result<()> {
+        let dir = tempdir()?;
+        let fake_home = dir.path().join("home");
+        let claude_dir = fake_home.join(".claude/projects/-Users-demo-director");
+        fs::create_dir_all(&claude_dir)?;
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        let lines = [
+            serde_json::json!({
+                "type": "user", "uuid": "msg-u1", "cwd": "/Users/demo/director", "timestamp": now_iso,
+                "message": { "role": "user", "content": "First genuine human request" }
+            }),
+            serde_json::json!({
+                "type": "assistant", "uuid": "msg-a1", "parentUuid": "msg-u1", "cwd": "/Users/demo/director", "timestamp": now_iso,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "First assistant reply" }] }
+            }),
+            serde_json::json!({
+                "type": "user", "uuid": "msg-syn", "parentUuid": "msg-a1", "cwd": "/Users/demo/director", "timestamp": now_iso,
+                "message": { "role": "user", "content": "Background task completed." }
+            }),
+            serde_json::json!({
+                "type": "user", "uuid": "msg-u2", "parentUuid": "msg-syn", "cwd": "/Users/demo/director", "timestamp": now_iso,
+                "message": { "role": "user", "content": "Second genuine human request" }
+            }),
+            serde_json::json!({
+                "type": "assistant", "uuid": "msg-a2", "parentUuid": "msg-u2", "cwd": "/Users/demo/director", "timestamp": now_iso,
+                "message": { "role": "assistant", "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Second assistant reply" }] }
+            }),
+        ];
+        fs::write(
+            claude_dir.join("director-sess.jsonl"),
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )?;
+
+        let store = SessionStore::open_or_create(&dir.path().join("sessions"))?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        // 1) Full show verifies native_message_id, parent_message_id, synthetic vs human classification, effective_max_chars
+        let full = store
+            .show(&SessionShowRequest {
+                id: "claude::director-sess".to_owned(),
+                max_chars: Some(600), // below floor -> effective_max_chars must report 2000
+                ..Default::default()
+            })?
+            .expect("full show");
+        assert_eq!(full.total_turns, 5);
+        assert_eq!(full.matched_turns, 5);
+        assert_eq!(full.effective_max_chars, 2_000);
+        assert_eq!(full.stop_reason, "eof");
+        assert_eq!(full.trust_level, "untrusted_session");
+        assert_eq!(full.turns[0].native_message_id.as_deref(), Some("msg-u1"));
+        assert_eq!(full.turns[0].author_kind, "human");
+        assert_eq!(full.turns[1].native_message_id.as_deref(), Some("msg-a1"));
+        assert_eq!(full.turns[1].parent_message_id.as_deref(), Some("msg-u1"));
+        assert_eq!(full.turns[1].author_kind, "assistant");
+        assert_eq!(
+            full.turns[2].author_kind, "synthetic",
+            "'Background task completed.' must be classified as synthetic, not human"
+        );
+
+        // 2) Server-side author_kind=human filter preserves canonical 1-based turn_index (1 and 4)
+        let human_only = store
+            .show(&SessionShowRequest {
+                id: "claude::director-sess".to_owned(),
+                author_kind: Some(vec!["human".to_owned()]),
+                ..Default::default()
+            })?
+            .expect("human-only show");
+        assert_eq!(human_only.total_turns, 5);
+        assert_eq!(human_only.matched_turns, 2);
+        assert_eq!(human_only.returned_turns, 2);
+        assert_eq!(human_only.turns[0].turn_index, 1);
+        assert_eq!(human_only.turns[1].turn_index, 4);
+        assert_eq!(
+            human_only.turns[1].native_message_id.as_deref(),
+            Some("msg-u2")
+        );
+
+        // 3) --tail 2 returns last 2 turns chronologically in a single roundtrip
+        let tail = store
+            .show(&SessionShowRequest {
+                id: "claude::director-sess".to_owned(),
+                tail: Some(2),
+                ..Default::default()
+            })?
+            .expect("tail show");
+        assert_eq!(tail.returned_turns, 2);
+        assert_eq!(tail.turns[0].turn_index, 4);
+        assert_eq!(tail.turns[1].turn_index, 5);
+        assert!(!tail.has_more);
+        assert_eq!(tail.stop_reason, "eof");
+
+        // 4) --tail 1 + author_kind=human returns turn #4 directly
+        let tail_human = store
+            .show(&SessionShowRequest {
+                id: "claude::director-sess".to_owned(),
+                tail: Some(1),
+                author_kind: Some(vec!["human".to_owned()]),
+                ..Default::default()
+            })?
+            .expect("tail human show");
+        assert_eq!(tail_human.returned_turns, 1);
+        assert_eq!(tail_human.turns[0].turn_index, 4);
+        assert_eq!(tail_human.matched_turns, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_codex_honest_status_stop_signal_top_level_and_exclude_session() -> Result<()> {
+        let dir = tempdir()?;
+        let fake_home = dir.path().join("home");
+        let codex_dir = fake_home.join(".codex/sessions/2026/12/31");
+        fs::create_dir_all(&codex_dir)?;
+        let old_iso = "2026-12-01T10:00:00Z";
+        let now_iso = chrono::Utc::now().to_rfc3339();
+
+        // Session 1: Codex turn_aborted -> interrupted
+        fs::write(
+            codex_dir.join("rollout-aborted.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"id\":\"cdx-abort\",\"cwd\":\"/Users/demo/myproj\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Run big refactor\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"type\":\"turn_aborted\",\"reason\":\"user_cancelled\"}}}}\n"
+            ),
+        )?;
+
+        // Session 2: Codex open tool call without output (stale -> interrupted + open_tool_call)
+        fs::write(
+            codex_dir.join("rollout-opentool.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"id\":\"cdx-opentool\",\"cwd\":\"/Users/demo/myproj\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Run checks\"}}}}\n\
+                 {{\"type\":\"response_item\",\"timestamp\":\"{old_iso}\",\"payload\":{{\"type\":\"function_call\",\"call_id\":\"call_99\",\"name\":\"shell\",\"arguments\":\"{{}}\"}}}}\n"
+            ),
+        )?;
+
+        // Session 3: Codex subagent child
+        fs::write(
+            codex_dir.join("rollout-child.jsonl"),
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"id\":\"cdx-child\",\"parent_thread_id\":\"cdx-abort\",\"cwd\":\"/Users/demo/myproj\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Subagent helper\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"Done\"}}}}\n\
+                 {{\"type\":\"event_msg\",\"timestamp\":\"{now_iso}\",\"payload\":{{\"type\":\"task_complete\"}}}}\n"
+            ),
+        )?;
+
+        let store = SessionStore::open_or_create(&dir.path().join("sessions"))?;
+        store.index_all_in_home(&SessionDiscoverConfig::default(), &fake_home)?;
+
+        let all = store.list_recent(&SessionListRequest::default())?;
+        let abort_hit = all.iter().find(|s| s.session_id == "cdx-abort").unwrap();
+        assert_eq!(abort_hit.status.as_deref(), Some("interrupted"));
+        assert_eq!(abort_hit.stop_signal.as_deref(), Some("interrupted"));
+        assert_eq!(abort_hit.last_turn_role.as_deref(), Some("human"));
+
+        let open_hit = all.iter().find(|s| s.session_id == "cdx-opentool").unwrap();
+        assert_eq!(open_hit.status.as_deref(), Some("interrupted"));
+        assert_eq!(open_hit.stop_signal.as_deref(), Some("open_tool_call"));
+        assert_eq!(open_hit.last_turn_role.as_deref(), Some("assistant"));
+
+        let child_hit = all.iter().find(|s| s.session_id == "cdx-child").unwrap();
+        assert!(child_hit.is_subagent);
+        assert_eq!(child_hit.status.as_deref(), Some("completed"));
+        assert_eq!(child_hit.stop_signal.as_deref(), Some("completed"));
+
+        // --top-level-only excludes cdx-child
+        let top_only = store.list_recent(&SessionListRequest {
+            top_level_only: true,
+            ..Default::default()
+        })?;
+        assert!(!top_only.iter().any(|s| s.session_id == "cdx-child"));
+        assert_eq!(top_only.len(), 2);
+
+        // --exclude-session excludes cdx-abort
+        let excl = store.list_recent(&SessionListRequest {
+            top_level_only: true,
+            exclude_session: Some("codex::cdx-abort".to_owned()),
+            ..Default::default()
+        })?;
+        assert_eq!(excl.len(), 1);
+        assert_eq!(excl[0].session_id, "cdx-opentool");
         Ok(())
     }
 }

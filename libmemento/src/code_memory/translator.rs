@@ -21,7 +21,8 @@ use std::collections::HashMap;
 #[cfg(feature = "onnx")]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "onnx")]
 use anyhow::Context;
@@ -59,6 +60,14 @@ pub trait QueryTranslator: Send + Sync {
     /// Returns `Ok(Some(english))` when `query` is non-English and was translated,
     /// or `Ok(None)` when `query` is already English or translation is disabled.
     fn translate_to_english(&self, query: &str) -> Result<Option<String>>;
+    /// Immediately unload any loaded translation ONNX sessions from RAM.
+    fn unload(&self) -> bool {
+        false
+    }
+    /// Unload translation ONNX sessions if idle for at least `max_idle`.
+    fn unload_if_idle(&self, _max_idle: Duration) -> bool {
+        false
+    }
 }
 
 fn latin_detector() -> &'static whatlang::Detector {
@@ -2608,6 +2617,7 @@ pub struct OnnxMarianTranslator {
     models: Mutex<HashMap<String, LoadedMarian>>,
     #[cfg(feature = "onnx")]
     cache: Mutex<HashMap<String, String>>,
+    last_used: Mutex<Option<Instant>>,
 }
 
 impl OnnxMarianTranslator {
@@ -2628,7 +2638,50 @@ impl OnnxMarianTranslator {
             models: Mutex::new(HashMap::new()),
             #[cfg(feature = "onnx")]
             cache: Mutex::new(HashMap::new()),
+            last_used: Mutex::new(None),
         }
+    }
+
+    pub fn unload_models(&self) -> bool {
+        #[cfg(feature = "onnx")]
+        {
+            let had = self
+                .models
+                .lock()
+                .ok()
+                .map(|mut g| {
+                    let was = !g.is_empty();
+                    g.clear();
+                    was
+                })
+                .unwrap_or(false);
+            if had {
+                if let Ok(mut lu) = self.last_used.lock() {
+                    *lu = None;
+                }
+            }
+            had
+        }
+        #[cfg(not(feature = "onnx"))]
+        {
+            false
+        }
+    }
+
+    pub fn unload_models_if_idle(&self, max_idle: Duration) -> bool {
+        if max_idle.is_zero() {
+            return false;
+        }
+        let is_idle = self
+            .last_used
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() >= max_idle);
+        if !is_idle {
+            return false;
+        }
+        self.unload_models()
     }
 
     #[cfg(feature = "onnx")]
@@ -2822,6 +2875,9 @@ impl QueryTranslator for OnnxMarianTranslator {
                 .expect("translator loaded")
                 .translate(&shielded)?;
             drop(models_guard);
+            if let Ok(mut lu) = self.last_used.lock() {
+                *lu = Some(Instant::now());
+            }
 
             let restored = restore_tech_tokens(&raw_translated, &placeholders);
             let mut translated = fix_leading_interrogative_as(normalized, &restored);
@@ -2853,6 +2909,14 @@ impl QueryTranslator for OnnxMarianTranslator {
             Ok(Some(translated))
         }
     }
+
+    fn unload(&self) -> bool {
+        self.unload_models()
+    }
+
+    fn unload_if_idle(&self, max_idle: Duration) -> bool {
+        self.unload_models_if_idle(max_idle)
+    }
 }
 
 /// No-op translator for unit tests or `MEMENTO_TRANSLATE_DISABLE=1`.
@@ -2872,6 +2936,37 @@ impl QueryTranslator for DisabledTranslator {
     }
 }
 
+static SHARED_TRANSLATORS: OnceLock<RwLock<HashMap<String, Arc<OnnxMarianTranslator>>>> =
+    OnceLock::new();
+
+pub fn unload_all_shared_translators() -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_TRANSLATORS.get() {
+        if let Ok(guard) = reg.read() {
+            for tr in guard.values() {
+                if tr.unload_models() {
+                    unloaded.push(tr.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
+}
+
+pub fn unload_idle_shared_translators(max_idle: Duration) -> Vec<String> {
+    let mut unloaded = Vec::new();
+    if let Some(reg) = SHARED_TRANSLATORS.get() {
+        if let Ok(guard) = reg.read() {
+            for tr in guard.values() {
+                if tr.unload_models_if_idle(max_idle) {
+                    unloaded.push(tr.model_id().to_owned());
+                }
+            }
+        }
+    }
+    unloaded
+}
+
 pub fn default_translator(code_dir: &Path) -> Arc<dyn QueryTranslator> {
     if is_translate_disabled_env() {
         return Arc::new(DisabledTranslator);
@@ -2883,10 +2978,13 @@ pub fn default_translator(code_dir: &Path) -> Arc<dyn QueryTranslator> {
             .unwrap_or_else(|_| DEFAULT_ROMANCE_REPO.to_owned()),
         cache_dir.display()
     );
-    static SHARED_TRANSLATORS: OnceLock<Mutex<HashMap<String, Arc<OnnxMarianTranslator>>>> =
-        OnceLock::new();
-    let registry = SHARED_TRANSLATORS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = registry.lock() {
+    let registry = SHARED_TRANSLATORS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = registry.read() {
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+    }
+    if let Ok(mut guard) = registry.write() {
         return guard
             .entry(key)
             .or_insert_with(|| Arc::new(OnnxMarianTranslator::new(cache_dir)))

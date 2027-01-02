@@ -86,6 +86,7 @@ pub struct VaultConfig {
     /// Optional additional Obsidian / Aginus vault roots
     #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default)]
     pub vault_sync_config: String,
     #[serde(default)]
     pub index_db: Option<String>,

@@ -13,15 +13,24 @@ pub struct PreflightArgs {
     /// Optional repository name to prioritize (e.g. memento, aginus)
     #[arg(long)]
     pub repo: Option<String>,
-    /// Strict token budget for the packed context block (300-8000)
+    /// Strict token budget for the packed context block (80-8000)
     #[arg(long, default_value_t = 1500)]
     pub budget: usize,
+    /// Output format: markdown (default compact), json (structured lists), or both
+    #[arg(long)]
+    pub format: Option<String>,
     /// Exclude structural code symbols from preflight
     #[arg(long, default_value_t = false)]
     pub no_code: bool,
     /// Exclude vault notes from preflight
     #[arg(long, default_value_t = false)]
     pub no_vault: bool,
+    /// Exclude subagent sessions from recent sessions
+    #[arg(long, visible_alias = "exclude-subagents", default_value_t = false)]
+    pub top_level_only: bool,
+    /// Exclude a specific session ID (e.g. current session) to prevent self-echo
+    #[arg(long = "exclude-session")]
+    pub exclude_session: Option<String>,
     /// Include full structured JSON arrays in addition to compact prompt_block
     #[arg(long, default_value_t = false)]
     pub verbose: bool,
@@ -123,6 +132,18 @@ pub enum ModelsSubcommand {
         #[arg(long, short = 'y', default_value_t = false)]
         yes: bool,
         /// Stream NDJSON progress events (`plan`, `file_start`, `progress`, `file_done`, `complete`)
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Remove obsolete or non-default cached local models from disk
+    Prune {
+        /// Preview which cached model directories would be removed without deleting files
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Explicit non-interactive confirmation flag
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        /// Emit machine-readable JSON
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -313,17 +334,85 @@ pub async fn run_models(cmd: ModelsSubcommand) -> Result<()> {
             if !dry_run && client::endpoint_exists() {
                 if let Ok(Ok(raw)) = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    client::post("/code/backfill", "{}"),
+                    client::post("/v1/code/backfill", "{}"),
                 )
                 .await
                 {
                     if !as_json {
                         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                             if let Some(w) = val.get("warning").and_then(Value::as_str) {
-                                eprintln!("Aviso: {w}");
+                                eprintln!("Warning: {w}");
                             }
                         }
                     }
+                }
+            }
+            Ok(())
+        }
+        ModelsSubcommand::Prune {
+            dry_run,
+            yes,
+            json: as_json,
+        } => {
+            use std::io::{IsTerminal, Write};
+
+            if !dry_run && !yes {
+                let preview =
+                    libmemento::code_memory::models::prune_unused_models(&cache_dir, true)?;
+                if preview.pruned.is_empty() {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&preview)?);
+                    } else {
+                        println!("No unused cached models to prune in {}.", preview.cache_dir);
+                    }
+                    return Ok(());
+                }
+                if !std::io::stdin().is_terminal() {
+                    bail!(
+                        "confirmation required to prune {} unused model(s) (~{:.1} MB); re-run with --yes (or --dry-run to preview)",
+                        preview.pruned_count,
+                        preview.freed_bytes as f64 / 1_048_576.0
+                    );
+                }
+                eprint!(
+                    "Remove {} unused model cache(s) (~{:.1} MB) from {}? [y/N] ",
+                    preview.pruned_count,
+                    preview.freed_bytes as f64 / 1_048_576.0,
+                    preview.cache_dir
+                );
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                let norm = answer.trim().to_ascii_lowercase();
+                if !matches!(norm.as_str(), "y" | "yes") {
+                    bail!("prune cancelled by user");
+                }
+            }
+            let report = libmemento::code_memory::models::prune_unused_models(&cache_dir, dry_run)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+            if report.pruned.is_empty() {
+                println!("No unused cached models found in {}.", report.cache_dir);
+            } else {
+                println!(
+                    "{} {} unused model(s) ({:.1} MB):",
+                    if report.dry_run {
+                        "Would prune"
+                    } else {
+                        "Pruned"
+                    },
+                    report.pruned_count,
+                    report.freed_bytes as f64 / 1_048_576.0
+                );
+                for item in &report.pruned {
+                    println!(
+                        "  - {} ({:.1} MB) — {}",
+                        item.repo_id,
+                        item.bytes as f64 / 1_048_576.0,
+                        item.path
+                    );
                 }
             }
             Ok(())
@@ -441,6 +530,9 @@ pub enum CodeSubcommand {
     },
     /// List indexed code repositories
     Repos {
+        /// Include per-file fingerprints and file_symbol_counts maps (omitted by default)
+        #[arg(long, default_value_t = false)]
+        verbose: bool,
         /// Emit raw daemon JSON
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -492,6 +584,15 @@ pub enum SessionsSubcommand {
         /// Only include child sessions of this parent session ID
         #[arg(long)]
         parent: Option<String>,
+        /// Exclude subagent child sessions
+        #[arg(long, visible_alias = "exclude-subagents", default_value_t = false)]
+        top_level_only: bool,
+        /// Exclude a specific session ID (e.g. active session)
+        #[arg(long = "exclude-session")]
+        exclude_session: Option<String>,
+        /// Filter turns/sessions by author kind (human, assistant, tool, system, synthetic)
+        #[arg(long = "author-kind")]
+        author_kind: Vec<String>,
         /// Max sessions to return
         #[arg(short, long, default_value_t = 8)]
         limit: usize,
@@ -519,6 +620,12 @@ pub enum SessionsSubcommand {
         /// Only include child sessions of this parent session ID
         #[arg(long)]
         parent: Option<String>,
+        /// Exclude subagent child sessions
+        #[arg(long, visible_alias = "exclude-subagents", default_value_t = false)]
+        top_level_only: bool,
+        /// Exclude a specific session ID
+        #[arg(long = "exclude-session")]
+        exclude_session: Option<String>,
         /// Exclude archived sessions
         #[arg(long, default_value_t = false)]
         hide_archived: bool,
@@ -539,6 +646,12 @@ pub enum SessionsSubcommand {
         /// Return only turns after this 1-based turn index (for live tailing)
         #[arg(long = "after-turn")]
         after_turn: Option<usize>,
+        /// Return the last N turns directly (alias: --last)
+        #[arg(long, visible_alias = "last")]
+        tail: Option<usize>,
+        /// Filter turns server-side by author kind (human, assistant, tool, system, synthetic)
+        #[arg(long = "author-kind")]
+        author_kind: Vec<String>,
         /// Max turns to return per page (1..=100)
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
@@ -612,6 +725,11 @@ fn resolve_cli_session_and_client() -> (String, String) {
     (format!("cli-pid{}", std::process::id()), client)
 }
 
+fn warning_message(w: &Value) -> Option<&str> {
+    w.as_str()
+        .or_else(|| w.get("message").and_then(Value::as_str))
+}
+
 pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
     let (session_id, client) = resolve_cli_session_and_client();
     let bm25_only = libmemento::code_memory::models::is_no_download_mode();
@@ -619,14 +737,17 @@ pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
         "task": args.task,
         "repo": args.repo,
         "token_budget": args.budget,
+        "format": args.format,
         "include_code": !args.no_code,
         "include_vault": !args.no_vault,
         "bm25_only": bm25_only,
+        "top_level_only": args.top_level_only,
+        "exclude_session": args.exclude_session,
         "verbose": args.verbose,
         "session_id": session_id,
         "client": client,
     });
-    let raw = client::post("/ops/preflight", &payload.to_string()).await?;
+    let raw = client::post("/v1/preflight", &payload.to_string()).await?;
     if args.json {
         println!("{raw}");
         return Ok(());
@@ -636,7 +757,8 @@ pub async fn run_preflight(args: PreflightArgs) -> Result<()> {
         print!("{block}");
     }
     let est = val
-        .get("estimated_tokens")
+        .get("prompt_block_tokens")
+        .or_else(|| val.get("estimated_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let budget = val
@@ -657,7 +779,7 @@ pub async fn run_diagnose(args: DiagnoseArgs) -> Result<()> {
         "session_id": session_id,
         "client": client,
     });
-    let raw = client::post("/ops/diagnose", &payload.to_string()).await?;
+    let raw = client::post("/v1/ops/diagnose", &payload.to_string()).await?;
     if args.json {
         println!("{raw}");
         return Ok(());
@@ -726,7 +848,7 @@ pub async fn run_remember(args: RememberArgs) -> Result<()> {
         "tags": args.tags,
         "fingerprint": args.fingerprint,
     });
-    let raw = client::post("/ops/remember", &payload.to_string()).await?;
+    let raw = client::post("/v1/ops/remember", &payload.to_string()).await?;
     if args.json {
         println!("{raw}");
         return Ok(());
@@ -777,7 +899,7 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
                 "offset": offset,
                 "limit": limit,
             });
-            let raw = client::post("/ops/list", &payload.to_string()).await?;
+            let raw = client::post("/v1/ops/list", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -814,7 +936,7 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
                 "include_superseded": false,
                 "limit": limit,
             });
-            let raw = client::post("/ops/search", &payload.to_string()).await?;
+            let raw = client::post("/v1/ops/search", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -839,7 +961,7 @@ pub async fn run_ops(cmd: OpsSubcommand) -> Result<()> {
             Ok(())
         }
         OpsSubcommand::Stats { json: as_json } => {
-            let raw = client::get("/ops/stats").await?;
+            let raw = client::get("/v1/ops/stats").await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -954,7 +1076,8 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 for ws in ws_roots {
                     let canonical = ws.canonicalize().unwrap_or(ws);
                     let payload = json!({ "path": canonical.display().to_string() });
-                    let raw = client::post("/code/index-workspace", &payload.to_string()).await?;
+                    let raw =
+                        client::post("/v1/code/index-workspace", &payload.to_string()).await?;
                     if as_json {
                         println!("{raw}");
                     } else {
@@ -977,7 +1100,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     let canonical = single.canonicalize().unwrap_or(single);
                     let payload =
                         json!({ "path": canonical.display().to_string(), "repo": Value::Null });
-                    let raw = client::post("/code/index", &payload.to_string()).await?;
+                    let raw = client::post("/v1/code/index", &payload.to_string()).await?;
                     if as_json {
                         println!("{raw}");
                     } else {
@@ -1014,7 +1137,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 let payload = json!({
                     "path": canonical.display().to_string(),
                 });
-                let raw = client::post("/code/index-workspace", &payload.to_string()).await?;
+                let raw = client::post("/v1/code/index-workspace", &payload.to_string()).await?;
                 if as_json {
                     println!("{raw}");
                     return Ok(());
@@ -1054,7 +1177,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 "path": canonical.display().to_string(),
                 "repo": repo,
             });
-            let raw = client::post("/code/index", &payload.to_string()).await?;
+            let raw = client::post("/v1/code/index", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1103,7 +1226,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 "session_id": session_id,
                 "client": client,
             });
-            let raw = client::post("/code/search", &payload.to_string()).await?;
+            let raw = client::post("/v1/code/search", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1111,8 +1234,8 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
             if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
-                for w in warnings.iter().filter_map(Value::as_str) {
-                    eprintln!("Aviso: {w}");
+                for w in warnings.iter().filter_map(warning_message) {
+                    eprintln!("Warning: {w}");
                 }
             }
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
@@ -1127,7 +1250,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                     let notice = val
                         .get("notice")
                         .and_then(Value::as_str)
-                        .unwrap_or("nada confiável encontrado");
+                        .unwrap_or("no reliable matches found");
                     println!("{notice} ({took:.2} ms)");
                 }
                 return Ok(());
@@ -1229,7 +1352,7 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
                 "session_id": session_id,
                 "client": client,
             });
-            let raw = client::post("/code/graph", &payload.to_string()).await?;
+            let raw = client::post("/v1/code/graph", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1257,8 +1380,16 @@ pub async fn run_code(cmd: CodeSubcommand) -> Result<()> {
             }
             Ok(())
         }
-        CodeSubcommand::Repos { json: as_json } => {
-            let raw = client::get("/code/repos").await?;
+        CodeSubcommand::Repos {
+            verbose,
+            json: as_json,
+        } => {
+            let endpoint = if verbose {
+                "/v1/code/repos?include_files=true"
+            } else {
+                "/v1/code/repos"
+            };
+            let raw = client::get(endpoint).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1334,7 +1465,7 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 "vault_roots": v_paths,
                 "sources": srcs,
             });
-            let raw = client::post("/sessions/index", &payload.to_string()).await?;
+            let raw = client::post("/v1/sessions/index", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1365,6 +1496,9 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             since,
             working,
             parent,
+            top_level_only,
+            exclude_session,
+            author_kind,
             limit,
             json: as_json,
         } => {
@@ -1378,9 +1512,12 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 "since": since,
                 "working_only": working,
                 "parent": parent,
+                "top_level_only": top_level_only,
+                "exclude_session": exclude_session,
+                "author_kind": if author_kind.is_empty() { Value::Null } else { json!(author_kind) },
                 "limit": limit,
             });
-            let raw = client::post("/sessions/search", &payload.to_string()).await?;
+            let raw = client::post("/v1/sessions/search", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1389,12 +1526,12 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
             let hits = val["hits"].as_array().cloned().unwrap_or_default();
             if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
-                for w in warnings.iter().filter_map(Value::as_str) {
-                    eprintln!("Aviso: {w}");
+                for w in warnings.iter().filter_map(warning_message) {
+                    eprintln!("Warning: {w}");
                 }
             }
             if let Some(notice) = val["notice"].as_str() {
-                println!("> Aviso: {notice}");
+                println!("> Warning: {notice}");
             }
             println!("Agent & Bot Sessions ({}, {:.2} ms):", hits.len(), took);
             for (idx, hit) in hits.iter().enumerate() {
@@ -1442,6 +1579,8 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             agent,
             working,
             parent,
+            top_level_only,
+            exclude_session,
             hide_archived,
             limit,
             offset,
@@ -1454,11 +1593,13 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
                 "agent": agent,
                 "working_only": working,
                 "parent": parent,
+                "top_level_only": top_level_only,
+                "exclude_session": exclude_session,
                 "include_archived": !hide_archived,
                 "limit": limit,
                 "offset": offset,
             });
-            let raw = client::post("/sessions/list", &payload.to_string()).await?;
+            let raw = client::post("/v1/sessions/list", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1466,8 +1607,8 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             let val: Value = serde_json::from_str(&raw)?;
             let took = val["took_ms"].as_f64().unwrap_or(0.0);
             if let Some(warnings) = val.get("warnings").and_then(Value::as_array) {
-                for w in warnings.iter().filter_map(Value::as_str) {
-                    eprintln!("Aviso: {w}");
+                for w in warnings.iter().filter_map(warning_message) {
+                    eprintln!("Warning: {w}");
                 }
             }
             let sessions = val["sessions"].as_array().cloned().unwrap_or_default();
@@ -1504,6 +1645,8 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
         SessionsSubcommand::Show {
             id,
             after_turn,
+            tail,
+            author_kind,
             limit,
             max_chars,
             json: as_json,
@@ -1511,10 +1654,12 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             let payload = json!({
                 "id": id,
                 "after_turn": after_turn,
+                "tail": tail,
+                "author_kind": if author_kind.is_empty() { Value::Null } else { json!(author_kind) },
                 "limit": limit,
                 "max_chars": max_chars,
             });
-            let raw = client::post("/sessions/show", &payload.to_string()).await?;
+            let raw = client::post("/v1/sessions/show", &payload.to_string()).await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());
@@ -1575,7 +1720,7 @@ pub async fn run_sessions(cmd: SessionsSubcommand) -> Result<()> {
             Ok(())
         }
         SessionsSubcommand::Stats { json: as_json } => {
-            let raw = client::get("/sessions/stats").await?;
+            let raw = client::get("/v1/sessions/stats").await?;
             if as_json {
                 println!("{raw}");
                 return Ok(());

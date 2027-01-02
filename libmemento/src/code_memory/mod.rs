@@ -267,6 +267,61 @@ pub struct ProjectDiskStat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSummary {
+    pub repo: String,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    pub symbol_count: usize,
+    pub file_count: usize,
+    pub indexed_at: i64,
+    pub redaction_rule_version: u32,
+    #[serde(default)]
+    pub vectors_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_vector_count: Option<usize>,
+}
+
+impl From<RepoMeta> for RepoSummary {
+    fn from(m: RepoMeta) -> Self {
+        Self {
+            repo: m.repo,
+            root: m.root,
+            git_head: m.git_head,
+            symbol_count: m.symbol_count,
+            file_count: m.file_count,
+            indexed_at: m.indexed_at,
+            redaction_rule_version: m.redaction_rule_version,
+            vectors_incomplete: m.vectors_incomplete,
+            expected_vector_count: m.expected_vector_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeUnloadReport {
+    pub unloaded_models: Vec<String>,
+    pub vectors_evicted_bytes: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeHitSignals {
+    pub bm25: f64,
+    pub dense: f64,
+    pub exact_match: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_reasons: Vec<String>,
+}
+
+fn default_untrusted_code_trust() -> String {
+    "untrusted_code".to_owned()
+}
+
+fn default_confidence_none() -> String {
+    "none".to_owned()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodeHit {
     pub repo: String,
     pub file_path: String,
@@ -280,6 +335,10 @@ pub struct CodeHit {
     pub doc: String,
     pub line_start: usize,
     pub line_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_line_start: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_line_end: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_test: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -287,6 +346,12 @@ pub struct CodeHit {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_tests: Vec<String>,
     pub score: f64,
+    #[serde(default = "default_confidence_none")]
+    pub confidence_tier: String,
+    #[serde(default)]
+    pub signals: CodeHitSignals,
+    #[serde(default = "default_untrusted_code_trust")]
+    pub trust_level: String,
     /// Masked source code snippet (up to ~40 lines) populated for top hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
@@ -329,6 +394,12 @@ pub struct CodeSearchOutcome {
     pub hits: Vec<CodeHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texts: Vec<TextHit>,
+    #[serde(default)]
+    pub matches: usize,
+    #[serde(default = "default_confidence_none")]
+    pub confidence_tier: String,
+    #[serde(default = "default_untrusted_code_trust")]
+    pub trust_level: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -380,13 +451,13 @@ fn format_backfill_warning(repos: &[String]) -> Option<String> {
         repos.join(", ")
     } else {
         format!(
-            "{} (+{} outros)",
+            "{} (+{} more)",
             repos[..3].join(", "),
             repos.len().saturating_sub(3)
         )
     };
     Some(format!(
-        "gerando vetores semânticos em segundo plano para {sample} (busca híbrida ficará completa ao terminar)"
+        "generating semantic vectors in background for {sample} (hybrid search will complete shortly)"
     ))
 }
 
@@ -762,6 +833,7 @@ impl RefreshWorker {
             let vec_snap = {
                 let Ok(mut g) = inner.lock() else { return };
                 let _ = g.reader.reload();
+                g.vectors.ensure_loaded(dir);
                 g.vectors.delete_file_keys(&deleted_keys);
                 if !new_vectors.is_empty() {
                     g.vectors.upsert_entries(new_vectors);
@@ -1173,12 +1245,95 @@ impl CodeStore {
         collect_repo_warnings(&guard.repos, repo)
     }
 
+    /// Immediately release loaded ML weights (GGUF/ONNX) and evict in-RAM vector entries
+    /// (reloaded transparently from `vectors.bin` on the next query) to stay <= 150 MB idle.
+    pub fn unload_runtime_resources(&self) -> RuntimeUnloadReport {
+        let mut unloaded = Vec::new();
+        if self.embedder.unload() {
+            unloaded.push(self.embedder.model_id().to_owned());
+        }
+        if self.translator.unload() {
+            unloaded.push(self.translator.model_id().to_owned());
+        }
+        if self.reranker.unload() {
+            unloaded.push(self.reranker.model_id().to_owned());
+        }
+        for m in embedder::unload_all_shared_embedders() {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        for m in translator::unload_all_shared_translators() {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        for m in reranker::unload_all_shared_rerankers() {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        let vectors_evicted_bytes = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| g.vectors.evict_from_ram())
+            .unwrap_or(0);
+        RuntimeUnloadReport {
+            unloaded_models: unloaded,
+            vectors_evicted_bytes,
+        }
+    }
+
+    /// Unload ML models and in-RAM vector entries that have been idle for at least `max_idle`.
+    pub fn unload_if_idle(&self, max_idle: Duration) -> RuntimeUnloadReport {
+        if max_idle.is_zero() || self.active_queries.load(Ordering::Acquire) > 0 {
+            return RuntimeUnloadReport::default();
+        }
+        let mut unloaded = Vec::new();
+        if self.embedder.unload_if_idle(max_idle) {
+            unloaded.push(self.embedder.model_id().to_owned());
+        }
+        if self.translator.unload_if_idle(max_idle) {
+            unloaded.push(self.translator.model_id().to_owned());
+        }
+        if self.reranker.unload_if_idle(max_idle) {
+            unloaded.push(self.reranker.model_id().to_owned());
+        }
+        for m in embedder::unload_idle_shared_embedders(max_idle) {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        for m in translator::unload_idle_shared_translators(max_idle) {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        for m in reranker::unload_idle_shared_rerankers(max_idle) {
+            if !unloaded.contains(&m) {
+                unloaded.push(m);
+            }
+        }
+        let vectors_evicted_bytes = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| g.vectors.evict_if_idle(max_idle))
+            .unwrap_or(0);
+        RuntimeUnloadReport {
+            unloaded_models: unloaded,
+            vectors_evicted_bytes,
+        }
+    }
+
     /// Check whether the targeted repository (or any repository when `repo` is `None`)
-    /// currently has at least one dense vector in memory.
+    /// currently has at least one dense vector (reloading from `vectors.bin` if evicted).
     fn has_target_vectors(&self, repo: Option<&str>) -> bool {
-        let Ok(guard) = self.inner.lock() else {
+        let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
+        guard.vectors.ensure_loaded(&self.dir);
         if guard.vectors.is_empty() {
             return false;
         }
@@ -1202,9 +1357,10 @@ impl CodeStore {
         let model_id = self.embedder.model_id().to_owned();
 
         let candidates: Vec<(String, String, PathBuf)> = {
-            let Ok(guard) = self.inner.lock() else {
+            let Ok(mut guard) = self.inner.lock() else {
                 return Vec::new();
             };
+            guard.vectors.ensure_loaded(&self.dir);
             let wanted = wanted_raw.map(|raw| {
                 resolve_repo_key(&guard.repos, raw).unwrap_or_else(|| raw.to_lowercase())
             });
@@ -1274,7 +1430,8 @@ impl CodeStore {
                         let (still_needed, existing_ids) = inner
                             .lock()
                             .ok()
-                            .and_then(|g| {
+                            .and_then(|mut g| {
+                                g.vectors.ensure_loaded(&dir);
                                 let m = g.repos.get(&repo_key)?;
                                 let needed = repo_needs_vector_backfill(
                                     m,
@@ -1410,6 +1567,7 @@ impl CodeStore {
                             let Ok(mut g) = inner.lock() else {
                                 continue;
                             };
+                            g.vectors.ensure_loaded(&dir);
                             let before_count = g.vectors.repo_vector_count(&repo_key);
                             g.vectors.retain_repo_ids(&repo_key, &valid_ids);
                             if !new_entries.is_empty() {
@@ -1924,6 +2082,9 @@ impl CodeStore {
             }
             let mut vectors_dirty =
                 !deleted_vector_keys.is_empty() || !vector_entries_to_upsert.is_empty();
+            if vectors_dirty || repo_updates.iter().any(|(_, m)| m.is_none()) {
+                guard.vectors.ensure_loaded(&self.dir);
+            }
             for (rk, meta_opt) in repo_updates {
                 match meta_opt {
                     Some(meta) => {
@@ -2262,6 +2423,7 @@ impl CodeStore {
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
         guard.reader.reload()?;
 
+        guard.vectors.ensure_loaded(&self.dir);
         guard.vectors.delete_file_keys(&deleted_keys);
         if !new_vectors.is_empty() {
             guard.vectors.upsert_entries(new_vectors);
@@ -2550,11 +2712,24 @@ impl CodeStore {
         outcome.texts = self
             .texts
             .search(&wordings, repo_name.as_deref(), count, relaxed)?;
+        outcome.matches = outcome.hits.len() + outcome.texts.len();
+        if outcome.matches == 0 {
+            outcome.confidence_tier = "none".to_owned();
+        } else if outcome.confidence_tier.is_empty() || outcome.confidence_tier == "none" {
+            outcome.confidence_tier = if outcome.low_confidence {
+                "low".to_owned()
+            } else {
+                "medium".to_owned()
+            };
+        }
+        if outcome.trust_level.is_empty() {
+            outcome.trust_level = default_untrusted_code_trust();
+        }
         if texts_only && outcome.texts.is_empty() {
             outcome.notice = Some(if self.texts.is_reindexing() {
-                "textos sendo reindexados".to_owned()
+                "texts are being reindexed".to_owned()
             } else {
-                "nenhum texto encontrado".to_owned()
+                "no matching text files found".to_owned()
             });
         }
         if let Some(timings) = outcome.timings.as_mut() {
@@ -2693,10 +2868,13 @@ impl CodeStore {
         timings.embed_query_ms = emb_orig_ms + t_emb_en.elapsed().as_secs_f64() * 1000.0;
         drop(query_priority);
 
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("code store lock poisoned"))?;
+        if query_vec.is_some() || en_query_vec.is_some() {
+            guard.vectors.ensure_loaded(&self.dir);
+        }
         let mut warnings = collect_repo_warnings(&guard.repos, repo);
         if let Some(model_warn) = self.embedder.missing_model_warning() {
             if !warnings.contains(&model_warn) {
@@ -2704,9 +2882,9 @@ impl CodeStore {
             }
         } else if opts.bm25_only {
             let bm25_warn = if let Some(var) = models::active_no_download_var() {
-                format!("modo somente BM25 (busca semântica desativada por {var}=1)")
+                format!("BM25-only mode (semantic search disabled by {var}=1)")
             } else {
-                "modo somente BM25 (busca semântica desativada para esta consulta)".to_owned()
+                "BM25-only mode (semantic search disabled for this query)".to_owned()
             };
             if !warnings.contains(&bm25_warn) {
                 warnings.push(bm25_warn);
@@ -2722,9 +2900,12 @@ impl CodeStore {
             return Ok(CodeSearchOutcome {
                 texts: Vec::new(),
                 hits: Vec::new(),
+                matches: 0,
+                confidence_tier: "none".to_owned(),
+                trust_level: default_untrusted_code_trust(),
                 warnings,
                 low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
+                notice: Some("no reliable matches found".to_owned()),
                 translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
@@ -2755,9 +2936,12 @@ impl CodeStore {
             return Ok(CodeSearchOutcome {
                 texts: Vec::new(),
                 hits: Vec::new(),
+                matches: 0,
+                confidence_tier: "none".to_owned(),
+                trust_level: default_untrusted_code_trust(),
                 warnings,
                 low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
+                notice: Some("no reliable matches found".to_owned()),
                 translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
@@ -2880,9 +3064,12 @@ impl CodeStore {
             return Ok(CodeSearchOutcome {
                 texts: Vec::new(),
                 hits: Vec::new(),
+                matches: 0,
+                confidence_tier: "none".to_owned(),
+                trust_level: default_untrusted_code_trust(),
                 warnings,
                 low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
+                notice: Some("no reliable matches found".to_owned()),
                 translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
@@ -3302,9 +3489,12 @@ impl CodeStore {
             return Ok(CodeSearchOutcome {
                 texts: Vec::new(),
                 hits: Vec::new(),
+                matches: 0,
+                confidence_tier: "none".to_owned(),
+                trust_level: default_untrusted_code_trust(),
                 warnings,
                 low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
+                notice: Some("no reliable matches found".to_owned()),
                 translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
@@ -3949,16 +4139,17 @@ impl CodeStore {
                 return Ok(CodeSearchOutcome {
                     texts: Vec::new(),
                     hits: Vec::new(),
+                    matches: 0,
+                    confidence_tier: "none".to_owned(),
+                    trust_level: default_untrusted_code_trust(),
                     warnings,
                     low_confidence: true,
-                    notice: Some("nada confiável encontrado".to_owned()),
+                    notice: Some("no reliable matches found".to_owned()),
                     translated_query,
                     timings: opts.include_timings.then_some(timings),
                 });
             }
             low_confidence_fallback = true;
-            // When falling back purely on vector candidates (zero lexical overlap), order strictly
-            // by dense similarity so returned hits are the best vector matches.
             if best.matched_count == 0 && best.en_matched_count == 0 && dense_active {
                 cands.sort_by(|a, b| {
                     let sa = a.dense_sim.max(a.dense_en_sim);
@@ -3969,10 +4160,9 @@ impl CodeStore {
                 });
             }
             warnings.push(if limit <= 10 {
-                "baixa confiança: busca principal sem correspondência forte; exibindo os 3 melhores candidatos"
-                    .to_owned()
+                "low confidence: no strong match; showing top 3 candidates".to_owned()
             } else {
-                "baixa confiança: busca principal sem correspondência forte".to_owned()
+                "low confidence: primary search found no strong match".to_owned()
             });
         }
 
@@ -4790,9 +4980,12 @@ impl CodeStore {
             return Ok(CodeSearchOutcome {
                 texts: Vec::new(),
                 hits: Vec::new(),
+                matches: 0,
+                confidence_tier: "none".to_owned(),
+                trust_level: default_untrusted_code_trust(),
                 warnings,
                 low_confidence: true,
-                notice: Some("nada confiável encontrado".to_owned()),
+                notice: Some("no reliable matches found".to_owned()),
                 translated_query,
                 timings: opts.include_timings.then_some(timings),
             });
@@ -4897,36 +5090,45 @@ impl CodeStore {
                 (2, 360, true)
             };
 
-            let (snippet, signature, doc) = if rank < effective_snippet_k {
-                let sym_name_tokens = token_set_for_text(&c.rec.qualified_name);
-                let snip = repo_root.as_deref().and_then(|root| {
-                    read_masked_snippet(
-                        root,
-                        &c.rec.file_path,
-                        c.rec.line_start,
-                        c.rec.line_end,
-                        &snippet_groups,
-                        &sym_name_tokens,
-                        max_lines,
-                        max_chars,
-                        tail_mode,
-                    )
-                });
-                if let Some(ref s) = snip {
-                    remaining_snip_budget = remaining_snip_budget.saturating_sub(s.len());
-                }
-                let (sig, doc) = if snip.is_some() {
-                    (String::new(), String::new())
+            let (snippet, snippet_line_start, snippet_line_end, signature, doc) =
+                if rank < effective_snippet_k {
+                    let sym_name_tokens = token_set_for_text(&c.rec.qualified_name);
+                    let snip_res = repo_root.as_deref().and_then(|root| {
+                        read_masked_snippet(
+                            root,
+                            &c.rec.file_path,
+                            c.rec.line_start,
+                            c.rec.line_end,
+                            &snippet_groups,
+                            &sym_name_tokens,
+                            max_lines,
+                            max_chars,
+                            tail_mode,
+                        )
+                    });
+                    let (snip, s_start, s_end) = match snip_res {
+                        Some((s, l1, l2)) => {
+                            remaining_snip_budget = remaining_snip_budget.saturating_sub(s.len());
+                            (Some(s), Some(l1), Some(l2))
+                        }
+                        None => (None, None, None),
+                    };
+                    let (sig, doc) = if snip.is_some() {
+                        (String::new(), String::new())
+                    } else {
+                        (
+                            crate::ops_memory::sanitize_untrusted_text(
+                                &crate::ops_memory::redact_secrets(&c.rec.signature).0,
+                            ),
+                            crate::ops_memory::sanitize_untrusted_text(
+                                &crate::ops_memory::redact_secrets(&c.rec.doc).0,
+                            ),
+                        )
+                    };
+                    (snip, s_start, s_end, sig, doc)
                 } else {
-                    (
-                        crate::ops_memory::redact_secrets(&c.rec.signature).0,
-                        crate::ops_memory::redact_secrets(&c.rec.doc).0,
-                    )
+                    (None, None, None, String::new(), String::new())
                 };
-                (snip, sig, doc)
-            } else {
-                (None, String::new(), String::new())
-            };
 
             let other_symbols = if rank < top_window {
                 other_symbols_by_file
@@ -4934,6 +5136,28 @@ impl CodeStore {
                     .unwrap_or_default()
             } else {
                 Vec::new()
+            };
+
+            let bm25_sig = c.lexical_score.max(c.lexical_score_en);
+            let dense_sig = f64::from(c.dense_sim.max(c.dense_en_sim));
+            let mut match_reasons: Vec<String> = Vec::new();
+            if c.exact_ident_match {
+                match_reasons.push("exact_symbol".to_owned());
+            }
+            if c.matched_count > 0 || c.en_matched_count > 0 {
+                match_reasons.push("lexical".to_owned());
+            }
+            if dense_sig > 0.0 {
+                match_reasons.push("semantic".to_owned());
+            }
+            let hit_tier = if low_confidence_fallback {
+                "low"
+            } else if c.exact_ident_match || (c.final_score >= 0.85 && rel_to_top1 >= 0.72) {
+                "high"
+            } else if c.final_score >= 0.42 {
+                "medium"
+            } else {
+                "low"
             };
 
             hits.push(CodeHit {
@@ -4947,10 +5171,20 @@ impl CodeStore {
                 doc,
                 line_start: c.rec.line_start,
                 line_end: c.rec.line_end,
+                snippet_line_start,
+                snippet_line_end,
                 is_test: c.rec.is_test,
                 callers,
                 related_tests,
                 score: (norm_score * 1000.0).round() / 1000.0,
+                confidence_tier: hit_tier.to_owned(),
+                signals: CodeHitSignals {
+                    bm25: (bm25_sig * 1000.0).round() / 1000.0,
+                    dense: (dense_sig * 1000.0).round() / 1000.0,
+                    exact_match: c.exact_ident_match,
+                    match_reasons,
+                },
+                trust_level: default_untrusted_code_trust(),
                 snippet,
                 other_symbols,
             });
@@ -4958,16 +5192,28 @@ impl CodeStore {
         timings.snippet_ms = t_snip.elapsed().as_secs_f64() * 1000.0;
         timings.total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
 
+        let overall_tier = if hits.is_empty() {
+            "none".to_owned()
+        } else if low_confidence_fallback {
+            "low".to_owned()
+        } else {
+            hits[0].confidence_tier.clone()
+        };
+        let match_count = hits.len();
+
         Ok(CodeSearchOutcome {
             texts: Vec::new(),
             hits,
+            matches: match_count,
+            confidence_tier: overall_tier,
+            trust_level: default_untrusted_code_trust(),
             warnings,
             low_confidence: low_confidence_fallback,
             notice: low_confidence_fallback.then(|| {
                 if limit <= 10 {
-                    "baixa confiança: exibindo os 3 melhores candidatos".to_owned()
+                    "low confidence: showing top 3 candidates".to_owned()
                 } else {
-                    "baixa confiança: busca principal sem correspondência forte".to_owned()
+                    "low confidence: primary search found no strong match".to_owned()
                 }
             }),
             translated_query,
@@ -5130,7 +5376,7 @@ fn read_masked_snippet(
     max_lines: usize,
     max_chars: usize,
     tail_mode: bool,
-) -> Option<String> {
+) -> Option<(String, usize, usize)> {
     let full_path = repo_root.join(rel_path);
     let bytes = fs::read(&full_path).ok()?;
     let content = String::from_utf8_lossy(&bytes);
@@ -5334,11 +5580,16 @@ fn read_masked_snippet(
 
     // Redact the full untruncated snippet block BEFORE capping line widths or total chars so
     // a long line (or multi-line table / XML block) never loses a closing quote before masking.
+    // Preserve blank lines inside small contiguous windows (<= 12 lines) so line numbering never
+    // silently skips lines (e.g. L232..L236 dropping blank line 233).
+    let preserve_blanks = complete_fn && selected_lines.len() <= 12;
     let mut raw_block = String::new();
     let mut prev_idx: Option<usize> = None;
+    let mut actual_first_line: Option<usize> = None;
+    let mut actual_last_line: Option<usize> = None;
     for idx in selected_lines {
         let raw_line = lines[idx];
-        if raw_line.trim().is_empty() {
+        if raw_line.trim().is_empty() && !preserve_blanks {
             continue;
         }
         if let Some(prev) = prev_idx {
@@ -5346,21 +5597,37 @@ fn read_masked_snippet(
                 raw_block.push_str("  ...\n");
             }
         }
-        let line_text = if raw_line.len() > min_indent && raw_line.is_char_boundary(min_indent) {
+        let line_text = if raw_line.trim().is_empty() {
+            ""
+        } else if raw_line.len() > min_indent && raw_line.is_char_boundary(min_indent) {
             &raw_line[min_indent..]
         } else {
             raw_line.trim_start()
         };
-        raw_block.push_str(&format!("{}: {}\n", idx + 1, line_text));
+        let line_num = idx + 1;
+        if actual_first_line.is_none() {
+            actual_first_line = Some(line_num);
+        }
+        actual_last_line = Some(line_num);
+        raw_block.push_str(&format!("{line_num}: {line_text}\n"));
         prev_idx = Some(idx);
     }
-    let (redacted_block, _) = crate::ops_memory::redact_secrets(&raw_block);
+    let (redacted_block, _) =
+        crate::ops_memory::redact_secrets(&crate::ops_memory::sanitize_untrusted_text(&raw_block));
 
     let mut out = String::new();
+    let mut emitted_first: Option<usize> = None;
+    let mut emitted_last: Option<usize> = None;
     for line in redacted_block.lines() {
         let formatted = if line == "  ..." {
             "  ...\n".to_owned()
         } else if let Some((num, body)) = line.split_once(": ") {
+            if let Ok(n) = num.parse::<usize>() {
+                if emitted_first.is_none() {
+                    emitted_first = Some(n);
+                }
+                emitted_last = Some(n);
+            }
             let trimmed_line = if body.chars().count() > line_width_cap {
                 let mut cut: String = body.chars().take(line_width_cap - 1).collect();
                 cut.push('…');
@@ -5369,6 +5636,14 @@ fn read_masked_snippet(
                 body.to_owned()
             };
             format!("{num}: {trimmed_line}\n")
+        } else if let Some(num_only) = line.strip_suffix(':') {
+            if let Ok(n) = num_only.parse::<usize>() {
+                if emitted_first.is_none() {
+                    emitted_first = Some(n);
+                }
+                emitted_last = Some(n);
+            }
+            format!("{num_only}:\n")
         } else if line.chars().count() > line_width_cap {
             let mut cut: String = line.chars().take(line_width_cap - 1).collect();
             cut.push('…');
@@ -5382,7 +5657,15 @@ fn read_masked_snippet(
         }
         out.push_str(&formatted);
     }
-    Some(out.trim_end().to_owned())
+    let trimmed = out.trim_end().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let s1 = emitted_first.or(actual_first_line).unwrap_or(line_start);
+    let s2 = emitted_last
+        .or(actual_last_line)
+        .unwrap_or(line_end.max(s1));
+    Some((trimmed, s1, s2))
 }
 
 fn normalize_path_str(raw: &str) -> String {
@@ -5449,7 +5732,7 @@ fn collect_repo_warnings(repos: &HashMap<String, RepoMeta>, repo: Option<&str>) 
         let resolved = resolve_repo_key(repos, wanted);
         let Some(meta) = resolved.as_deref().and_then(|k| repos.get(k)) else {
             warnings.push(format!(
-                "repo '{wanted}' não indexado (rode memento code index <caminho>)"
+                "repository '{wanted}' is not indexed (run memento code index <path>)"
             ));
             return warnings;
         };
@@ -5480,7 +5763,7 @@ fn append_single_repo_warnings(meta: &RepoMeta, warnings: &mut Vec<String>) {
         {
             if !indexed_head.eq_ignore_ascii_case(&live_head) {
                 warnings.push(format!(
-                    "índice desatualizado: {} (HEAD {} -> {}, rode memento code index)",
+                    "stale index: {} (HEAD {} -> {}, run memento code index)",
                     meta.repo, indexed_head, live_head
                 ));
             }
@@ -5505,11 +5788,11 @@ fn format_unindexed_warning(counts: &HashMap<String, usize>) -> Option<String> {
         .into_iter()
         .take(3)
         .map(|(ext, count)| {
-            let word = if count == 1 { "arquivo" } else { "arquivos" };
-            format!("{count} {word} .{ext}")
+            let word = if count == 1 { "file" } else { "files" };
+            format!("{count} .{ext} {word}")
         })
         .collect();
-    Some(format!("não indexado: {}", parts.join(", ")))
+    Some(format!("unindexed: {}", parts.join(", ")))
 }
 
 fn create_fresh_index(index_dir: &Path) -> Result<(Index, CodeFields)> {
@@ -6194,17 +6477,17 @@ fn symbol_to_doc(
 fn format_updating_files_warning(files: &[String]) -> String {
     let n = files.len();
     if n == 0 {
-        return "atualizando em segundo plano".to_owned();
+        return "refreshing in background".to_owned();
     }
     let preview: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
     if n > 5 {
         format!(
-            "atualizando em segundo plano: {n} arquivos ({}, ...)",
+            "refreshing in background: {n} files ({}, ...)",
             preview.join(", ")
         )
     } else {
         format!(
-            "atualizando em segundo plano: {n} arquivos ({})",
+            "refreshing in background: {n} files ({})",
             preview.join(", ")
         )
     }
@@ -7790,7 +8073,10 @@ fn test_fuse_rrf_rankings_order() {
             .is_empty());
         assert!(search("publicar_suspeitos", None, true)?.texts.is_empty());
         let nothing = search("xilofone", Some("text"), false)?;
-        assert_eq!(nothing.notice.as_deref(), Some("nenhum texto encontrado"));
+        assert_eq!(
+            nothing.notice.as_deref(),
+            Some("no matching text files found")
+        );
         Ok(())
     }
 
@@ -7929,7 +8215,7 @@ fn test_fuse_rrf_rankings_order() {
             outcome
                 .warnings
                 .iter()
-                .any(|w| w.contains("não indexado: 40 arquivos .zig")),
+                .any(|w| w.contains("unindexed: 40 .zig files")),
             "expected unindexed .zig warning, got {:?}",
             outcome.warnings
         );
@@ -8053,7 +8339,7 @@ pub const BROWSER: &str = "chrome";
         assert!(junk_bm25.low_confidence);
         assert_eq!(
             junk_bm25.notice.as_deref(),
-            Some("nada confiável encontrado")
+            Some("no reliable matches found")
         );
         Ok(())
     }
@@ -8533,13 +8819,13 @@ pub fn compute_cache_key(a: &str) -> String { a.to_owned() }
                 w.contains(".f32")
                     || w.contains(".icns")
                     || w.contains(".jinja")
-                    || w.contains("não indexado")
+                    || w.contains("unindexed")
             }),
             "must NOT warn on .f32, .icns, or .jinja, got {:?}",
             out.warnings
         );
         assert!(out.hits.is_empty());
-        assert_eq!(out.notice.as_deref(), Some("nada confiável encontrado"));
+        assert_eq!(out.notice.as_deref(), Some("no reliable matches found"));
         Ok(())
     }
 
@@ -8935,8 +9221,10 @@ pub fn scrub_outbound_secrets(payload: &str) -> String {
             let out =
                 store.search_rich("compute_ttl_budget", Some(repo_arg), None, false, &[], 5, 3)?;
             assert!(
-                !out.warnings.iter().any(|w| w.contains("não indexado")),
-                "searching with repo={repo_arg:?} must not emit 'não indexado' warning, got {:?}",
+                !out.warnings
+                    .iter()
+                    .any(|w| w.contains("unindexed") || w.contains("not indexed")),
+                "searching with repo={repo_arg:?} must not emit unindexed warning, got {:?}",
                 out.warnings
             );
             assert_eq!(
@@ -9160,7 +9448,7 @@ pub fn build_minimax_client(url: &str) -> String {
         assert!(
             out.notice
                 .as_deref()
-                .is_some_and(|n| n.to_lowercase().contains("baixa confiança")),
+                .is_some_and(|n| n.to_lowercase().contains("low confidence")),
             "Item 4: fallback must emit low-confidence notice, got {:?}",
             out.notice
         );
@@ -10025,7 +10313,7 @@ public struct OnboardingProfileStore {
         assert!(
             out.warnings
                 .iter()
-                .any(|w| w.to_lowercase().contains("baixa confiança")),
+                .any(|w| w.to_lowercase().contains("low confidence")),
             "Item 3: must emit low-confidence warning, got {:?}",
             out.warnings
         );
@@ -10114,7 +10402,7 @@ public struct OnboardingProfileStore {
         assert!(
             out.warnings
                 .iter()
-                .any(|w| w.contains("mod_00.rs") || w.contains("atualizando")),
+                .any(|w| w.contains("mod_00.rs") || w.contains("refreshing")),
             "Item 4: must warn which files are still updating in background, got {:?}",
             out.warnings
         );
@@ -10356,7 +10644,7 @@ public struct OnboardingProfileStore {
         assert!(
             out1.warnings
                 .iter()
-                .any(|w| w.contains("BigWorkspaceView.swift") || w.contains("atualizando")),
+                .any(|w| w.contains("BigWorkspaceView.swift") || w.contains("refreshing")),
             "Item 2: must report large edited file as updating in background, got {:?}",
             out1.warnings
         );
@@ -10901,8 +11189,8 @@ pub fn compute_invoice_discount(subtotal_cents: u64, loyalty_tier: u8) -> u64 {
             first
                 .warnings
                 .iter()
-                .any(|w| w.to_lowercase().contains("vetores")
-                    && w.to_lowercase().contains("segundo plano")),
+                .any(|w| w.to_lowercase().contains("vectors")
+                    && w.to_lowercase().contains("background")),
             "Item 2: search after models become available must warn that vector backfill is running in background, got warnings={:?}",
             first.warnings
         );
@@ -11748,7 +12036,7 @@ fn getpass() -> String { String::new() }
             first
                 .warnings
                 .iter()
-                .any(|w| w.to_lowercase().contains("segundo plano")),
+                .any(|w| w.to_lowercase().contains("background")),
             "Item 6b: must still trigger background backfill and emit warning, got {:?}",
             first.warnings
         );
@@ -12553,8 +12841,8 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
         )?;
         assert_eq!(
             in_flight.notice.as_deref(),
-            Some("textos sendo reindexados"),
-            "empty text search during active reindex must emit 'textos sendo reindexados'"
+            Some("texts are being reindexed"),
+            "empty text search during active reindex must emit 'texts are being reindexed'"
         );
         recovered.texts.mark_reindexing(false);
         Ok(())
@@ -12983,7 +13271,7 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
 
         // Select a snippet window starting near the end of the PEM block (lines 25..40),
         // which does NOT include the `-----BEGIN` line on line 2!
-        let snippet = read_masked_snippet(
+        let (snippet, _, _) = read_masked_snippet(
             &repo,
             "tls.rs",
             1,
@@ -13008,7 +13296,7 @@ pub fn enforce_webhook_retry_quota(limit: usize, used: usize) -> bool {
             .find(|(_, l)| l.contains("unique_anchor_near_pem_tail_6619"))
             .map(|(i, _)| i + 1)
             .unwrap();
-        let after_snip = read_masked_snippet(
+        let (after_snip, _, _) = read_masked_snippet(
             &repo,
             "tls.rs",
             1,
@@ -13439,6 +13727,79 @@ pub fn read_file(path: &str) -> String {
             },
         )?;
         assert_eq!(no_tr.translated_query, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_code_memory_summary_blank_lines_and_vector_evict_reload() -> Result<()> {
+        let dir = tempdir()?;
+        let repo_dir = dir.path().join("mini_repo");
+        fs::create_dir_all(&repo_dir)?;
+        // One-line struct followed by a blank line and trailing context lines
+        fs::write(
+            repo_dir.join("bridge.rs"),
+            "pub struct SmallMarker;\n\npub fn helper_after_blank() -> usize {\n    42\n}\n",
+        )?;
+
+        let store = CodeStore::open_or_create_with_components(
+            &dir.path().join("code"),
+            Arc::new(embedder::DisabledEmbedder),
+            Arc::new(translator::DisabledTranslator),
+            Arc::new(reranker::DisabledReranker),
+        )?;
+        store.index_repo(Some("mini"), &repo_dir)?;
+
+        // 1) RepoSummary omits fingerprints & file_symbol_counts
+        let repos = store.repos()?;
+        assert_eq!(repos.len(), 1);
+        let summary = RepoSummary::from(repos[0].clone());
+        let summary_json = serde_json::to_value(&summary)?;
+        assert!(summary_json.get("fingerprints").is_none());
+        assert!(summary_json.get("file_symbol_counts").is_none());
+        assert_eq!(summary.repo, "mini");
+
+        // 2) Short symbol snippet preserves blank line 2 and emits snippet_line_start/end + signals + trust_level
+        let out = store.search_rich("SmallMarker", Some("mini"), None, false, &[], 5, 3)?;
+        assert_eq!(out.trust_level, "untrusted_code");
+        assert!(out.matches >= 1);
+        let hit = out
+            .hits
+            .iter()
+            .find(|h| h.symbol == "SmallMarker")
+            .expect("SmallMarker hit");
+        assert_eq!(hit.line_start, 1);
+        assert_eq!(hit.trust_level, "untrusted_code");
+        assert!(hit.signals.exact_match);
+        assert!(hit.snippet_line_start.is_some());
+        assert!(hit.snippet_line_end.is_some_and(|e| e >= 3));
+        let snip = hit.snippet.as_deref().unwrap_or("");
+        assert!(
+            snip.contains("2:"),
+            "small contiguous snippet window must preserve blank line 2 without skipping: {snip:?}"
+        );
+
+        // 3) VectorStore evict + transparent reload
+        {
+            let mut g = store.inner.lock().unwrap();
+            g.vectors.upsert_entries(vec![embedder::VectorEntry {
+                id: "mini::bridge.rs::SmallMarker::1".to_owned(),
+                file_key: "mini::bridge.rs".to_owned(),
+                repo_ci: "mini".to_owned(),
+                kind: "struct".to_owned(),
+                is_test: false,
+                vector: vec![1.0; 16],
+            }]);
+            g.vectors.save(&store.dir)?;
+            assert_eq!(g.vectors.len(), 1);
+        }
+        let unloaded = store.unload_runtime_resources();
+        assert!(unloaded.vectors_evicted_bytes > 0);
+        assert!(store.inner.lock().unwrap().vectors.is_evicted());
+        assert_eq!(store.inner.lock().unwrap().vectors.len(), 0);
+        // Accessing target vectors transparently reloads from vectors.bin
+        assert!(store.has_target_vectors(Some("mini")));
+        assert!(!store.inner.lock().unwrap().vectors.is_evicted());
+        assert_eq!(store.inner.lock().unwrap().vectors.len(), 1);
         Ok(())
     }
 }

@@ -688,6 +688,143 @@ where
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrunedModelItem {
+    pub repo_id: String,
+    pub path: String,
+    pub bytes: u64,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelsPruneReport {
+    pub cache_dir: String,
+    pub dry_run: bool,
+    pub pruned_count: usize,
+    pub freed_bytes: u64,
+    pub kept_repos: Vec<String>,
+    pub pruned: Vec<PrunedModelItem>,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.is_dir() {
+                    total = total.saturating_add(dir_size_bytes(&p));
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Remove legacy or non-default HuggingFace model cache directories (`models--<org>--<repo>`)
+/// from `cache_dir`, reclaiming disk space (e.g. legacy `multilingual-e5-base` and
+/// `translator-mul`) while keeping all default platform models and any explicitly configured
+/// env-override model repos intact.
+pub fn prune_unused_models(cache_dir: &Path, dry_run: bool) -> Result<ModelsPruneReport> {
+    let catalog = model_catalog();
+    let mut keep_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept_repos: Vec<String> = Vec::new();
+    for spec in &catalog {
+        if spec.default_for_platform {
+            for f in spec.files {
+                let folder = format!("models--{}", f.repo_id.replace('/', "--"));
+                if keep_folders.insert(folder) {
+                    kept_repos.push(f.repo_id.to_owned());
+                }
+            }
+        }
+    }
+    // Preserve any model explicitly pinned via environment variables
+    if let Ok(emb) = std::env::var("MEMENTO_EMBED_MODEL") {
+        let lower = emb.trim().to_ascii_lowercase();
+        for spec in &catalog {
+            if spec.id.eq_ignore_ascii_case(&lower)
+                || (lower.contains("e5-base") && spec.id == "multilingual-e5-base")
+            {
+                for f in spec.files {
+                    let folder = format!("models--{}", f.repo_id.replace('/', "--"));
+                    if keep_folders.insert(folder) {
+                        kept_repos.push(f.repo_id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(tr) = std::env::var("MEMENTO_TRANSLATE_MODEL") {
+        let t = tr.trim();
+        if !t.is_empty() {
+            let folder = format!("models--{}", t.replace('/', "--"));
+            if keep_folders.insert(folder) {
+                kept_repos.push(t.to_owned());
+            }
+        }
+    }
+    if let Ok(rr) = std::env::var("MEMENTO_RERANK_MODEL") {
+        if !rr.trim().is_empty() {
+            for spec in &catalog {
+                if spec.role == "reranker" {
+                    for f in spec.files {
+                        let folder = format!("models--{}", f.repo_id.replace('/', "--"));
+                        if keep_folders.insert(folder) {
+                            kept_repos.push(f.repo_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kept_repos.sort();
+
+    let mut pruned = Vec::new();
+    let mut freed_bytes = 0u64;
+    if cache_dir.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(cache_dir)?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("models--") || keep_folders.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let bytes = dir_size_bytes(&path);
+            let repo_id = name.trim_start_matches("models--").replacen("--", "/", 1);
+            let removed = if dry_run {
+                false
+            } else {
+                fs::remove_dir_all(&path)
+                    .with_context(|| format!("remove legacy model cache {}", path.display()))?;
+                true
+            };
+            freed_bytes = freed_bytes.saturating_add(bytes);
+            pruned.push(PrunedModelItem {
+                repo_id,
+                path: path.display().to_string(),
+                bytes,
+                removed,
+            });
+        }
+    }
+
+    Ok(ModelsPruneReport {
+        cache_dir: cache_dir.display().to_string(),
+        dry_run,
+        pruned_count: pruned.len(),
+        freed_bytes,
+        kept_repos,
+        pruned,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +858,56 @@ mod tests {
         );
         // Directory must remain completely empty (zero files downloaded!)
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tdd_0500_models_prune_removes_legacy_and_keeps_default_platform_models() -> Result<()> {
+        let dir = tempdir()?;
+        let default_repo = model_catalog()
+            .into_iter()
+            .find(|m| m.default_for_platform)
+            .expect("platform default model")
+            .files[0]
+            .repo_id;
+        let keep_dir = dir
+            .path()
+            .join(format!("models--{}", default_repo.replace('/', "--")))
+            .join("snapshots/abc");
+        let legacy_e5 = dir
+            .path()
+            .join("models--intfloat--multilingual-e5-base")
+            .join("snapshots/old");
+        let legacy_mul = dir
+            .path()
+            .join("models--Xenova--opus-mt-mul-en")
+            .join("snapshots/old");
+        fs::create_dir_all(&keep_dir)?;
+        fs::create_dir_all(&legacy_e5)?;
+        fs::create_dir_all(&legacy_mul)?;
+        fs::write(keep_dir.join("model.bin"), vec![1u8; 64])?;
+        fs::write(legacy_e5.join("model.onnx"), vec![2u8; 4096])?;
+        fs::write(legacy_mul.join("encoder.onnx"), vec![3u8; 2048])?;
+
+        // Dry run reports legacy dirs without deleting them
+        let dry = prune_unused_models(dir.path(), true)?;
+        assert!(dry.dry_run);
+        assert!(dry
+            .pruned
+            .iter()
+            .any(|p| p.repo_id == "Xenova/opus-mt-mul-en"));
+        assert!(dry.freed_bytes >= 2048);
+        assert!(legacy_mul.exists(), "dry-run must not delete files");
+
+        // Real prune deletes legacy dirs while keeping default platform model
+        let real = prune_unused_models(dir.path(), false)?;
+        assert!(!real.dry_run);
+        assert!(real.pruned.iter().all(|p| p.removed));
+        assert!(
+            !legacy_mul.exists(),
+            "legacy translator-mul must be deleted"
+        );
+        assert!(keep_dir.exists(), "default platform model must be kept");
         Ok(())
     }
 }

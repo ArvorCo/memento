@@ -20,21 +20,24 @@ use crate::{client, config};
 pub struct Args {
     #[arg(value_name = "COMMAND_OR_QUERY", num_args = 0..)]
     words: Vec<String>,
-    /// Local database (default: [vault].index_db or vault.sqlite3 under MEMENTO_DATA_DIR)
+    /// Local index directory (default: [vault].index_db or vault.tantivy under MEMENTO_DATA_DIR)
     #[arg(long)]
     db: Option<PathBuf>,
     /// Markdown root for index (default: [vault].root in daemon.toml)
     #[arg(long)]
     root: Option<String>,
-    /// Direct vault directory to search without a prebuilt index (Aginus bridge compat)
+    /// Direct vault directory to search without a prebuilt index
     #[arg(long)]
     vault: Option<PathBuf>,
-    /// Direct vault directory to search (Aginus MementoVaultSearchTool compat)
+    /// Direct vault directory to search (alias for --vault)
     #[arg(long)]
     path: Option<PathBuf>,
-    /// Explicit query string (Aginus bridge compat for `--vault <DIR> --query <Q> --json`)
+    /// Explicit query string (optional alternative to positional words)
     #[arg(long)]
     query: Option<String>,
+    /// Search mode: hybrid (default), lexical, or strict
+    #[arg(long)]
+    mode: Option<String>,
     /// Apply smart vault ignore, generated-dir, and privacy rules during `index`
     #[arg(long)]
     smart: bool,
@@ -352,10 +355,10 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn run_inner(args: Args) -> Result<()> {
-    // Direct per-vault search contract used by Aginus (Swift & Rust):
-    //   `memento search --vault <DIR> --query <Q> --json`
-    //   `memento search <QUERY> --path <DIR> --limit <N>`
+    // Direct per-vault search contract (`memento search --vault <DIR> --query <Q> --json`).
+    // Emits the unified `/v1/vault/search` JSON DTO envelope when `--json` is set.
     if let Some(target_vault) = args.vault.as_deref().or(args.path.as_deref()) {
+        let started = Instant::now();
         let query = args
             .query
             .as_deref()
@@ -367,7 +370,41 @@ async fn run_inner(args: Args) -> Result<()> {
         let hits = libmemento::vault_graph::search_vault_root(target_vault, &query, limit)?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         if args.json {
-            emit(&mut out, &hits)?;
+            let matches = hits.len();
+            let confidence_tier = match hits.first().map(|h| h.score) {
+                None => "none",
+                Some(s) if s >= 0.72 => "high",
+                Some(s) if s >= 0.45 => "medium",
+                Some(_) => "low",
+            };
+            let dto_hits: Vec<Value> = hits
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "path": h.relative_path,
+                        "relativePath": h.relative_path,
+                        "node_id": h.node_id,
+                        "title": h.title,
+                        "snippet": h.snippet,
+                        "score": h.score,
+                        "trust_level": "user_vault",
+                    })
+                })
+                .collect();
+            let envelope = json!({
+                "api_version": 1,
+                "mode": args.mode.as_deref().unwrap_or("lexical"),
+                "query": query,
+                "total": matches,
+                "matches": matches,
+                "offset": 0,
+                "limit": limit,
+                "confidence_tier": confidence_tier,
+                "trust_level": "user_vault",
+                "hits": dto_hits,
+                "took_ms": started.elapsed().as_secs_f64() * 1000.0,
+            });
+            emit(&mut out, envelope)?;
         } else {
             for hit in &hits {
                 if hit.snippet.is_empty() {
@@ -412,6 +449,47 @@ async fn run_inner(args: Args) -> Result<()> {
             .unwrap()
             .print_long_help()?;
         return Ok(());
+    }
+    // Unified `/v1/vault/search` path when querying via `--json` without local-only filter flags
+    // and the daemon is reachable, ensuring `memento search --json`, `memento query --json`,
+    // and `POST /v1/vault/search` return the exact same DTO and hits.
+    if kind == "search"
+        && args.json
+        && args.db.is_none()
+        && args.fields.is_none()
+        && args.sort.is_none()
+        && args.after.is_none()
+        && args.before.is_none()
+        && !args.has_links
+        && !args.no_links
+        && args.min_links.is_none()
+        && args.max_links.is_none()
+        && args.ext.is_none()
+        && !args.count
+        && client::endpoint_exists()
+    {
+        let q = args
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| words.join(" ").trim().to_owned());
+        let mode = args.mode.as_deref().unwrap_or("hybrid");
+        let body = json!({
+            "query": q,
+            "mode": mode,
+            "limit": args.limit.unwrap_or(15) as usize,
+            "offset": args.offset,
+            "dir": args.dir,
+            "subdir": args.subdir,
+            "tag": args.tag,
+        });
+        if let Ok(raw) = client::post("/v1/vault/search", &body.to_string()).await {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            writeln!(out, "{raw}")?;
+            return Ok(out.flush()?);
+        }
     }
     let database = resolve_database_path(args.db.as_ref(), kind == "index");
     let stdout = io::stdout();
@@ -733,7 +811,17 @@ async fn run_inner(args: Args) -> Result<()> {
             .map(|note| hit(note, vault, &fields, true, true))
             .collect();
         let mut envelope = json!({
-            "kind": kind, "total": total, "offset": offset, "limit": limit, "took_ms": elapsed, "hits": hits
+            "api_version": 1,
+            "mode": args.mode.as_deref().unwrap_or(if args.semantic { "hybrid" } else { "lexical" }),
+            "kind": kind,
+            "total": total,
+            "matches": hits.len(),
+            "offset": offset,
+            "limit": limit,
+            "confidence_tier": if hits.is_empty() { "none" } else { "medium" },
+            "trust_level": "user_vault",
+            "took_ms": elapsed,
+            "hits": hits
         });
         if let Some(target) = backlink {
             envelope["target"] = json!(target);
@@ -753,7 +841,7 @@ async fn run_inner(args: Args) -> Result<()> {
         }
     } else if args.quiet && (all || !args.tsv) {
         if let Some(agent) = agent.filter(|_| !all) {
-            writeln!(out, "\n🤖 Agente '{agent}' — {total} arquivos")?;
+            writeln!(out, "\nAgent '{agent}' — {total} files")?;
         }
         for note in &page_notes {
             writeln!(out, "{}", note.path)?;
